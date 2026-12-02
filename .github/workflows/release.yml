@@ -75,7 +75,8 @@ jobs:
       - name: Package
         run: |
           app=target/universal-apple-darwin/release/bundle/macos/Tokenhog.app
-          # ad-hoc signature for the whole bundle (no Apple Developer ID yet)
+          # ad-hoc signature for the whole bundle (no Apple Developer ID yet); without it macOS
+          # refuses the app's notifications
           codesign --force --deep --sign - "$app"
           mkdir -p dist dmg
           tar -czf dist/Tokenhog-macos.app.tar.gz -C "$(dirname "$app")" Tokenhog.app

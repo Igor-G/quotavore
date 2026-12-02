@@ -427,6 +427,34 @@ fn rank(f: &Finding) -> f64 {
     }
 }
 
+/// Findings that pull the same lever: moving subagent work to a cheaper model is offered
+/// three ways (all subagents, only the read-only ones, one skill's), and you'd pick one.
+fn lever(id: &str) -> &str {
+    if id == "subagent-model" || id == "route:researcher" || id.starts_with("route:skill:") {
+        "subagent-model"
+    } else {
+        id
+    }
+}
+
+/// What these findings could save together each week, without counting anything twice:
+/// alternatives (same lever) count once, at the largest; separate levers each save a share
+/// of what the others leave, so they compound instead of adding up.
+pub fn combined_saving<'a>(findings: impl IntoIterator<Item = &'a Finding>, total_usd_week: f64) -> f64 {
+    if total_usd_week <= 0.0 {
+        return 0.0;
+    }
+    let mut best: HashMap<&str, f64> = HashMap::new();
+    for f in findings {
+        if let Some(s) = f.saving_usd_week.filter(|s| *s > 0.0) {
+            let e = best.entry(lever(&f.id)).or_default();
+            *e = e.max(s);
+        }
+    }
+    let kept: f64 = best.values().map(|s| 1.0 - (s / total_usd_week).min(1.0)).product();
+    total_usd_week * (1.0 - kept)
+}
+
 /// "<server> results stay in context" says the same as "<server> in <project>" from another
 /// angle: fold it into the project finding (which has the fix) instead of listing both.
 fn merge_mcp(out: &mut Vec<Finding>) {
@@ -1733,6 +1761,22 @@ mod tests {
              VALUES (?1, ?1, 'm', ?2, ?3, ?4, '/p', 'claude-opus-5-5', ?5, 'human', 0, ?6, 0, 0, 0, ?7)",
             rusqlite::params![id, session, agent, ts, agent.is_some() as i64, cache_read, cost],
         ).unwrap();
+    }
+
+    #[test]
+    fn combined_saving_counts_alternatives_once_and_compounds_the_rest() {
+        let f = |id: &str, s: Option<f64>| Finding {
+            id: id.into(), tier: Tier::Review, title: String::new(), evidence: vec![], impact_usd_week: 0.0,
+            saving_usd_week: s, fix: String::new(), changes: vec![], basis: Basis::Modelled, metric: Metric::BigContextShare,
+        };
+        // three ways to move subagents to a cheaper model: only the largest counts
+        let alts = [f("subagent-model", Some(200.0)), f("route:researcher", Some(50.0)), f("route:skill:x", Some(20.0))];
+        assert!((combined_saving(&alts, 1000.0) - 200.0).abs() < 1e-9);
+        // two separate levers: 20% then 10% of what's left = 28%, not 30%
+        let two = [f("subagent-model", Some(200.0)), f("big-context", Some(100.0)), f("tip", None)];
+        assert!((combined_saving(&two, 1000.0) - 280.0).abs() < 1e-9);
+        assert_eq!(combined_saving(&two, 0.0), 0.0);
+        assert!(combined_saving(&[f("a", Some(5000.0))], 1000.0) <= 1000.0);
     }
 
     #[test]

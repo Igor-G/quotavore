@@ -201,7 +201,7 @@ function renderNow(s) {
   const rest = s.live.filter((l) => !working.includes(l));
   const idle = rest.filter((l) => (l.last_activity_s ?? 0) < 86400);
   const old = rest.filter((l) => !idle.includes(l));
-  let h = `<h3>Working now</h3>`;
+  let h = savingsLine() + `<h3>Working now</h3>`;
   h += working.length ? `<div class="list">${working.map((l) => liveItem(l, s)).join("")}</div>`
     : `<div class="list"><div class="empty">Nothing running right now.</div></div>`;
   if (idle.length) {
@@ -225,6 +225,24 @@ function renderNow(s) {
   h += `<div class="list"><div class="toggle"><div class="txt">Warn before a limit runs out<small>A notification and a line in Claude Code's status bar, saying what is using it</small></div>
     <button class="switch" role="switch" aria-checked="${!!s.alerts_on}" data-alerts aria-label="Warn before a limit runs out"></button></div></div>`;
   return h;
+}
+
+// One line on Now: what applied fixes give back (measured), else what open ones could save.
+function savingsLine() {
+  const R = state.recs;
+  if (!R) return "";
+  const pct = (g) => g.pct_week != null ? `${g.pct_week < 1 ? "<1" : "≈" + Math.round(g.pct_week)}% of your weekly limit` : `≈${money(g.usd_week)}/wk`;
+  const fx = (n) => `${n} fix${n === 1 ? "" : "es"}`;
+  const g = R.given_back, p = R.potential;
+  let title, meta;
+  if (g && g.usd_week > 0) {
+    title = `Your fixes give back ${pct(g)}`;
+    meta = `${money(g.usd_week)}/wk, measured · ${fx(g.fixes)}` + (p ? ` · up to ${p.pct_week != null ? "≈" + Math.round(p.pct_week) + "%" : money(p.usd_week) + "/wk"} more to save` : "");
+  } else if (p) {
+    title = `Up to ${pct(p)} to save`;
+    meta = `${money(p.usd_week)}/wk at list price · estimated from ${p.fixes === 1 ? "1 fix" : p.fixes + " fixes"}, overlaps counted once`;
+  } else return "";
+  return `<div class="list"><div class="item click savings" data-tab="fixes" role="button" tabindex="0"><span></span><span class="title">${title}</span><span class="right go">Fixes ›</span><span class="meta">${meta}</span></div></div>`;
 }
 
 // A window that already reset: "Mon 12:00 – 17:00" or "24 Nov – 1 Dec".
@@ -692,7 +710,7 @@ function goFix(id) {
 
 // ---- events -----------------------------------------------------------------------
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("button, .use, [data-goperiod]");
+  const t = e.target.closest("button, .use, [data-goperiod], [data-tab]");
   if (!t) return;
   if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
   const d = t.dataset;
@@ -852,7 +870,10 @@ $("#settings").addEventListener("click", () => {
   if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
   state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs();
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") invoke("hide"); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") invoke("hide");
+  else if ((e.key === "Enter" || e.key === " ") && e.target.matches("div[role=button]")) { e.preventDefault(); e.target.click(); }
+});
 
 let timer = null;
 function poll(on) {

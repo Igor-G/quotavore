@@ -118,6 +118,8 @@ h3 .aside { margin-left: auto; text-transform: none; letter-spacing: 0; font-wei
 .item .title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .meta { grid-column: 2; color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .right { text-align: right; font-variant-numeric: tabular-nums; }
+.item.savings .title, .item.savings .meta { white-space: normal; }
+.item .right.go { color: var(--accent, var(--text-2)); font-size: 12px; font-weight: 550; }
 .item .right small { display: block; color: var(--text-2); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); grid-row: span 2; }
 .dot.busy { background: var(--good); box-shadow: 0 0 0 0 var(--good); animation: pulse 1.6s ease-out infinite; }

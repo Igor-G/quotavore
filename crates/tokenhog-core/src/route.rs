@@ -1,0 +1,284 @@
+//! Model routing: which work can run on a cheaper model, made concrete as files Claude Code
+//! already understands. No hook can pick a model per request, and switching the main
+//! conversation's model rebuilds its cache, so routing happens where a fresh context starts
+//! anyway:
+//!
+//! - **a read-only agent** (`~/.claude/agents/researcher.md`, `model: sonnet`): Claude hands
+//!   research and code-reading to it; building and debugging stay on the main model;
+//! - **a skill's `model:`** for your own skills whose work is read-only and that mostly start
+//!   their own session (scheduled searches, reports), so the switch costs nothing;
+//! - **headless and scheduled runs** (`claude -p`, scheduled tasks): advice to pass `--model`.
+//!
+//! Read-only means most of the tool calls read, search or fetch (`route.read_only_share`).
+
+use std::collections::HashMap;
+
+use rusqlite::Connection;
+
+use crate::advise::{money, top_tier, Basis, Change, Context, Finding, Metric, Op, Target, Tier, Window};
+use crate::pricing::price_for;
+use crate::subagents;
+
+const READS: &[&str] = &["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch", "NotebookRead", "ToolSearch"];
+
+/// Share of tool calls that only read, search or fetch (shell commands counted as what they do).
+fn read_share(calls: &[(String, Option<String>, i64)]) -> f64 {
+    let n: i64 = calls.iter().map(|c| c.2).sum();
+    if n == 0 {
+        return 0.0;
+    }
+    let r: i64 = calls.iter().filter(|(t, tg, _)| READS.contains(&subagents::as_tool(t, tg.as_deref()).as_str())).map(|c| c.2).sum();
+    r as f64 / n as f64
+}
+
+fn ratio(cheap: &str, model: &str) -> f64 {
+    (1.0 - price_for(&format!("claude-{cheap}-5-5")).input / price_for(model).input).max(0.0)
+}
+
+pub fn researcher_md(model: &str) -> String {
+    format!(
+        "---\n\
+name: researcher\n\
+description: Use for read-only work - web research, finding where something is in the code, reading docs, logs and diffs, and summarising what it found. Not for editing files or running builds.\n\
+tools: Read, Grep, Glob, WebSearch, WebFetch, Bash\n\
+model: {model}\n\
+---\n\
+\n\
+You research and report back; you never change anything. Read, search and fetch what the\n\
+task needs (use Bash only for read-only commands such as git log, rg or ls), then answer\n\
+with a short, specific summary: the facts, file paths with line numbers, and links. Say\n\
+what you could not confirm.\n\
+\n\
+<!-- Written by Tokenhog (tokenhog undo removes it). -->\n")
+}
+
+/// Add `model: x` to a SKILL.md's front matter (None: no front matter, or it already has one).
+pub fn with_model(skill_md: &str, model: &str) -> Option<String> {
+    let rest = skill_md.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    let front = &rest[..end];
+    if front.lines().any(|l| l.starts_with("model:")) {
+        return None;
+    }
+    Some(format!("---\n{front}\nmodel: {model}{}", &rest[end..]))
+}
+
+/// Top-tier spend in a slice, for measuring (Metric::TopTierShare).
+pub fn top_tier_usd(conn: &Connection, slice: &str, from: &str, to: &str) -> anyhow::Result<f64> {
+    if slice == "read_only_subagents" {
+        return Ok(subagents::runs(conn, from, to)?
+            .iter()
+            .filter(|r| matches!(r.purpose, "research" | "exploring") && top_tier(&r.model))
+            .map(|r| r.usd)
+            .sum());
+    }
+    let (sql, arg) = match slice.strip_prefix("skill:") {
+        Some(skill) => ("SELECT model, SUM(cost) FROM requests WHERE skill = ?3 AND ts >= ?1 AND ts < ?2 GROUP BY model", skill),
+        None => ("SELECT model, SUM(cost) FROM requests WHERE (entrypoint LIKE 'sdk%' OR turn_origin = 'scheduled') AND ts >= ?1 AND ts < ?2 AND ?3 = ?3 GROUP BY model", ""),
+    };
+    let mut q = conn.prepare(sql)?;
+    let v: Vec<(String, f64)> = q.query_map([from, to, arg], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(v.into_iter().filter(|(m, _)| top_tier(m)).map(|(_, c)| c).sum())
+}
+
+pub(crate) fn run(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<Finding>) -> anyhow::Result<()> {
+    let cheap = ctx.prefs.choice("advise.cheaper_model");
+    let min = ctx.prefs.num("route.min_usd_week");
+    let need = ctx.prefs.num("route.read_only_share") / 100.0;
+    researcher(conn, w, &cheap, min, out)?;
+    skills(conn, w, &cheap, min, need, out)?;
+    headless(conn, w, &cheap, min, need, out)?;
+    Ok(())
+}
+
+fn researcher(conn: &Connection, w: &Window, cheap: &str, min: f64, out: &mut Vec<Finding>) -> anyhow::Result<()> {
+    let file = crate::paths::claude_dir().join("agents").join("researcher.md");
+    if file.exists() {
+        return Ok(());
+    }
+    let runs = subagents::runs(conn, w.from, w.to)?;
+    let ro: Vec<&subagents::Run> = runs
+        .iter()
+        .filter(|r| matches!(r.purpose, "research" | "exploring") && top_tier(&r.model) && r.agent_type != "fork")
+        .collect();
+    let usd: f64 = ro.iter().map(|r| r.usd).sum();
+    if w.weekly(usd) < min {
+        return Ok(());
+    }
+    // Claude decides per task which agent to use: assume it routes about half of it
+    const ROUTED: f64 = 0.5;
+    let saving: f64 = ro.iter().map(|r| r.usd * ratio(cheap, &r.model)).sum::<f64>() * ROUTED;
+    let mut by: HashMap<&str, (usize, f64)> = HashMap::new();
+    for r in &ro {
+        let e = by.entry(r.agent_type.as_str()).or_default();
+        e.0 += 1;
+        e.1 += r.usd;
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let mut ev = vec![format!("{} subagent runs only read, searched or fetched, on your top model: ≈{}/week", ro.len(), money(w.weekly(usd)))];
+    ev.extend(v.iter().take(4).map(|(t, (n, u))| format!("{t}: {n} runs, ≈{}", money(w.weekly(*u)))));
+    let mut examples: Vec<&&subagents::Run> = ro.iter().filter(|r| r.description.is_some()).collect();
+    examples.sort_by(|a, b| b.usd.total_cmp(&a.usd));
+    let ex: Vec<String> = examples.iter().take(3).filter_map(|r| r.description.clone()).map(|d| format!("\"{d}\"")).collect();
+    if !ex.is_empty() {
+        ev.push(format!("for example {}", ex.join(", ")));
+    }
+    out.push(Finding {
+        id: "route:researcher".into(),
+        tier: Tier::Review,
+        title: format!("Research and code reading run on your top model: ≈{}/week", money(w.weekly(usd))),
+        evidence: ev,
+        impact_usd_week: w.weekly(usd),
+        saving_usd_week: Some(w.weekly(saving)),
+        fix: format!(
+            "Add a read-only `researcher` agent on {cheap} (~/.claude/agents/researcher.md). Claude picks it for \
+             research and for finding things in code; building, debugging and review stay on your main model, unlike \
+             moving every subagent. A subagent starts with a fresh context, so the cheaper model costs no cache. \
+             The saving assumes Claude routes about half of that work to it; tracking shows how much it really does."),
+        changes: vec![Change {
+            target: Target::File(file.display().to_string()),
+            path: vec![],
+            op: Op::Write { content: researcher_md(cheap), expect: None },
+        }],
+        basis: Basis::Modelled,
+        metric: Metric::TopTierShare { slice: "read_only_subagents".into() },
+    });
+    Ok(())
+}
+
+fn skills(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out: &mut Vec<Finding>) -> anyhow::Result<()> {
+    let mut q = conn.prepare("SELECT skill, model, SUM(cost) FROM requests WHERE skill IS NOT NULL AND ts >= ?1 AND ts < ?2 GROUP BY 1, 2")?;
+    let rows: Vec<(String, String, f64)> = q.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut per: HashMap<String, (f64, f64)> = HashMap::new(); // skill -> (top-tier $, saving $)
+    for (skill, model, usd) in rows {
+        if top_tier(&model) {
+            let e = per.entry(skill).or_default();
+            e.0 += usd;
+            e.1 += usd * ratio(cheap, &model);
+        }
+    }
+    for (skill, (usd, save)) in per {
+        if w.weekly(usd) < min {
+            continue;
+        }
+        let mut tq = conn.prepare_cached(
+            "SELECT tool, target, COUNT(*) FROM tool_calls WHERE req_id IN (SELECT req_id FROM requests WHERE skill = ?1 AND ts >= ?2 AND ts < ?3) GROUP BY 1, 2")?;
+        let calls: Vec<(String, Option<String>, i64)> =
+            tq.query_map([&skill, w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+        let share = read_share(&calls);
+        if share < need {
+            continue;
+        }
+        // where it runs: its own session (the model switch is free) or mid-conversation
+        let own_session: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN r.turn_id = f.turn_id THEN r.cost END), 0) / MAX(SUM(r.cost), 1e-9)
+             FROM requests r JOIN (SELECT session_id, turn_id, MIN(ts) FROM requests WHERE sidechain = 0 GROUP BY session_id) f USING (session_id)
+             WHERE r.skill = ?1 AND r.ts >= ?2 AND r.ts < ?3",
+            [&skill, w.from, w.to], |r| r.get(0)).unwrap_or(0.0);
+        let path = crate::paths::claude_dir().join("skills").join(&skill).join("SKILL.md");
+        let mine = !skill.contains(':') && path.exists();
+        let current = if mine { std::fs::read_to_string(&path).ok() } else { None };
+        let edited = current.as_deref().and_then(|c| with_model(c, cheap));
+        let ev = vec![
+            format!("{skill} ran on your top model: ≈{}/week", money(w.weekly(usd))),
+            format!("{:.0}% of its tool calls read, search or fetch", share * 100.0),
+            format!("{:.0}% of its spend is in sessions it started", own_session * 100.0),
+        ];
+        let (tier, changes, fix) = match (&edited, own_session >= 0.6) {
+            (Some(new), true) => (
+                Tier::Review,
+                vec![Change {
+                    target: Target::File(path.display().to_string()),
+                    path: vec![],
+                    op: Op::Write { content: new.clone(), expect: current.clone() },
+                }],
+                format!("Add `model: {cheap}` to the skill's front matter. It mostly starts its own session, so the \
+                         switch happens before anything is cached. Trade-off: {cheap} is less careful on judgement-heavy \
+                         steps; its work here is mostly reading and searching."),
+            ),
+            _ => (
+                Tier::Advice,
+                vec![],
+                format!("Its work is mostly reading and searching, which {cheap} does well. It runs inside other \
+                         conversations, and switching the conversation's model rebuilds its cache, so give it \
+                         `context: fork` and `model: {cheap}` in its front matter if it doesn't need the conversation \
+                         (it then runs as a subagent and returns a summary){}.",
+                        if mine { "" } else { "; it isn't one of your own skills, so ask its author or copy it" }),
+            ),
+        };
+        out.push(Finding {
+            id: format!("route:skill:{skill}"),
+            tier,
+            title: format!("{skill} runs on your top model, mostly reading: ≈{}/week", money(w.weekly(usd))),
+            evidence: ev,
+            impact_usd_week: w.weekly(usd),
+            saving_usd_week: Some(w.weekly(save)),
+            fix,
+            changes,
+            basis: Basis::Measured,
+            metric: Metric::TopTierShare { slice: format!("skill:{skill}") },
+        });
+    }
+    Ok(())
+}
+
+fn headless(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out: &mut Vec<Finding>) -> anyhow::Result<()> {
+    let usd = top_tier_usd(conn, "headless", w.from, w.to)?;
+    if w.weekly(usd) < min {
+        return Ok(());
+    }
+    let mut q = conn.prepare(
+        "SELECT tool, target, COUNT(*) FROM tool_calls WHERE session_id IN
+            (SELECT DISTINCT session_id FROM requests WHERE (entrypoint LIKE 'sdk%' OR turn_origin = 'scheduled') AND ts >= ?1 AND ts < ?2)
+         GROUP BY 1, 2")?;
+    let calls: Vec<(String, Option<String>, i64)> = q.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let share = read_share(&calls);
+    let mut tq = conn.prepare(
+        "SELECT COALESCE(t.scheduled_task, CASE WHEN r.entrypoint LIKE 'sdk%' THEN 'claude -p' ELSE 'scheduled' END), SUM(r.cost), COUNT(DISTINCT r.session_id)
+         FROM requests r LEFT JOIN turns t ON t.session_id = r.session_id AND t.scheduled_task IS NOT NULL
+         WHERE (r.entrypoint LIKE 'sdk%' OR r.turn_origin = 'scheduled') AND r.ts >= ?1 AND r.ts < ?2
+         GROUP BY 1 ORDER BY 2 DESC LIMIT 4")?;
+    let jobs: Vec<(String, f64, i64)> = tq.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut ev = vec![format!("headless and scheduled runs on your top model: ≈{}/week; {:.0}% of their tool calls read, search or fetch",
+                              money(w.weekly(usd)), share * 100.0)];
+    ev.extend(jobs.iter().map(|(j, u, n)| format!("{}: {n} sessions, ≈{}", j.chars().take(60).collect::<String>(), money(w.weekly(*u)))));
+    let saving = if share >= need { Some(w.weekly(usd) * ratio(cheap, "claude-opus-5-5")) } else { None };
+    out.push(Finding {
+        id: "route:headless".into(),
+        tier: Tier::Advice,
+        title: format!("Scheduled and headless runs use your top model: ≈{}/week", money(w.weekly(usd))),
+        evidence: ev,
+        impact_usd_week: w.weekly(usd),
+        saving_usd_week: saving,
+        fix: format!(
+            "Jobs nobody watches rarely need the top model. Pass `--model {cheap}` to `claude -p`, set the model in \
+             the scheduled task, or put `model: {cheap}` in the skill the job runs. Each run starts a fresh session, \
+             so there is no cache to lose."),
+        changes: vec![],
+        basis: Basis::Modelled,
+        metric: Metric::TopTierShare { slice: "headless".into() },
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_goes_into_the_front_matter_once() {
+        let md = "---\nname: s\ndescription: d\n---\n\n# S\n";
+        let new = with_model(md, "sonnet").unwrap();
+        assert_eq!(new, "---\nname: s\ndescription: d\nmodel: sonnet\n---\n\n# S\n");
+        assert!(with_model(&new, "sonnet").is_none());
+        assert!(with_model("# no front matter", "sonnet").is_none());
+        assert!(researcher_md("sonnet").contains("\nmodel: sonnet\n"));
+    }
+
+    #[test]
+    fn shell_reads_count_as_reads() {
+        let c = vec![("Bash".to_owned(), Some("rg foo".to_owned()), 3), ("Edit".to_owned(), None, 1)];
+        assert!((read_share(&c) - 0.75).abs() < 1e-9);
+    }
+}

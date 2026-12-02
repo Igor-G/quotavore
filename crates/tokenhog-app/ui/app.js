@@ -1,0 +1,864 @@
+// Tokenhog popover. Plain JS, no build step: the Rust side does the work,
+// this file renders its JSON.
+"use strict";
+
+const T = window.__TAURI__;
+const invoke = (cmd, args) => T.core.invoke(cmd, args);
+const $ = (s) => document.querySelector(s);
+
+if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add("vibrant");
+
+const ORIGINS = [
+  ["you", "You", "--s1"],
+  ["subagents", "Subagents", "--s2"],
+  ["other_sessions", "Other sessions", "--s3"],
+  ["background_tasks", "Background tasks", "--s4"],
+  ["scheduled", "Scheduled", "--s5"],
+  ["headless", "Headless (-p / SDK)", "--s6"],
+];
+
+const state = { tab: "now", focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
+  doctor: null, doctorAt: 0, prefs: null, back: "now",
+  pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, known: [], joined: null, busy: false, log: [], result: null, error: null } };
+
+// ---- formatting -------------------------------------------------------------------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function money(x) {
+  if (x == null) return "–";
+  if (x < 100) return "$" + x.toFixed(2);
+  return "$" + Math.round(x).toLocaleString("en-US");
+}
+const smoney = (x) => (x < 0 ? "−" + money(-x) : money(x));
+const pts = (p) => (p == null ? "" : p < 0.1 && p > 0 ? "<0.1" : p.toFixed(1));
+function dur(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  if (h < 48) return h + "h " + (m % 60) + "m";
+  return Math.floor(h / 24) + "d";
+}
+const ago = (s) => (s == null ? "" : s < 45 ? "just now" : dur(s) + " ago");
+function clock(epoch) {
+  const d = new Date(epoch * 1000), now = new Date();
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return t;
+  return d.toLocaleDateString([], { weekday: "short" }) + " " + t;
+}
+// A reset or other moment: the time today, weekday within a day, the date beyond that.
+function when(epoch, now) {
+  if (Math.abs(epoch - now) < 20 * 3600) return clock(epoch);
+  const d = new Date(epoch * 1000);
+  return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) + ", " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function model(m) {
+  if (!m) return "";
+  const r = /claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(m);
+  return r ? r[1][0].toUpperCase() + r[1].slice(1) + " " + r[2] + (r[3] && r[3].length < 3 ? "." + r[3] : "") : m;
+}
+const home = (p) => (p || "").replace(/^\/(Users|home)\/[^/]+/, "~");
+
+let toastTimer;
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
+}
+
+// ---- meters -----------------------------------------------------------------------
+function renderMeters(s) {
+  const names = { "5h": "5-hour window", week: "Week" };
+  const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
+  $("#meters").innerHTML = ["5h", "week"].map((k) => {
+    const m = by[k];
+    if (!m) {
+      return `<div class="meter"><div class="row"><span class="name">${names[k]}</span><span class="pct">–</span></div>
+        <div class="bar"></div><div class="sub">No reading yet. Send any message in Claude Code.</div></div>`;
+    }
+    const lvl = m.pct >= 85 ? "crit" : m.pct >= 60 ? "warn" : "";
+    let pace = "";
+    if (m.limit_at) {
+      pace = `<span class="status crit">▲ Hits the limit ~${clock(m.limit_at)} at this pace</span>`;
+    } else if (m.projected_pct != null) {
+      const p = Math.min(m.projected_pct, 999);
+      const cls = p >= 90 ? "warn" : "good";
+      pace = `<span class="status ${cls}" title="Where this window ends if you keep going at today's mix of your recent and overall pace">${p >= 90 ? "▲" : "●"} On pace for ~${Math.round(p)}%</span>`;
+    }
+    const tip = m.calibrated ? "List-price value of 1%, learned from your past windows." : "Tracked list-price spend in this window ÷ meter. A lower bound: chat and unpaired machines also move the meter.";
+    const outside = m.untracked_pct >= 1 ? `<span class="sep">·</span><span title="claude.ai chat, the desktop and mobile apps, machines not paired">≈${Math.round(m.untracked_pct)}% outside Claude Code</span>` : "";
+    const worth = m.usd_per_pct ? `<span class="sep">·</span><span title="${tip}">1% ≈ ${money(m.usd_per_pct)}</span>${outside}` : "";
+    const proj = m.projected_pct != null && !m.limit_at ? `<div class="proj" style="left:calc(${Math.min(m.projected_pct, 100)}% - 1px)" title="Projected at reset"></div>` : "";
+    return `<div class="meter">
+      <div class="row"><span class="name">${names[k]}</span><span class="resets">resets ${when(m.resets_at, s.now)} · in ${dur(m.resets_at - s.now)}</span>
+        <span class="pct">${Math.round(m.pct)}%</span></div>
+      <div class="bar" role="meter" aria-valuenow="${m.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${names[k]}"><div class="fill ${lvl}" style="width:${Math.min(m.pct, 100)}%"></div>${proj}</div>
+      <div class="sub">${pace}${pace ? worth : worth.replace(/^<span class="sep">·<\/span>/, "")}</div></div>`;
+  }).join("");
+}
+
+function renderBanner(s) {
+  let b = "";
+  if (!s.agent_running) {
+    b = `<div class="banner"><b>Not collecting.</b> The tokenhog agent isn't running. It reads Claude Code's local files and starts at login.
+      <div class="acts"><button class="btn primary" data-setup="agent">Start the agent</button></div></div>`;
+  } else if (!s.statusline_installed && !(s.meter || []).length) {
+    b = `<div class="banner"><b>No plan meter yet.</b> Tokenhog reads your limits from Claude Code's status line. Your settings file is backed up first, and a status line you already have keeps working.
+      <div class="acts"><button class="btn primary" data-setup="statusline">Set up</button></div></div>`;
+  } else if (s.alert) {
+    // the limit guard: what runs out, when, what is burning it, and what to do
+    const a = s.alert, c = (a.culprits || [])[0];
+    const live = c && s.live.some((l) => l.session_id === c.session_id);
+    b = `<div class="banner guard ${a.level === "pace" ? "warn" : "crit"}" role="alert"><b>▲ ${esc(a.title)}</b><span>${esc(a.body)}</span>
+      <div class="acts">${live ? `<button class="btn" data-showsess="${esc(c.session_id)}">Show ${esc(c.label)}</button>` : ""}${a.fix ? `<button class="btn" data-gofix="${esc(a.fix)}">See the fix</button>` : ""}<button class="btn" data-win-show="${esc(a.window)}">Who used it</button></div></div>`;
+  }
+  $("#banner").innerHTML = b;
+}
+
+// ---- tabs -------------------------------------------------------------------------
+const folder = (p) => (p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+const since = (iso, now) => (iso ? ago(now - Date.parse(iso) / 1000) : "");
+
+// Where a session runs / what drives it: a badge in front of every session name.
+const KINDS = {
+  terminal: ["Terminal", "You, in a terminal (claude)"],
+  ide: ["IDE", "Claude Code inside an editor"],
+  desktop: ["Desktop", "The Claude desktop app"],
+  cloud: ["Cloud", "Claude Code on the web / remote"],
+  headless: ["Headless", "claude -p or the Agent SDK: a script or tool runs it, nobody is typing"],
+  scheduled: ["Scheduled", "Started by a scheduled task"],
+  background: ["Background", "A background session"],
+};
+function kindBadge(i) {
+  const [name, tip] = KINDS[i && i.kind] || KINDS.terminal;
+  return `<span class="kind k-${esc(i && i.kind || "terminal")}" title="${esc(tip)}">${name}</span>`;
+}
+
+// Generated title under a name that doesn't say what the session is about.
+function subtitle(label, i) {
+  return i.ai_title && i.ai_title.toLowerCase() !== String(label).toLowerCase() ? i.ai_title : "";
+}
+
+// Expanded: what it was asked last, what it just did, where it lives, how to get back in.
+function tipsBlock(tips) {
+  if (!tips || !tips.length) return "";
+  return `<div class="label">Tips for this session</div>` + tips.map((t) => {
+    const a = t.action || "";
+    const fix = a.startsWith("tokenhog apply ") ? a.slice(15) : null;
+    const cmd = !fix && (a.startsWith("tokenhog ") || a.startsWith("/"));
+    return `<div class="tip">${esc(t.text)}${a && !cmd && !fix ? ` · ${esc(a)}` : ""}</div>` +
+      (fix ? `<div class="acts"><button class="btn" data-gofix="${esc(fix)}">See the fix</button></div>` : "") +
+      (cmd ? `<div class="cmd"><code>${esc(a)}</code><button class="btn" data-copy="${esc(a)}">Copy</button></div>` : "");
+  }).join("");
+}
+
+function sessionDetail(sid, i, project, machine, now, extra = "") {
+  const facts = [i.started ? "started " + since(i.started, now) : "", i.prompts ? i.prompts + (i.prompts === 1 ? " prompt" : " prompts") : "",
+    i.subagents ? i.subagents + (i.subagents === 1 ? " subagent" : " subagents") + " working" : ""].filter(Boolean).join(" · ");
+  return `<div class="detail">${extra}${tipsBlock(i.tips)}
+    ${i.context ? `<div class="label">Working on</div><div class="prompt">${esc(i.context)}</div>` : ""}
+    ${i.prompt ? `<div class="label">Last prompt</div><div class="prompt">${esc(i.prompt)}</div>` : ""}
+    ${i.recent && i.recent.length ? `<div class="label">Recent steps</div><div class="steps">${i.recent.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : ""}
+    ${facts ? `<div class="facts">${esc(facts)}</div>` : ""}
+    <div class="path">${esc(home(project))}${i.branch ? " · " + esc(i.branch) : ""}${machine ? " · " + esc(machine) : ""}</div>
+    <div class="cmd"><code>claude --resume ${esc(sid)}</code><button class="btn" data-copy="claude --resume ${esc(sid)}">Copy</button></div>
+  </div>`;
+}
+
+function liveItem(l, s) {
+  const i = l.info || {};
+  const elsewhere = s.machines.length > 1 || !s.machines.some((m) => m.this && m.name === l.machine);
+  const f = folder(l.project);
+  // the time first: it's what tells these apart, and the end of the line is what gets cut
+  const meta = [l.status === "busy" ? "working" : ago(l.last_activity_s), model(l.model), f && f !== l.label ? f : "",
+    i.branch && !["main", "master"].includes(i.branch) ? i.branch : "", elsewhere ? l.machine : "",
+    l.entrypoint && l.entrypoint !== "cli" ? l.entrypoint : ""].filter(Boolean).join(" · ");
+  // busy: the step it is on; otherwise what it was last asked
+  const doing = l.status === "busy" && i.recent && i.recent.length
+    ? `<span class="doing">→ ${esc(i.recent[0])}${i.subagents ? ` · ${i.subagents} subagent${i.subagents > 1 ? "s" : ""}` : ""}</span>`
+    : i.context || i.prompt ? `<span class="doing q">${esc(i.context || i.prompt)}</span>` : "";
+  const right = l.burn_usd_h >= 0.01
+    ? `${money(l.burn_usd_h)}/h<small>${l.pts_5h != null ? pts(l.pts_5h) + " pts" : money(l.usd_5h)} this window</small>`
+    : l.usd_5h > 0 ? `${l.pts_5h != null ? pts(l.pts_5h) + " pts" : money(l.usd_5h)}<small>this window</small>` : "";
+  const key = "live:" + l.session_id;
+  const top = (l.tips || [])[0];
+  // a session untouched for a day has no cache to lose and nothing running: no nudges
+  const stale = (l.last_activity_s ?? 0) >= 86400 && l.status !== "busy";
+  const tipLine = top && top.usd >= 5 && !stale ? `<span class="tipline">▸ ${esc(top.text)}</span>` : "";
+  const sub = subtitle(l.label, i);
+  return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
+    <div class="row"><span class="dot ${esc(l.status)}"></span>
+      <div class="body"><div class="title">${esc(l.label)}</div>
+        ${sub ? `<div class="sub" title="${esc(sub)}">${kindBadge(i)}${esc(sub)}</div><div class="meta">${esc(meta)}</div>` : `<div class="meta">${kindBadge(i)}${esc(meta)}</div>`}${doing}${tipLine}</div>
+      <div class="right">${right}</div></div>
+    ${sessionDetail(l.session_id, { ...i, tips: stale ? [] : l.tips }, l.project, elsewhere ? l.machine : "", s.now)}</div>`;
+}
+
+function renderNow(s) {
+  const working = s.live.filter((l) => l.status === "busy" || (l.last_activity_s ?? 1e9) < 900);
+  const rest = s.live.filter((l) => !working.includes(l));
+  const idle = rest.filter((l) => (l.last_activity_s ?? 0) < 86400);
+  const old = rest.filter((l) => !idle.includes(l));
+  let h = `<h3>Working now</h3>`;
+  h += working.length ? `<div class="list">${working.map((l) => liveItem(l, s)).join("")}</div>`
+    : `<div class="list"><div class="empty">Nothing running right now.</div></div>`;
+  if (idle.length) {
+    h += `<details class="more" data-k="idle"><summary>Open but idle (${idle.length})</summary><div class="list">${idle.map((l) => liveItem(l, s)).join("")}</div></details>`;
+  }
+  if (old.length) {
+    h += `<details class="more" data-k="old"><summary>Open, untouched for a day or more (${old.length})</summary>
+      <p class="note pad">They cost nothing while they sit there. Close the ones you're done with to keep this list short.</p>
+      <div class="list">${old.map((l) => liveItem(l, s)).join("")}</div></details>`;
+  }
+  // spend by plan window, the unit the limits count in; rolling days only without a meter
+  const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
+  const last = ((s.history || {}).week || [])[0];
+  const row = (title, sub, usd, attrs = "") => `<div class="item${attrs ? " click" : ""}" ${attrs}><span></span><span class="title">${title}</span><span class="right">${money(usd)}</span>${sub ? `<span class="meta">${sub}</span>` : ""}</div>`;
+  let rows = "";
+  if (by["5h"]) rows += row("This 5-hour window", `since ${clock(by["5h"].starts_at)}`, by["5h"].tracked_usd, `data-goperiod="5h:now"`);
+  if (by.week) rows += row("This plan week", `since ${when(by.week.starts_at, s.now)}`, by.week.tracked_usd, `data-goperiod="week:now"`);
+  if (last) rows += row("Last plan week", `${last.pct != null ? Math.round(last.pct) + "% of the limit · " : ""}${when(last.start, s.now)} – ${when(last.end, s.now)}`, last.usd, `data-goperiod="week:${last.end}"`);
+  if (!rows) rows = row("Today", "", s.today_usd) + row("Last 7 days", "", s.week_usd);
+  h += `<h3>Spend <span class="aside">list price, not a bill</span></h3><div class="list">${rows}</div>`;
+  h += `<div class="list"><div class="toggle"><div class="txt">Warn before a limit runs out<small>A notification and a line in Claude Code's status bar, saying what is using it</small></div>
+    <button class="switch" role="switch" aria-checked="${!!s.alerts_on}" data-alerts aria-label="Warn before a limit runs out"></button></div></div>`;
+  return h;
+}
+
+// A window that already reset: "Mon 12:00 – 17:00" or "24 Nov – 1 Dec".
+function periodLabel(name, start, end) {
+  if (name === "week") {
+    const d = (e) => new Date(e * 1000).toLocaleDateString([], { day: "numeric", month: "short" });
+    return d(start) + " – " + d(end);
+  }
+  const t = new Date(end * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return clock(start) + " – " + t;
+}
+
+// The selected window: the current one from the snapshot, or a past one fetched on demand.
+function limitView(s) {
+  const w = state.window, past = (s.history && s.history[w]) || [], sel = state.period[w];
+  const idx = sel == null ? -1 : past.findIndex((p) => p.end === sel);
+  const nav = { older: past[idx + 1], newer: idx > 0 ? past[idx - 1] : idx === 0 ? "now" : null, past };
+  if (sel == null || idx < 0) {
+    const m = (s.meter || []).find((x) => x.name === w);
+    return { ...nav, rows: s.top[w] || [], m, current: true, start: m && m.starts_at };
+  }
+  const v = state.hist[w + ":" + sel];
+  const p = past[idx];
+  return { ...nav, rows: v ? v.rows : null, m: v && v.pct != null ? v : v ? { ...v, pct: null } : null, p, start: p.start, end: p.end };
+}
+
+function renderLimit(s) {
+  const w = state.window, V = limitView(s), rows = V.rows || [], m = V.m;
+  const unit = (r) => (r.pts != null ? pts(r.pts) + " pts" : Math.round(r.share * 100) + "%");
+  let h = `<h3>${V.current && m && m.pct != null ? `${Math.round(m.pct)}% used · by session` : "By session"}
+    <span class="seg"><button data-win="5h" class="${w === "5h" ? "on" : ""}">5 hours</button><button data-win="week" class="${w === "week" ? "on" : ""}">Week</button></span></h3>`;
+  // step back through windows that already reset
+  const when = V.current
+    ? (m ? `This window · since ${clock(m.starts_at)}` : "Last " + (w === "5h" ? "5 hours" : "7 days"))
+    : periodLabel(w, V.start, V.end);
+  const total = V.current ? (m ? m.tracked_usd : null) : V.p.usd;
+  const pctTxt = V.current ? "" : V.p.pct != null ? `${Math.round(V.p.pct)}% · ` : "no reading · ";
+  h += `<div class="winnav">
+    <button class="icon-btn" data-period="${V.older ? V.older.end : ""}" ${V.older ? "" : "disabled"} aria-label="Earlier window" title="Earlier window">‹</button>
+    <span class="when">${esc(when)}</span><span class="tot">${pctTxt}${total != null ? money(total) : ""}</span>
+    <button class="icon-btn" data-period="${V.newer === "now" ? "now" : V.newer ? V.newer.end : ""}" ${V.newer ? "" : "disabled"} aria-label="Later window" title="Later window">›</button></div>`;
+  if (V.rows == null) return h + `<div class="list"><div class="empty">Loading…</div></div>`;
+  h += `<div class="legend">${ORIGINS.filter(([k]) => rows.some((r) => r.origins[k] > 0)).map(([, n, c]) => `<span style="--c:var(${c})">${n}</span>`).join("")}</div>`;
+  // meter points the tracked sessions don't explain: claude.ai chat, the apps, unpaired machines
+  const out = m && m.untracked_pct != null && m.usd_per_pct ? m.untracked_pct : null;
+  const outUsd = out != null ? out * m.usd_per_pct : 0;
+  const showOut = out != null && out >= 1;
+  if (!rows.length && !showOut) {
+    const prev = V.current && V.past[0];
+    const msg = prev
+      ? `The limit reset ${m ? "at " + clock(m.starts_at) : "recently"}. Nothing used since.<br>
+         <button class="link" data-period="${prev.end}">See the window before${prev.pct != null ? ` (${Math.round(prev.pct)}%)` : ""}</button>`
+      : V.current ? "No usage in this window yet." : "Nothing tracked in this window.";
+    return h + `<div class="list"><div class="empty">${msg}</div></div>`;
+  }
+  const max = Math.max(...rows.map((r) => r.usd), showOut ? outUsd : 0, 0.0001);
+  h += `<div class="list">` + rows.map((r) => {
+    const width = (r.usd / max) * 100;
+    const segs = ORIGINS.filter(([k]) => r.origins[k] > 0.0001)
+      .map(([k, n, c]) => `<i style="flex:${r.origins[k]};background:var(${c})" title="${n}: ${money(r.origins[k])}"></i>`).join("");
+    const detail = ORIGINS.filter(([k]) => r.origins[k] > 0.005)
+      .map(([k, n, c]) => `<tr><td><span class="sw" style="--c:var(${c})"></span>${n}</td><td>${money(r.origins[k])} · ${Math.round((r.origins[k] / r.usd) * 100)}%</td></tr>`).join("");
+    const open = state.open.has(r.session_id) ? "open" : "";
+    const i = r.info || {};
+    const sub = subtitle(r.label, i);
+    const where = [r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
+    return `<div class="use ${open}" data-sid="${esc(r.session_id)}">
+      <div class="head"><span class="title">${esc(r.label)}</span><span class="pts">${unit(r)}</span><span class="usd">${money(r.usd)}</span></div>
+      <div class="sub" title="${esc(sub || home(r.project))}">${kindBadge(i)}${esc(sub || folder(r.project))}</div>
+      <div class="stack" style="width:${Math.max(width, 2)}%">${segs}</div>
+      ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<table>${detail}</table><div class="facts">${esc(where)}</div>`)}</div>`;
+  }).join("");
+  if (showOut) {
+    h += `<div class="use out ${state.open.has("out") ? "open" : ""}" data-sid="out">
+      <div class="head"><span class="title">Outside Claude Code</span><span class="pts">≈${pts(out)} pts</span><span class="usd">≈${money(outUsd)}</span></div>
+      <div class="sub">claude.ai chat, desktop & mobile apps, machines not paired</div>
+      <div class="stack" style="width:${Math.max((outUsd / max) * 100, 2)}%"><i class="untracked"></i></div>
+      <div class="detail">Nothing on this Mac records that use, so it's estimated: the meter shows ${Math.round(m.pct)}%,
+        and the sessions above explain ${pts(m.pct - out)} pts of it at ${money(m.usd_per_pct)} per point. The rest happened elsewhere.
+        Pair other machines (Machines tab) to move their share into the list.</div></div>`;
+  }
+  h += `</div>`;
+  h += m && m.calibrated
+    ? `<p class="note">1 pt ≈ ${money(m.usd_per_pct)} at list price, learned from your past windows.${m.pct == null ? " No meter reading for this week: points are estimated from spend." : !showOut ? " Nothing noticeable came from outside Claude Code (claude.ai chat, the apps, unpaired machines) in this window." : ""}</p>`
+    : m && m.pct == null ? `<p class="note">No plan reading for this week (it's from before Tokenhog read your limits), so sessions show their share of tracked spend.</p>`
+    : `<p class="note">Points are an upper bound: tracked spend ÷ what 1% is worth here. Chat on claude.ai and machines that aren't paired also use the limit; that share shows up here once a few windows have been seen.</p>`;
+  return h + subagentBlock() + calibrationBlock(s, w);
+}
+
+// What subagents did and cost over the recommendations' period (computed with them).
+function subagentBlock() {
+  const p = state.recs && state.recs.subagents;
+  if (!p || !p.runs) return "";
+  const row = (g) => `<tr><td>${esc(g.name)}</td><td class="num">${g.runs}</td><td class="num">${money(g.usd)}</td><td class="num">${money(g.median_usd)}</td></tr>`;
+  const table = (title, gs) => `<table><tr><th>${title}</th><th class="num">Runs</th><th class="num">Spend</th><th class="num">Median</th></tr>${gs.map(row).join("")}</table>`;
+  const top = (p.top || []).slice(0, 3).map((r) => `<li>${esc(r.description || r.agent_type)}: ${money(r.usd)}, ${r.requests} requests, peak ${Math.round(r.peak_ctx / 1000)}k</li>`).join("");
+  return `<details class="more" data-k="subagents"><summary>Subagents, last ${state.recs.days} days: ${p.runs} runs, ${money(p.usd)}</summary>
+    <div class="list calib">${table("What they did", p.by_purpose)}${table("Type", p.by_type)}
+    <p class="note">Context peaks at ${Math.round(p.peak_ctx_median / 1000)}k tokens at the median (${Math.round(p.peak_ctx_p90 / 1000)}k for the biggest tenth); re-reading past 100k cost ${money(p.over_100k_usd)}.
+    ${p.nested_runs ? `${p.nested_runs} runs were started by another subagent (${money(p.nested_usd)}).` : ""}</p>
+    ${top ? `<p class="note">Costliest:</p><ul class="runs">${top}</ul>` : ""}</div></details>`;
+}
+
+// What a point costs for each kind of work: the plan meter doesn't charge a headless
+// (claude -p) dollar like a typed one, so each is priced on its own once the data shows it.
+function calibrationBlock(s, w) {
+  const c = s.calibration;
+  if (!c || !c.segs.length) return "";
+  const per = (g) => (w === "week" ? g.week_usd_per_pct : g.usd_per_pct);
+  const shown = c.segs.filter((g) => g.learned || g.share >= 0.01);
+  const rows = shown.map((g) => `<tr><td>${esc(g.label)}</td><td class="num">${per(g) != null ? money(per(g)) : "–"}</td>
+    <td>${g.learned ? `learned · ${g.stretches} stretches` : "shared price"}</td></tr>`).join("");
+  const others = c.segs.length - shown.length;
+  return `<details class="more" data-k="calib"><summary>How points are priced</summary>
+    <div class="list calib"><table><tr><th>Kind of work</th><th>1 pt</th><th></th></tr>${rows}</table>
+    <p class="note">Learned from stretches of 5+ points where one kind of work was most of the spend. The rest use the shared price, ${money(w === "week" ? c.week : c.five)}${others ? `, as do ${others} kinds under 1% of your spend` : ""}.</p></div></details>`;
+}
+
+function recCard(r, R) {
+  // a saving and the spend a finding involves are different numbers: say which is which
+  const saves = r.saving_usd_week != null ? `Saves ≈${money(r.saving_usd_week)}/wk` : r.impact_usd_week ? `${money(r.impact_usd_week)}/wk involved` : "";
+  const line = r.saving_usd_week != null
+    ? [r.impact_usd_week ? `of ${money(r.impact_usd_week)}/wk it touches` : "", r.basis === "measured" ? "measured on your requests" : "estimated",
+       r.saving_pts != null ? `up to ${r.saving_pts < 0.1 ? "<0.1" : r.saving_pts.toFixed(1)}% of your weekly limit` : ""].filter(Boolean).join(" · ")
+    : "saving not estimated: it depends on how you work";
+  const habit = !(r.changes && r.changes.length);
+  const chip = r.applied ? `<span class="chip applied">${habit ? "Tracking" : "Applied"}</span>` : `<span class="chip ${r.tier_label}">${r.tier_label === "advice" ? "Tip" : r.tier_label === "auto" ? "Safe" : "Review"}</span>`;
+  const hide = `<button class="link quiet" data-hide="${esc(r.id)}" title="Don't show this again (Settings brings it back)">Hide</button>`;
+  let acts = "";
+  if (r.applied) {
+    acts = `<div class="acts"><button class="btn" data-undo="${esc(r.applied)}">${habit ? "Stop tracking" : "Undo"}</button><span class="note">${habit ? "Measured day by day under Applied." : "Takes effect in new sessions."}</span></div>`;
+  } else if (!habit) {
+    if (state.confirm === r.id) {
+      acts = `<div class="preview">${r.preview.map((p) => `<p>${esc(home(p.replace(/^would (set|create|edit) /, "$1 ")))}</p>`).join("")}<p class="note">A backup is made first. Undo restores it exactly.</p></div>
+        <div class="acts"><button class="btn primary" data-apply="${esc(r.id)}">Apply</button><button class="btn" data-cancel>Cancel</button></div>`;
+    } else {
+      acts = `<div class="acts"><button class="btn" data-confirm="${esc(r.id)}">Apply…</button>${hide}</div>`;
+    }
+  } else if (r.metric && r.metric.kind !== "none") {
+    acts = `<div class="acts"><button class="btn" data-track="${esc(r.id)}" title="Measure it day by day while you change how you work">Track</button>${hide}</div>`;
+  } else {
+    acts = `<div class="acts">${hide}</div>`;
+  }
+  return `<div class="card${state.focus === r.id ? " focus" : ""}" id="fix-${esc(r.id)}">
+    <div class="top">${chip}<span class="save">${saves}</span></div>
+    <div class="ctitle">${esc(r.title)}</div><div class="cline">${esc(line)}</div>
+    <details data-k="why-${esc(r.id)}"><summary>Why, and what to do</summary><ul>${r.evidence.map((e) => `<li>${esc(home(e))}</li>`).join("")}</ul><p class="fix">${esc(home(r.fix))}</p></details>
+    ${acts}</div>`;
+}
+
+function renderFixes(s) {
+  const R = state.recs;
+  if (!R) return `<div class="empty">Looking for savings…</div>`;
+  const fixes = R.recs.filter((r) => r.saving_usd_week != null);
+  const know = R.recs.filter((r) => r.saving_usd_week == null);
+  const big = know.filter((r) => r.impact_usd_week >= 25), small = know.filter((r) => r.impact_usd_week < 25);
+  let h = "";
+  const g = R.given_back;
+  if (g && g.usd_week > 0) {
+    h += `<div class="list"><div class="item"><span></span><span class="title">Your fixes give back ${g.pct_week != null ? `≈${g.pct_week.toFixed(1)}% of your weekly limit` : `≈${money(g.usd_week)}/wk`}</span>
+      <span class="meta">${money(g.usd_week)}/wk at list price, measured on your requests since each was applied · ${g.fixes} fix${g.fixes === 1 ? "" : "es"}</span></div></div>`;
+  }
+  h += `<h3>Savings <span class="aside">last ${R.days} days · ${money(R.total_usd)} spent</span></h3>`;
+  h += fixes.length ? fixes.map((r) => recCard(r, R)).join("") : `<div class="list"><div class="empty">Nothing worth changing right now.</div></div>`;
+  if (big.length) h += `<h3>Worth knowing <span class="aside">where the money goes</span></h3>` + big.map((r) => recCard(r, R)).join("");
+  if (small.length) h += `<details class="more" data-k="small"><summary>Smaller findings (${small.length})</summary>${small.map((r) => recCard(r, R)).join("")}</details>`;
+  const live = R.applied.filter((a) => !a.undone_at), past = R.applied.filter((a) => a.undone_at);
+  if (live.length) h += `<h3>Applied and tracked <span class="aside">each change against the days before it</span></h3>` + live.map(trackedCard).join("");
+  if (past.length) h += `<details class="more" data-k="past"><summary>Undone (${past.length})</summary><div class="list">` + past.map((a) =>
+    `<div class="item"><span class="dot"></span><span class="title">${esc(a.title)}</span><span class="right" style="grid-row:span 2"></span>
+      <span class="meta">${esc(new Date(a.applied_at).toLocaleDateString())} to ${esc(new Date(a.undone_at).toLocaleDateString())}${a.reverted ? " · undone automatically: " + esc(a.reverted) : ""}</span></div>`).join("") + `</div></details>`;
+  h += `<div class="list"><div class="toggle"><div class="txt">Apply safe fixes automatically<small>Only changes that affect cost and nothing else, and that can be measured. Each is logged and measured; one that saves nothing is undone by itself (see Settings).</small></div>
+    <button class="switch" role="switch" aria-checked="${s.auto_apply}" data-auto aria-label="Auto-apply safe fixes"></button></div></div>`;
+  return h + `<p class="note">Estimates use list prices and the last ${R.days} days. Limit percentages are upper bounds.</p>`;
+}
+
+// ---- tracking ---------------------------------------------------------------------
+const ADOPT = { in_effect: ["In effect", "good"], not_working: ["Not in effect", "crit"], waiting: ["Waiting", "warn"], habit: ["Tracking", ""] };
+
+// One bar per day: the metric's share of that day's spend; after the change in accent.
+function spark(points) {
+  const v = points.map((p) => (p.spend >= 0.5 && p.share != null ? p.share : null));
+  const max = Math.max(...v.filter((x) => x != null), 0);
+  if (!max || points.length < 2) return "";
+  const W = 320, H = 40, n = points.length, bw = W / n;
+  let bars = "", mark = null;
+  points.forEach((p, i) => {
+    if (p.after && mark == null) mark = i * bw;
+    if (v[i] == null) return;
+    const h = Math.max(1.5, (v[i] / max) * (H - 4));
+    bars += `<rect x="${(i * bw + 1).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" class="${p.after ? "a" : "b"}"><title>${esc(p.day)}: ${(v[i] * 100).toFixed(1)}%</title></rect>`;
+  });
+  const m = mark != null ? `<line x1="${mark.toFixed(1)}" x2="${mark.toFixed(1)}" y1="0" y2="${H}" class="m"/>` : "";
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Share of spend per day, before and after">${bars}${m}</svg>`;
+}
+
+function trackedCard(a) {
+  const o = a.outcome, t = a.tracking || {}, ad = t.adoption || {};
+  const habit = !a.changes.length;
+  const [label, cls] = ADOPT[ad.state] || ["", ""];
+  let res = "";
+  if (o.state === "measured") {
+    const pct = o.saving_pct_week != null ? ` · ${Math.abs(o.saving_pct_week).toFixed(1)}% of your week` : "";
+    const word = { worked: "Worked", partial: "Partly worked", "no effect": "No effect", "costs more": "Costs more", unclear: "Too early to tell", "cheaper, more rework": "Cheaper, but more rework" }[o.verdict] || o.verdict;
+    res = `<div class="verdict ${o.verdict === "worked" || o.verdict === "partial" ? "good" : o.verdict === "unclear" ? "" : "warn"}">${esc(word)}${o.confident ? "" : o.verdict === "unclear" ? "" : " (early)"}</div>
+      <div class="cline">${o.saving_usd_week >= 0 ? "Saving" : "Costing"} ≈${money(Math.abs(o.saving_usd_week))}/wk${pct} · range ${smoney(o.low_usd_week)} to ${smoney(o.high_usd_week)}${a.estimated_saving_usd_week ? ` · expected ≈${money(a.estimated_saving_usd_week)}` : ""}</div>
+      <div class="cline">${esc(a.measures)}: ${(o.before * 100).toFixed(1)}% of spend before, ${(o.after * 100).toFixed(1)}% after · ${o.days.toFixed(1)} days</div>`;
+  } else if (o.state === "measuring") {
+    res = `<div class="cline">Measuring: ${esc(a.measures)} was ${(o.before * 100).toFixed(1)}% of spend before. A first result after a day of use.</div>`;
+  }
+  const guards = (t.guardrails || []).filter((g) => Math.abs(g.change) >= 0.1);
+  const g = guards.length ? `<ul class="guards">${guards.map((x) => `<li class="${x.worse ? "warn" : ""}">${esc(x.label)} ${x.change > 0 ? "+" : ""}${Math.round(x.change * 100)}%</li>`).join("")}</ul>` : "";
+  return `<div class="card tracked">
+    <div class="top">${label ? `<span class="chip ${cls}">${label}</span>` : ""}<span class="save">${esc(new Date(a.applied_at).toLocaleDateString())}${a.auto ? " · auto" : ""}</span></div>
+    <div class="ctitle">${esc(a.title)}</div>
+    ${ad.detail && ad.state !== "in_effect" ? `<div class="cline adopt">${esc(ad.detail)}</div>` : ad.detail ? `<div class="cline">${esc(ad.detail)}</div>` : ""}
+    ${spark(t.series || [])}${res}${g}
+    <div class="acts"><button class="btn" data-undo="${esc(a.id)}">${habit ? "Stop tracking" : "Undo"}</button></div></div>`;
+}
+
+// ---- settings ---------------------------------------------------------------------
+function prefValue(p) {
+  if (p.kind === "num") return Number(p.value).toLocaleString("en-US");
+  if (p.kind === "list") return (p.value || []).join(", ");
+  return String(p.value);
+}
+
+function renderSettings() {
+  const P = state.prefs;
+  if (!P) return `<div class="empty">Loading settings…</div>`;
+  let h = `<p class="note pad"><button class="link" data-back>‹ Back</button> · The same settings as <code>tokenhog config</code>.</p>`;
+  let section = "";
+  for (const p of P) {
+    if (p.section !== section) {
+      if (section) h += `</div>`;
+      section = p.section;
+      h += `<h3>${esc(section)}</h3><div class="list">`;
+    }
+    const reset = p.changed ? `<button class="link quiet" data-prefreset="${esc(p.key)}" title="Back to ${esc(String(p.kind === "list" ? "none" : p.default))}">Reset</button>` : "";
+    let ctl = "";
+    if (p.kind === "bool") ctl = `<button class="switch" role="switch" aria-checked="${p.value}" data-prefbool="${esc(p.key)}" aria-label="${esc(p.label)}"></button>`;
+    else if (p.kind === "num") ctl = `<span class="numin"><input type="number" data-prefnum="${esc(p.key)}" value="${p.value}" min="${p.min}" max="${p.max}" step="any" aria-label="${esc(p.label)}"><small>${esc(p.unit)}</small></span>`;
+    else if (p.kind === "choice") ctl = `<select data-prefchoice="${esc(p.key)}" aria-label="${esc(p.label)}">${p.options.map((o) => `<option ${o === p.value ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+    else ctl = (p.value || []).length ? `<span class="chips">${p.value.map((v) => `<button class="chip x" data-unhide="${esc(v)}" title="Show again">${esc(v)} ×</button>`).join("")}</span>` : `<span class="note">none</span>`;
+    h += `<div class="toggle pref"><div class="txt">${esc(p.label)} ${reset}<small>${esc(p.help)}</small></div>${ctl}</div>`;
+  }
+  return h + `</div>`;
+}
+
+async function loadPrefs() {
+  try { state.prefs = await invoke("prefs"); } catch (e) { toast(String(e)); }
+  render();
+}
+
+async function setPref(key, value) {
+  try {
+    state.prefs = await invoke("set_pref", { key, value });
+    state.recs = await invoke("recs", { fresh: true });
+  } catch (e) { toast(String(e)); }
+  render();
+}
+
+const MARK = { ok: ["✓", "good"], warn: ["!", "warn"], fail: ["✕", "crit"], info: ["·", ""] };
+
+function renderChecks(d) {
+  return `<div class="list">` + d.checks.map((c) => {
+    const [m, cls] = MARK[c.level];
+    const detail = c.detail ? `<div class="cdetail">${esc(c.detail).replace(/\n/g, "<br>")}</div>` : "";
+    const fix = c.fix ? `<div class="cmd"><code>${esc(c.fix)}</code><button class="btn" data-copy="${esc(c.fix)}">Copy</button></div>` : "";
+    return `<div class="check"><span class="mark status ${cls}">${m}</span><div><div>${esc(c.title)}</div>${detail}${fix}</div></div>`;
+  }).join("") + `</div>`;
+}
+
+function renderPair(s, d) {
+  const P = state.pair;
+  const addrs = (d && d.addresses) || [];
+  if (!P.host && addrs.length) P.host = addrs[0].ip;
+  const kind = { lan: "same network", overlay: "VPN", public: "public" };
+  let h = `<h3>Add a machine</h3><div class="list"><div class="steps">
+    <label class="field"><span>Name</span><input id="pair-name" placeholder="e.g. trading-box" value="${esc(P.name)}" spellcheck="false"></label>
+    <div class="seg wide">${[["lan", "Same network"], ["net", "Internet"], ["ssh", "SSH"]].map(([k, n]) =>
+      `<button data-pmode="${k}" class="${P.mode === k ? "on" : ""}">${n}</button>`).join("")}</div>`;
+  if (P.mode === "net") {
+    h += renderPublic(d);
+  } else if (P.mode === "lan") {
+    if (!s.hub_port) {
+      h += `<p class="note">Turn on “Accept other machines” above first.</p>`;
+    } else {
+      h += `<label class="field"><span>Reach this Mac at</span><select id="pair-host">${addrs.map((a) => `<option value="${esc(a.ip)}" ${a.ip === P.host ? "selected" : ""}>${esc(a.ip)} · ${kind[a.kind]} (${esc(a.iface)})</option>`).join("")}<option value="__custom" ${P.custom ? "selected" : ""}>Other address or relay…</option></select></label>`;
+      if (P.custom) h += `<label class="field"><span>Address</span><input id="pair-custom" placeholder="host or host:port" value="${esc(P.customHost || "")}" spellcheck="false"></label>`;
+      h += `<div class="acts"><button class="btn primary" data-paircode>Create join code</button></div>`;
+      if (P.code) {
+        h += `<p class="note">On the other machine, with tokenhog installed, run (one use, valid 15 min):</p>
+          <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>
+          <p class="note">${P.joined ? `<span class="status good">✓ ${esc(P.joined)} paired</span>` : "Waiting for it to connect…"}</p>`;
+      }
+    }
+  } else {
+    h += `<label class="field"><span>SSH to</span><input id="pair-target" placeholder="user@host or ~/.ssh/config alias" value="${esc(P.target)}" spellcheck="false" autocapitalize="off"></label>
+      <p class="note">This Mac keeps an SSH tunnel open to it, so it works through NAT with no open ports. Needs SSH key login (no password prompts).</p>
+      <div class="acts"><button class="btn primary" data-pairssh ${P.busy ? "disabled" : ""}>${P.busy ? "Connecting…" : "Connect & pair"}</button></div>`;
+    if (P.log.length) h += `<div class="preview">${P.log.map((l) => `<p>${esc(l)}</p>`).join("")}</div>`;
+    if (P.result) {
+      const r = P.result;
+      h += r.result === "paired"
+        ? `<p class="note"><span class="status good">✓ ${esc(r.machine)} paired</span> (${esc(r.os)}). Its usage arrives whenever this Mac is awake.</p>`
+        : `<p class="note">The tunnel is ready, but tokenhog isn't installed there (${esc(r.os)}). Install it, then run:</p>
+           <div class="cmd"><code>${esc(r.join_line)}</code><button class="btn" data-copy="${esc(r.join_line)}">Copy</button></div>`;
+    }
+    if (P.error) h += `<p class="note"><span class="status crit">✕</span> ${esc(P.error)}</p>`;
+  }
+  return h + `</div></div>`;
+}
+
+// Internet: a public tunnel to this hub through a tool on this Mac, then join codes for that address.
+const TUNNELS = [
+  ["ngrok", "Fixed address that never changes. Needs a free ngrok account."],
+  ["bore", "No account. Uses the public bore.pub relay."],
+  ["cloudflared", "No account. The address changes whenever it restarts."],
+];
+function renderPublic(d) {
+  const P = state.pair;
+  if (!d) return `<p class="note">Checking…</p>`;
+  const e = d.expose, st = d.expose_status;
+  if (e && st && st.state === "up" && st.url) {
+    let h = `<p class="note"><span class="status good">● Public</span> ${esc(st.url)} <span class="sep">·</span> via ${esc(e.tool === "url" ? "your address" : e.tool)}
+      <button class="link" data-expose="">Turn off</button></p>
+      <p class="note">Any machine, on any network, can join with a code. Traffic is end-to-end sealed; ${esc(e.tool === "url" ? "your proxy" : e.tool)} only sees ciphertext.</p>
+      <div class="acts"><button class="btn primary" data-paircode="public">Create join code</button></div>`;
+    if (P.code && P.code.public) {
+      h += `<p class="note">On the other machine, with tokenhog installed, run (one use, valid 15 min):</p>
+        <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>
+        <p class="note">${P.joined ? `<span class="status good">✓ ${esc(P.joined)} paired</span>` : "Waiting for it to connect…"}</p>`;
+    }
+    return h;
+  }
+  if (e) {
+    const down = st && st.state === "down";
+    return `<p class="note">${down ? `<span class="status crit">✕ ${esc(e.tool)} isn't running</span>` : `<span class="status warn">● Starting ${esc(e.tool)}…</span>`}
+        <button class="link" data-expose="">Turn off</button></p>
+      ${down && st.error ? `<p class="note">${esc(st.error)}</p>` : ""}
+      ${down && /add-authtoken/.test(st.error || "") ? `<div class="cmd"><code>ngrok config add-authtoken &lt;token&gt;</code><button class="btn" data-copy="ngrok config add-authtoken ">Copy</button></div>
+        <p class="note">Your token is on dashboard.ngrok.com after a free sign-up. Then retry.</p>` : ""}
+      ${down ? `<div class="acts"><button class="btn" data-expose="${esc(e.tool === "url" ? e.url : e.tool)}">Retry</button></div>` : ""}`;
+  }
+  const have = Object.fromEntries((d.tools || []).map((t) => [t.name, t.found]));
+  return `<p class="note">Put this Mac's hub on the internet through a tunnel tool, so machines anywhere can send their usage. Only sealed data passes through it.</p>` +
+    TUNNELS.map(([t, why]) => `<div class="tunnel-opt"><div><b>${t}</b>${have[t] ? ` <span class="status good">installed</span>` : ""}<small>${esc(why)}</small></div>
+      ${have[t] ? `<button class="btn ${t === "ngrok" ? "primary" : ""}" data-expose="${t}">Use</button>` : `<span class="muted">not installed</span>`}</div>`).join("") +
+    `<label class="field"><span>Or your own address</span><input id="pub-url" placeholder="https://hub.example.com" value="${esc(P.ownUrl || "")}" spellcheck="false" autocapitalize="off"></label>
+     <div class="acts"><button class="btn" data-expose="__own">Use this address</button></div>`;
+}
+
+const OS = { macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" };
+function renderMachines(s) {
+  const d = state.doctor;
+  const isHub = !!s.hub_port;
+  let h = `<div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
+    <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
+  h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
+      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2"></span>
+      <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}</span></div>`).join("") + `</div>`;
+  if (d && d.tunnels.length) {
+    h += `<h3>SSH tunnels</h3><div class="list">` + d.tunnels.map((t) => `<div class="item"><span class="dot ${t.state === "up" ? "busy" : t.state === "connecting" ? "active" : ""}"></span>
+      <span class="title">${esc(t.ssh)}</span><span class="right" style="grid-row:span 2"><button class="btn" data-untunnel="${esc(t.ssh)}">Remove</button></span>
+      <span class="meta">${esc(t.state)}${t.error ? " · " + esc(t.error) : ""}</span></div>`).join("") + `</div>`;
+  }
+  h += renderPair(s, d);
+  h += `<h3>Connection check <span class="aside"><button class="link" data-redoctor>Run again</button></span></h3>`;
+  h += d ? renderChecks(d) : `<div class="list"><div class="empty">Checking…</div></div>`;
+  return h;
+}
+
+function render() {
+  const s = state.snap;
+  if (!s) return;
+  renderBanner(s);
+  renderMeters(s);
+  $("#spend").textContent = money(s.today_usd) + " today";
+  const n = state.recs ? state.recs.recs.filter((r) => r.changes.length && !r.applied).length : 0;
+  $("#fix-count").textContent = n ? String(n) : "";
+  const panel = $("#panel");
+  const ae = document.activeElement;
+  if (ae && panel.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "SELECT")) { updated(); return; }
+  const top = panel.scrollTop;
+  // the 5 s refresh rebuilds the panel: keep whatever the user expanded
+  const opened = new Set([...panel.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
+  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, settings: renderSettings }[state.tab](s);
+  panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
+  panel.scrollTop = top;
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
+  updated();
+}
+
+function updated() {
+  if (!state.snap) return;
+  const age = state.snap.meter_age_s;
+  $("#updated").textContent = "Updated " + ago((Date.now() - state.at) / 1000) + (age != null ? " · meter " + ago(age) : "");
+}
+
+// ---- data -------------------------------------------------------------------------
+async function load(fresh = false) {
+  try {
+    state.snap = await invoke("snapshot");
+    state.at = Date.now();
+    render();
+  } catch (e) {
+    $("#panel").innerHTML = `<div class="empty">Couldn't read the database: ${esc(e)}</div>`;
+  }
+  if (state.tab === "machines" && (fresh || Date.now() - state.doctorAt > 15000)) loadDoctor();
+  const P = state.pair;
+  if (P.code && !P.joined && state.snap) {
+    const added = state.snap.machines.find((m) => !m.this && !P.known.includes(m.name));
+    if (added) { P.joined = added.name; toast(added.name + " paired"); render(); }
+  }
+  try {
+    state.recs = await invoke("recs", { fresh });
+    render();
+  } catch (e) {
+    state.recs = { days: 7, total_usd: 0, recs: [], applied: [], usd_per_pt: null };
+  }
+}
+
+async function loadDoctor() {
+  state.doctorAt = Date.now();
+  try { state.doctor = await invoke("doctor"); render(); } catch (e) { toast(String(e)); }
+}
+
+async function act(fn) {
+  if (state.busy) return;
+  state.busy = true;
+  document.querySelectorAll("#panel button").forEach((b) => (b.disabled = true));
+  try {
+    await fn();
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    state.busy = false;
+    state.confirm = null;
+    await load(true);
+  }
+}
+
+async function showPeriod(w, end) {
+  state.period[w] = end;
+  render();
+  try { state.hist[w + ":" + end] = await invoke("window_usage", { name: w, end }); }
+  catch (err) { toast(String(err)); state.period[w] = null; }
+  render();
+}
+
+// From a session tip to its card in Fixes, opened and outlined.
+function goFix(id) {
+  state.tab = "fixes"; state.confirm = null; state.focus = id;
+  render();
+  const el = document.getElementById("fix-" + id);
+  if (el) {
+    const det = el.closest("details");
+    if (det) det.open = true;
+    el.querySelector("details") && (el.querySelector("details").open = true);
+    el.scrollIntoView({ block: "start" });
+  } else toast("That fix is no longer suggested.");
+  setTimeout(() => { state.focus = null; const e = document.getElementById("fix-" + id); if (e) e.classList.remove("focus"); }, 2500);
+}
+
+// ---- events -----------------------------------------------------------------------
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("button, .use, [data-goperiod]");
+  if (!t) return;
+  if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
+  const d = t.dataset;
+  if (d.tab) { state.tab = d.tab; state.confirm = null; $("#panel").scrollTop = 0; render(); if (d.tab === "machines") loadDoctor(); return; }
+  if (d.pmode) { state.pair.mode = d.pmode; state.pair.error = null; render(); return; }
+  if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
+  if ("hub" in d) {
+    return act(async () => {
+      const on = !(state.snap && state.snap.hub_port);
+      const r = await invoke("hub_set", { on });
+      toast(on ? (r.restarted ? "Other machines can now pair with this Mac." : "Saved. Start the agent: tokenhog agent install") : "This Mac no longer accepts other machines.");
+      setTimeout(loadDoctor, 1500);
+    });
+  }
+  if ("expose" in d) {
+    const tool = d.expose === "__own" ? (state.pair.ownUrl || "").trim() : d.expose;
+    if (d.expose === "__own" && !/^https?:\/\//.test(tool)) { toast("Enter an address starting with https://"); return; }
+    return act(async () => {
+      await invoke("expose_set", { tool: tool || null });
+      toast(tool ? "Opening the tunnel…" : "Public tunnel closed.");
+      state.doctor = null; render();
+      for (const wait of [2500, 4000, 6000]) { await new Promise((r) => setTimeout(r, wait)); await loadDoctor(); if (!state.doctor || !state.doctor.expose_status || state.doctor.expose_status.state !== "starting") break; }
+    });
+  }
+  if ("paircode" in d) {
+    const P = state.pair;
+    const pub = d.paircode === "public" && state.doctor && state.doctor.expose_status ? state.doctor.expose_status.url : null;
+    const host = pub || (P.custom ? P.customHost : P.host);
+    if (!host) { toast("Pick an address"); return; }
+    try {
+      P.code = { ...(await invoke("pair_code", { name: P.name, host })), public: !!pub };
+      P.known = state.snap.machines.map((m) => m.name);
+      P.joined = null;
+      render();
+    } catch (e) { toast(String(e)); }
+    return;
+  }
+  if ("pairssh" in d) {
+    const P = state.pair;
+    if (!P.target.trim()) { toast("Enter user@host"); return; }
+    P.busy = true; P.log = []; P.result = null; P.error = null; render();
+    try { P.result = await invoke("pair_ssh", { target: P.target, name: P.name }); }
+    catch (e) { P.error = String(e); }
+    P.busy = false;
+    await load(true);
+    return;
+  }
+  if (d.untunnel) {
+    return act(async () => { await invoke("tunnel_remove", { ssh: d.untunnel }); toast("Tunnel removed"); setTimeout(loadDoctor, 1500); });
+  }
+  if (d.win) { state.window = d.win; render(); return; }
+  if (d.gofix) { goFix(d.gofix); return; }
+  if (d.setup) {
+    const step = d.setup;
+    return act(async () => {
+      await invoke("setup_step", { step });
+      toast(step === "agent" ? "The agent is running and starts at login." : "Set up. Claude Code sessions report your limits from their next reply.");
+    });
+  }
+  if (d.showsess) {
+    state.tab = "now"; state.open.add("live:" + d.showsess); render();
+    const el = document.querySelector(`[data-sid="live:${CSS.escape(d.showsess)}"]`);
+    if (el) { const det = el.closest("details"); if (det) det.open = true; el.scrollIntoView({ block: "start" }); }
+    return;
+  }
+  if (d.winShow) { state.tab = "limit"; state.window = d.winShow; state.period[d.winShow] = null; $("#panel").scrollTop = 0; render(); return; }
+  if ("alerts" in d) {
+    return act(async () => {
+      const on = await invoke("set_alerts", { on: !(state.snap && state.snap.alerts_on) });
+      toast(on ? "You'll be warned before a limit runs out." : "Limit warnings off.");
+    });
+  }
+  if (d.goperiod) {
+    const [w, p] = d.goperiod.split(":");
+    state.tab = "limit"; state.window = w; state.period[w] = null; $("#panel").scrollTop = 0; render();
+    if (p !== "now") showPeriod(w, Number(p));
+    return;
+  }
+  if ("period" in d) {
+    const w = state.window;
+    if (d.period === "now" || d.period === "") { state.period[w] = null; render(); return; }
+    return showPeriod(w, Number(d.period));
+  }
+  if (d.copy) { e.stopPropagation(); await navigator.clipboard.writeText(d.copy).catch(() => {}); toast("Copied"); return; }
+  if (d.confirm) { state.confirm = d.confirm; render(); return; }
+  if ("cancel" in d) { state.confirm = null; render(); return; }
+  if (d.track) {
+    return act(async () => { await invoke("track", { id: d.track }); toast("Tracking it. Results appear under Applied after a day."); });
+  }
+  if (d.hide) {
+    return act(async () => { await invoke("hide_rec", { id: d.hide, hidden: true }); toast("Hidden. Settings › Hidden recommendations brings it back."); });
+  }
+  if (d.unhide) {
+    await invoke("hide_rec", { id: d.unhide, hidden: false }).catch((e) => toast(String(e)));
+    return loadPrefs();
+  }
+  if (d.prefbool) {
+    const p = state.prefs.find((x) => x.key === d.prefbool);
+    return setPref(p.key, String(!p.value));
+  }
+  if (d.prefreset) return setPref(d.prefreset, null);
+  if ("back" in d) { state.tab = state.back || "now"; render(); return; }
+  if (d.apply) {
+    return act(async () => {
+      const r = await invoke("apply", { id: d.apply });
+      toast(r.action ? "Applied. New Claude Code sessions use it." : "Already in place.");
+    });
+  }
+  if (d.undo) {
+    return act(async () => {
+      const r = await invoke("undo", { action: d.undo, force: false });
+      toast(r.complete ? "Undone. Your settings are back as they were." : r.log.join(" "));
+    });
+  }
+  if ("auto" in d) {
+    return act(async () => {
+      const on = await invoke("set_auto", { on: d.auto === "" ? !(state.snap && state.snap.auto_apply) : true });
+      toast(on ? "Safe fixes will be applied automatically." : "Auto-apply off.");
+    });
+  }
+  if (t.classList.contains("use")) {
+    const sid = d.sid;
+    state.open.has(sid) ? state.open.delete(sid) : state.open.add(sid);
+    t.classList.toggle("open");
+    return;
+  }
+});
+
+document.addEventListener("input", (e) => {
+  const P = state.pair, id = e.target.id;
+  if (id === "pair-name") P.name = e.target.value;
+  if (id === "pair-target") P.target = e.target.value;
+  if (id === "pair-custom") P.customHost = e.target.value;
+  if (id === "pub-url") P.ownUrl = e.target.value;
+});
+document.addEventListener("change", (e) => {
+  const d = e.target.dataset;
+  if (d.prefnum) { setPref(d.prefnum, e.target.value); e.target.blur(); return; }
+  if (d.prefchoice) { setPref(d.prefchoice, e.target.value); e.target.blur(); return; }
+  if (e.target.id === "pair-host") {
+    const P = state.pair;
+    P.custom = e.target.value === "__custom";
+    if (!P.custom) P.host = e.target.value;
+    e.target.blur();
+    render();
+  }
+});
+T.event.listen("pair-log", (e) => { state.pair.log.push(e.payload); if (document.activeElement) document.activeElement.blur(); render(); });
+
+$("#refresh").addEventListener("click", async () => {
+  $("#refresh").classList.add("spin");
+  await load(true);
+  setTimeout(() => $("#refresh").classList.remove("spin"), 300);
+});
+$("#quit").addEventListener("click", () => invoke("quit"));
+$("#settings").addEventListener("click", () => {
+  if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
+  state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") invoke("hide"); });
+
+let timer = null;
+function poll(on) {
+  clearInterval(timer);
+  timer = on ? setInterval(() => load(false), 5000) : null;
+}
+T.event.listen("popover", (e) => { if (e.payload) load(false); poll(e.payload); });
+setInterval(updated, 1000);
+load(false);

@@ -1,0 +1,417 @@
+//! Tokenhog menu bar app: a tray icon showing the plan meter, and a popover with
+//! live sessions, who used the limit, and recommendations you can apply/undo.
+//!
+//! It reads the same local database the agent writes (WAL: concurrent readers are
+//! fine) and changes settings only through `tokenhog_core::actions`, so every
+//! change is backed up, journaled and undoable exactly like `tokenhog apply`.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod gauge;
+
+use serde_json::{json, Value};
+use std::fs::{File, OpenOptions};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+use tokenhog_core::doctor::agent_running;
+use tokenhog_core::{actions, calib, config, dash, db, doctor, net, paths, remote, wire};
+
+const W: f64 = 380.0;
+const H: f64 = 620.0;
+
+#[derive(Default)]
+struct State {
+    recs: Mutex<Option<(Instant, Value)>>,
+    hidden_at: Mutex<Option<Instant>>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+#[tauri::command]
+async fn snapshot() -> Result<Value, String> {
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    let s = dash::snapshot(&conn, chrono::Utc::now().timestamp(), &config::machine_name()).map_err(err)?;
+    let mut v = serde_json::to_value(s).map_err(err)?;
+    v["agent_running"] = json!(agent_running());
+    v["statusline_installed"] = json!(statusline_installed());
+    v["alerts_on"] = json!(alerts_on());
+    Ok(v)
+}
+
+/// "Who used it" for a window that already reset.
+#[tauri::command]
+async fn window_usage(name: String, end: i64) -> Result<Value, String> {
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    let w = dash::window_usage(&conn, &name, end, chrono::Utc::now().timestamp()).map_err(err)?;
+    serde_json::to_value(w).map_err(err)
+}
+
+fn statusline_installed() -> bool {
+    config::read_json(&paths::claude_settings())
+        .ok()
+        .and_then(|s| s.get("statusLine")?.get("command")?.as_str().map(|c| c.contains("tokenhog") && c.contains("statusline")))
+        .unwrap_or(false)
+}
+
+/// Recommendations take ~0.3 s, so they're cached for 5 minutes unless `fresh`.
+#[tauri::command]
+async fn recs(fresh: bool, state: tauri::State<'_, State>) -> Result<Value, String> {
+    if !fresh {
+        if let Some((t, v)) = state.recs.lock().unwrap().as_ref() {
+            if t.elapsed() < Duration::from_secs(300) {
+                return Ok(v.clone());
+            }
+        }
+    }
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    let v = serde_json::to_value(dash::recs(&conn, 7).map_err(err)?).map_err(err)?;
+    *state.recs.lock().unwrap() = Some((Instant::now(), v.clone()));
+    Ok(v)
+}
+
+#[tauri::command]
+async fn apply(id: String, state: tauri::State<'_, State>) -> Result<Value, String> {
+    let f = actions::find(&id, 7).map_err(err)?;
+    if f.id != id {
+        return Err("the list changed; refresh and try again".into());
+    }
+    let mut log = Vec::new();
+    let res = actions::record(&f, false, false, &mut log).map_err(err)?;
+    *state.recs.lock().unwrap() = None;
+    Ok(json!({ "action": res.map(|a| a.id), "log": log }))
+}
+
+/// Measure an advice recommendation while the user changes the habit.
+#[tauri::command]
+async fn track(id: String, state: tauri::State<'_, State>) -> Result<Value, String> {
+    let f = actions::find(&id, 7).map_err(err)?;
+    let a = actions::track(&f).map_err(err)?;
+    *state.recs.lock().unwrap() = None;
+    Ok(json!({ "action": a.id }))
+}
+
+/// Every setting with its value, default and range (the settings view is built from it).
+#[tauri::command]
+async fn prefs() -> Result<Value, String> {
+    serde_json::to_value(tokenhog_core::prefs::views()).map_err(err)
+}
+
+/// Change one setting (value null: back to the default).
+#[tauri::command]
+async fn set_pref(key: String, value: Value, state: tauri::State<'_, State>) -> Result<Value, String> {
+    use tokenhog_core::prefs;
+    let v = match value {
+        Value::Null => None,
+        Value::String(s) => Some(prefs::parse(&key, &s).map_err(err)?),
+        other => Some(prefs::parse(&key, &other.to_string()).map_err(err)?),
+    };
+    prefs::set(&key, v).map_err(err)?;
+    *state.recs.lock().unwrap() = None;
+    serde_json::to_value(prefs::views()).map_err(err)
+}
+
+/// Hide a recommendation (or show it again).
+#[tauri::command]
+async fn hide_rec(id: String, hidden: bool, state: tauri::State<'_, State>) -> Result<(), String> {
+    tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, hidden).map_err(err)?;
+    *state.recs.lock().unwrap() = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn undo(action: String, force: bool, state: tauri::State<'_, State>) -> Result<Value, String> {
+    let mut log = Vec::new();
+    let (_, all) = actions::undo(Some(&action), force, &mut log).map_err(err)?;
+    *state.recs.lock().unwrap() = None;
+    Ok(json!({ "complete": all, "log": log }))
+}
+
+/// Limit warnings (notifications and the status line), on unless turned off.
+fn alerts_on() -> bool {
+    tokenhog_core::guard::alerts_on()
+}
+
+#[tauri::command]
+async fn set_alerts(on: bool) -> Result<bool, String> {
+    let mut cfg = config::load();
+    cfg["limit_alerts"] = json!(on);
+    config::save(&cfg).map_err(err)?;
+    Ok(alerts_on())
+}
+
+#[tauri::command]
+async fn set_auto(on: bool) -> Result<bool, String> {
+    actions::set_auto(on).map_err(err)?;
+    Ok(actions::auto_enabled())
+}
+
+// ---- machines ---------------------------------------------------------------------------
+
+/// One-click setup from the banners: runs the installed `tokenhog` command line, so the
+/// status line and the login service point at it (not at the app).
+#[tauri::command]
+async fn setup_step(step: String) -> Result<String, String> {
+    let args: &[&str] = match step.as_str() {
+        "agent" => &["agent", "install"],
+        "statusline" => &["setup"],
+        _ => return Err(format!("unknown step: {step}")),
+    };
+    let cli = tokenhog_core::paths::cli().ok_or_else(|| {
+        "The tokenhog command line isn't installed. Install it with: \
+         curl -fsSL https://github.com/Igor-G/tokenhog/releases/latest/download/install.sh | sh"
+            .to_string()
+    })?;
+    let out = std::process::Command::new(&cli).args(args).output().map_err(err)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+#[tauri::command]
+async fn doctor() -> Result<Value, String> {
+    serde_json::to_value(doctor::run()).map_err(err)
+}
+
+/// Accept other machines (all interfaces) or stop. Restarts the agent.
+#[tauri::command]
+async fn hub_set(on: bool) -> Result<Value, String> {
+    let cfg = config::load();
+    let restarted = if on {
+        net::enable_hub(net::hub_port(&cfg).unwrap_or(wire::DEFAULT_PORT), "0.0.0.0").map_err(err)?
+    } else {
+        net::disable_hub().map_err(err)?
+    };
+    Ok(json!({ "restarted": restarted }))
+}
+
+/// Open a public tunnel with a tool (ngrok | bore | cloudflared | an https:// address), or close it (None).
+#[tauri::command]
+async fn expose_set(tool: Option<String>) -> Result<Value, String> {
+    let restarted = tauri::async_runtime::spawn_blocking(move || tokenhog_core::expose::set(tool.as_deref()))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    Ok(json!({ "restarted": restarted }))
+}
+
+/// One-time join line for a machine that can reach `host` (an address from the doctor).
+#[tauri::command]
+async fn pair_code(name: String, host: String) -> Result<Value, String> {
+    let cfg = config::load();
+    let port = net::hub_port(&cfg).ok_or("turn on \"Accept other machines\" first")?;
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    let name = name.trim();
+    let line = net::create_pairing(&conn, (!name.is_empty()).then_some(name), &net::host_port(host.trim(), port), 15).map_err(err)?;
+    Ok(json!({ "command": format!("tokenhog join '{line}' --install-agent"), "since": chrono::Utc::now().timestamp() - 5 }))
+}
+
+/// Pair a machine on another network over SSH; progress lines arrive as `pair-log` events.
+#[tauri::command]
+async fn pair_ssh(app: AppHandle, target: String, name: String) -> Result<Value, String> {
+    let target = target.trim().to_owned();
+    if target.is_empty() || target.contains(char::is_whitespace) || target.starts_with('-') {
+        return Err("enter an SSH target like user@host".into());
+    }
+    let name = name.trim().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = |l: String| {
+            let _ = app.emit("pair-log", l);
+        };
+        remote::pair_over_ssh(&target, (!name.is_empty()).then_some(name.as_str()), None, &mut log)
+            .map_err(err)
+            .and_then(|r| serde_json::to_value(r).map_err(err))
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn tunnel_remove(ssh: String) -> Result<(), String> {
+    remote::remove_tunnel(&ssh).map_err(err)?;
+    net::restart_agent().map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn hide(window: WebviewWindow) {
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+// ---- tray -----------------------------------------------------------------------------
+
+/// "12% · 57%": 5-hour window, then week. "–" until the status line has reported.
+fn tray_text(conn: &tokenhog_core::rusqlite::Connection) -> (String, Option<f64>, String) {
+    let now = chrono::Utc::now().timestamp();
+    let ws = calib::windows(conn, now);
+    let get = |n: &str| ws.iter().find(|w| w.name == n);
+    let fmt = |w: Option<&calib::Window>| w.map_or("–".to_owned(), |w| format!("{:.0}%", w.pct));
+    let at = |w: Option<&calib::Window>| {
+        w.and_then(|w| chrono::DateTime::from_timestamp(w.resets_at, 0))
+            .map(|t| t.with_timezone(&chrono::Local).format(" (resets %a %H:%M)").to_string())
+            .unwrap_or_default()
+    };
+    let (five, week) = (get("5h"), get("week"));
+    let tip = format!("Tokenhog: 5-hour window {}{}, week {}{}", fmt(five), at(five), fmt(week), at(week));
+    (format!("{} · {}", fmt(five), fmt(week)), five.map(|w| w.pct), tip)
+}
+
+fn refresh_tray(app: &AppHandle, conn: &tokenhog_core::rusqlite::Connection) {
+    let Some(tray) = app.tray_by_id("main") else { return };
+    let (title, five, tip) = tray_text(conn);
+    let icon = gauge::icon(five.unwrap_or(0.0));
+    #[cfg(target_os = "macos")]
+    let _ = tray.set_icon_templated(Some(icon));
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray.set_icon(Some(icon));
+    #[cfg(target_os = "macos")]
+    let _ = tray.set_title(Some(&title));
+    let _ = tray.set_tooltip(Some(if cfg!(target_os = "macos") { tip } else { format!("{title} · {tip}") }));
+}
+
+fn place(win: &WebviewWindow, rect: &Rect) {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let pos = rect.position.to_physical::<f64>(scale);
+    let size = rect.size.to_physical::<f64>(scale);
+    let (w, h) = (W * scale, H * scale);
+    let mut x = pos.x + size.width / 2.0 - w / 2.0;
+    let mut y = pos.y + size.height + 6.0 * scale;
+    if let Ok(Some(m)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+        let (mp, ms) = (m.position(), m.size());
+        // taskbar at the bottom (Windows, some Linux): open upwards
+        if pos.y > mp.y as f64 + ms.height as f64 / 2.0 {
+            y = pos.y - h - 6.0 * scale;
+        }
+        x = x.clamp(mp.x as f64 + 8.0 * scale, mp.x as f64 + ms.width as f64 - w - 8.0 * scale);
+    }
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+fn toggle(app: &AppHandle, rect: Option<Rect>) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
+    }
+    // the click that blurred (and so hid) the popover must not reopen it
+    let state = app.state::<State>();
+    if state.hidden_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+        return;
+    }
+    match rect {
+        Some(r) => place(&win, &r),
+        None => {
+            let _ = win.center();
+        }
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit("popover", true);
+}
+
+fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Tokenhog")
+        .inner_size(W, H)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .shadow(true);
+    #[cfg(target_os = "macos")]
+    let b = {
+        use tauri::window::{Effect, EffectState, EffectsBuilder};
+        b.transparent(true)
+            .effects(EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build())
+    };
+    let win = b.build()?;
+    let handle = app.clone();
+    win.on_window_event(move |e| {
+        if let WindowEvent::Focused(false) = e {
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.hide();
+            }
+            *handle.state::<State>().hidden_at.lock().unwrap() = Some(Instant::now());
+            let _ = handle.emit("popover", false);
+        }
+    });
+    Ok(win)
+}
+
+/// One app per user: a second launch just exits.
+fn single_instance() -> Option<File> {
+    std::fs::create_dir_all(paths::tokenhog_home()).ok()?;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(paths::tokenhog_home().join("app.lock")).ok()?;
+    f.try_lock().ok()?;
+    Some(f)
+}
+
+fn main() {
+    let Some(_lock) = single_instance() else {
+        eprintln!("tokenhog-app: already running");
+        return;
+    };
+    tauri::Builder::default()
+        .manage(State::default())
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_ssh, tunnel_remove, hide, quit])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon
+
+            build_window(app.handle())?;
+            let open = MenuItem::with_id(app, "open", "Open Tokenhog", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit Tokenhog", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+            TrayIconBuilder::with_id("main")
+                .icon_templated(gauge::icon(0.0))
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "open" => toggle(app, None),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
+                        toggle(tray.app_handle(), Some(rect));
+                    }
+                })
+                .build(app)?;
+
+            if std::env::var_os("TOKENHOG_APP_SHOW").is_some() {
+                toggle(app.handle(), None); // dev/screenshots: open the popover at launch
+            }
+
+            // keep the menu bar reading current
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut conn = None;
+                loop {
+                    if conn.is_none() {
+                        conn = db::open(&paths::db_path()).ok();
+                    }
+                    if let Some(c) = &conn {
+                        refresh_tray(&handle, c);
+                    }
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("tokenhog-app failed to start");
+}

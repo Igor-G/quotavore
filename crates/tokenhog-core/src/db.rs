@@ -1,0 +1,472 @@
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+use crate::meter::MeterSample;
+use crate::transcript::{LimitHit, Request};
+
+pub const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS requests (
+    req_id TEXT NOT NULL, msg_id TEXT NOT NULL,
+    machine TEXT, session_id TEXT, agent_id TEXT, ts TEXT, project TEXT,
+    model TEXT, entrypoint TEXT, effort TEXT, sidechain INTEGER, turn_origin TEXT,
+    input INTEGER, cache_read INTEGER, cw5m INTEGER, cw1h INTEGER,
+    output INTEGER, thinking INTEGER, web_search INTEGER, web_fetch INTEGER,
+    fast INTEGER, skill TEXT, mcp_server TEXT, mcp_tool TEXT, tools TEXT,
+    cc_version TEXT, cost REAL,
+    PRIMARY KEY (req_id, msg_id)
+);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
+CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id);
+
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY, offset INTEGER NOT NULL, turn_origin TEXT, updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    session_id TEXT, agent_id TEXT, agent_type TEXT, description TEXT,
+    spawn_depth INTEGER, request_shape TEXT, model TEXT,
+    PRIMARY KEY (session_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS meter (
+    ts_ms INTEGER, machine TEXT, session_id TEXT, model TEXT, effort TEXT,
+    five_pct REAL, five_reset INTEGER, week_pct REAL, week_reset INTEGER,
+    spend_used REAL, spend_limit REAL, session_cost REAL, ctx_pct REAL,
+    cache_warm INTEGER, cache_misses INTEGER, cc_version TEXT,
+    raw_rate_limits TEXT, raw_prompt_cache TEXT
+);
+CREATE INDEX IF NOT EXISTS meter_ts ON meter(ts_ms);
+
+CREATE TABLE IF NOT EXISTS limit_hits (
+    ts TEXT, session_id TEXT, kind TEXT, status TEXT, resets_at INTEGER, overage TEXT,
+    PRIMARY KEY (ts, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS tool_results (
+    session_id TEXT, ts TEXT, bytes INTEGER, sidechain INTEGER,
+    PRIMARY KEY (session_id, ts, bytes)
+);
+
+CREATE TABLE IF NOT EXISTS live (
+    machine TEXT NOT NULL, pid INTEGER NOT NULL, session_id TEXT, cwd TEXT, kind TEXT,
+    entrypoint TEXT, status TEXT, updated_at INTEGER, name TEXT, version TEXT,
+    PRIMARY KEY (machine, pid)
+);
+
+-- hub side
+CREATE TABLE IF NOT EXISTS machines (
+    machine_id TEXT PRIMARY KEY, name TEXT UNIQUE, key_hex TEXT NOT NULL, os TEXT,
+    version TEXT, paired_at INTEGER, last_seen INTEGER, last_ip TEXT
+);
+CREATE TABLE IF NOT EXISTS pairings (
+    pairing_id TEXT PRIMARY KEY, key_hex TEXT NOT NULL, name TEXT,
+    created_at INTEGER, expires_at INTEGER, used_at INTEGER
+);
+
+-- one row per tool call; insert-only so shipping by rowid never misses an update
+CREATE TABLE IF NOT EXISTS tool_calls (
+    tool_use_id TEXT PRIMARY KEY, machine TEXT, session_id TEXT, agent_id TEXT,
+    req_id TEXT, turn_id TEXT, ts TEXT, tool TEXT, target TEXT, turn_origin TEXT
+);
+CREATE INDEX IF NOT EXISTS tool_calls_session ON tool_calls(session_id);
+CREATE TABLE IF NOT EXISTS tool_outputs (
+    tool_use_id TEXT PRIMARY KEY, session_id TEXT, ts TEXT, bytes INTEGER, images INTEGER,
+    is_error INTEGER, sidechain INTEGER, trim INTEGER
+);
+-- what the output filter hook removed, per tool call (from filter.jsonl)
+CREATE TABLE IF NOT EXISTS filter_events (
+    tool_use_id TEXT PRIMARY KEY, session_id TEXT, ts TEXT, before INTEGER, after INTEGER, removed TEXT
+);
+CREATE INDEX IF NOT EXISTS filter_events_ts ON filter_events(ts);
+-- what Tokenhog's prompt hooks did (kind = coldtrim: gated | passed | reminded)
+CREATE TABLE IF NOT EXISTS hook_events (
+    ts TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT, value REAL,
+    PRIMARY KEY (ts, session_id, kind)
+);
+-- per-day measurements behind fix tracking (local days; closed days are kept, recent ones recomputed)
+CREATE TABLE IF NOT EXISTS daily (
+    day TEXT NOT NULL, key TEXT NOT NULL, value REAL, computed_at INTEGER,
+    PRIMARY KEY (day, key)
+);
+-- prompts that start a turn: typed, peer message, task notification, schedule, compaction
+CREATE TABLE IF NOT EXISTS turns (
+    session_id TEXT NOT NULL, prompt_id TEXT NOT NULL, machine TEXT, ts TEXT, origin TEXT,
+    scheduled_task TEXT, is_meta INTEGER, compact INTEGER,
+    PRIMARY KEY (session_id, prompt_id)
+);
+
+-- what identifies a session and what it is doing: kind = title | ai_title | prompt | branch.
+-- Insert-only (REPLACE moves a repeated value to the end), latest = highest rowid.
+CREATE TABLE IF NOT EXISTS context_items (
+    session_id TEXT NOT NULL, ts TEXT NOT NULL, sidechain INTEGER, kind TEXT NOT NULL, name TEXT NOT NULL,
+    chars INTEGER, machine TEXT,
+    PRIMARY KEY (session_id, ts, kind, name)
+);
+CREATE INDEX IF NOT EXISTS context_items_ts ON context_items(ts);
+
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_id TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, machine TEXT,
+    PRIMARY KEY (session_id, kind, value)
+);
+
+-- agent side: what has been shipped to the hub (rowid watermark per table)
+CREATE TABLE IF NOT EXISTS ship_state (tbl TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL);
+"#;
+
+/// Schema changes for databases created by older versions, gated by user_version.
+pub fn migrate(conn: &Connection) -> Result<()> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 1 {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS live_sessions;
+             DELETE FROM meter WHERE rowid NOT IN
+                 (SELECT MIN(rowid) FROM meter GROUP BY ts_ms, machine, session_id);
+             PRAGMA user_version = 1;",
+        )?;
+    }
+    if v < 2 {
+        // turn grouping + per-call tool data: re-read every transcript once (upserts make it safe)
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN turn_id TEXT;
+             ALTER TABLE files ADD COLUMN turn_id TEXT;
+             UPDATE files SET offset = 0, turn_origin = NULL;
+             PRAGMA user_version = 2;",
+        )?;
+    }
+    if v < 3 {
+        // tool_outputs gained `images` (v2 counted base64 bytes); rebuild it from the transcripts
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS tool_outputs;
+             CREATE TABLE tool_outputs (
+                 tool_use_id TEXT PRIMARY KEY, session_id TEXT, ts TEXT, bytes INTEGER, images INTEGER,
+                 is_error INTEGER, sidechain INTEGER);
+             DELETE FROM ship_state WHERE tbl = 'tool_outputs';
+             UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL;
+             PRAGMA user_version = 3;",
+        )?;
+    }
+    if v < 4 {
+        // session titles / last prompt / branch: re-read once to pick them up (upserts make it safe)
+        conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL; PRAGMA user_version = 4;")?;
+    }
+    if v < 5 {
+        // attached context (CLAUDE.md, skills, MCP instructions, hook output): re-read once
+        conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL; PRAGMA user_version = 5;")?;
+    }
+    if v < 6 {
+        // tool_outputs gained `trim` (what the output filter would remove): re-read once
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('tool_outputs') WHERE name = 'trim'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE tool_outputs ADD COLUMN trim INTEGER;")?;
+        }
+        conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL WHERE path NOT LIKE '%filter.jsonl'; PRAGMA user_version = 6;")?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
+    // per-session "what is it doing" lookups on the dashboard (every 5 s)
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS requests_session_ts ON requests(session_id, ts);
+         CREATE INDEX IF NOT EXISTS tool_calls_session_ts ON tool_calls(session_id, ts);")?;
+    // retried batches must never double count meter samples
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS meter_unique ON meter(ts_ms, machine, session_id);")?;
+    Ok(())
+}
+
+/// For hot paths that only read (the status line): never creates, migrates or waits long.
+pub fn open_ro(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_millis(200))?;
+    Ok(conn)
+}
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+// ---- generic sync: agent exports rows, hub imports them ---------------------
+
+/// Tables an agent ships to the hub, in order.
+pub const SHIP_TABLES: &[&str] =
+    &["requests", "meter", "limit_hits", "tool_results", "agents", "tool_calls", "tool_outputs", "turns", "session_meta", "context_items"];
+
+fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(cols)
+}
+
+fn to_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
+    use rusqlite::types::ValueRef::*;
+    match v {
+        Null => serde_json::Value::Null,
+        Integer(i) => i.into(),
+        Real(f) => f.into(),
+        Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+        Blob(_) => serde_json::Value::Null,
+    }
+}
+
+fn to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
+    use rusqlite::types::Value as S;
+    match v {
+        serde_json::Value::Null => S::Null,
+        serde_json::Value::Bool(b) => S::Integer(*b as i64),
+        serde_json::Value::Number(n) => n.as_i64().map(S::Integer).unwrap_or_else(|| S::Real(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(s) => S::Text(s.clone()),
+        other => S::Text(other.to_string()),
+    }
+}
+
+/// Rows of `table` with rowid > `after`, oldest first. Returns (rows, highest rowid).
+pub fn export_rows(conn: &Connection, table: &str, after: i64, limit: usize, where_sql: &str)
+    -> Result<(Vec<serde_json::Map<String, serde_json::Value>>, i64)> {
+    anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not a shippable table: {table}");
+    let cols = columns(conn, table)?;
+    let sql = format!(
+        "SELECT rowid, {} FROM {table} WHERE rowid > ?1 {where_sql} ORDER BY rowid LIMIT ?2",
+        cols.join(", ")
+    );
+    let mut st = conn.prepare(&sql)?;
+    let mut rows = st.query(params![after, limit as i64])?;
+    let (mut out, mut max) = (Vec::new(), after);
+    while let Some(r) = rows.next()? {
+        max = max.max(r.get::<_, i64>(0)?);
+        let mut m = serde_json::Map::new();
+        for (i, c) in cols.iter().enumerate() {
+            m.insert(c.clone(), to_json(r.get_ref(i + 1)?));
+        }
+        out.push(m);
+    }
+    Ok((out, max))
+}
+
+/// Import rows into `table`. Column names are validated against the real
+/// schema (no SQL injection from a paired machine), and any `machine` column
+/// is overwritten with the authenticated machine's name (no impersonation).
+pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], machine: &str) -> Result<usize> {
+    anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not an importable table: {table}");
+    let valid = columns(conn, table)?;
+    let verb = if table == "meter" { "INSERT OR IGNORE" } else { "INSERT OR REPLACE" };
+    let mut n = 0;
+    for row in rows {
+        let Some(obj) = row.as_object() else { continue };
+        let mut cols: Vec<&str> = Vec::new();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        for c in &valid {
+            if c == "machine" {
+                cols.push(c);
+                vals.push(rusqlite::types::Value::Text(machine.to_owned()));
+            } else if let Some(v) = obj.get(c) {
+                cols.push(c);
+                vals.push(to_sql(v));
+            }
+        }
+        if cols.is_empty() {
+            continue;
+        }
+        let ph: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!("{verb} INTO {table} ({}) VALUES ({})", cols.join(", "), ph.join(", "));
+        n += conn.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(vals))?;
+    }
+    Ok(n)
+}
+
+pub fn ship_watermark(conn: &Connection, table: &str) -> Result<i64> {
+    Ok(conn
+        .query_row("SELECT last_rowid FROM ship_state WHERE tbl = ?1", [table], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub fn set_ship_watermark(conn: &Connection, table: &str, rowid: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO ship_state(tbl, last_rowid) VALUES (?1, ?2)
+         ON CONFLICT(tbl) DO UPDATE SET last_rowid = excluded.last_rowid",
+        params![table, rowid],
+    )?;
+    Ok(())
+}
+
+/// (offset, current turn origin, current turn id) where the last read stopped.
+pub fn file_state(conn: &Connection, path: &str) -> Result<(u64, Option<String>, Option<String>)> {
+    let row = conn
+        .query_row("SELECT offset, turn_origin, turn_id FROM files WHERE path = ?1", [path], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+        })
+        .optional()?;
+    Ok(row.unwrap_or((0, None, None)))
+}
+
+pub fn set_file_state(conn: &Connection, path: &str, offset: u64, origin: Option<&str>, turn: Option<&str>) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO files(path, offset, turn_origin, turn_id, updated_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))
+         ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, turn_origin = excluded.turn_origin,
+             turn_id = excluded.turn_id, updated_at = excluded.updated_at",
+    )?
+    .execute(params![path, offset as i64, origin, turn])?;
+    Ok(())
+}
+
+pub fn insert_tool_call(conn: &Connection, t: &crate::transcript::ToolUse, r: &Request, machine: &str,
+                        turn: Option<&str>, origin: &str) -> Result<()> {
+    if t.id.is_empty() {
+        return Ok(());
+    }
+    conn.prepare_cached("INSERT OR IGNORE INTO tool_calls VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?
+        .execute(params![t.id, machine, r.session_id, r.agent_id, r.req_id, turn, r.ts, t.name, t.target, origin])?;
+    Ok(())
+}
+
+pub fn insert_tool_output(conn: &Connection, o: &crate::transcript::ToolOutput, session: &str, ts: &str, side: bool) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO tool_outputs (tool_use_id, session_id, ts, bytes, images, is_error, sidechain, trim) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(tool_use_id) DO UPDATE SET trim = excluded.trim WHERE trim IS NULL")?
+        .execute(params![o.id, session, ts, o.bytes as i64, o.images as i64, o.is_error as i64, side as i64, o.trim as i64])?;
+    Ok(())
+}
+
+pub fn insert_turn(conn: &Connection, t: &crate::transcript::Turn, machine: &str) -> Result<()> {
+    let Some(pid) = &t.prompt_id else { return Ok(()) };
+    conn.prepare_cached("INSERT OR IGNORE INTO turns VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![t.session_id, pid, machine, t.ts, t.origin, t.scheduled_task, t.is_meta as i64, t.compact as i64])?;
+    Ok(())
+}
+
+pub fn insert_context_item(conn: &Connection, i: &crate::transcript::ContextItem, machine: &str) -> Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO context_items VALUES (?1,?2,?3,?4,?5,?6,?7)")?
+        .execute(params![i.session_id, i.ts, i.sidechain, i.kind, i.name, i.chars, machine])?;
+    Ok(())
+}
+
+pub fn insert_session_meta(conn: &Connection, session_id: &str, kind: &str, value: &str, machine: &str) -> Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO session_meta VALUES (?1,?2,?3,?4)")?
+        .execute(params![session_id, kind, value, machine])?;
+    Ok(())
+}
+
+/// Upsert keeping the MAX of every counter: if a version ever streams partial
+/// usage on early rows, the final (largest) values win and nothing double counts.
+pub fn upsert_request(conn: &Connection, r: &Request, machine: &str, origin: &str, turn: Option<&str>) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO requests (req_id, msg_id, machine, session_id, agent_id, ts, project, model, entrypoint,
+             effort, sidechain, turn_origin, input, cache_read, cw5m, cw1h, output, thinking, web_search,
+             web_fetch, fast, skill, mcp_server, mcp_tool, tools, cc_version, cost, turn_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
+         ON CONFLICT(req_id, msg_id) DO UPDATE SET
+            turn_id = COALESCE(turn_id, excluded.turn_id), turn_origin = excluded.turn_origin,
+            input = max(input, excluded.input), cache_read = max(cache_read, excluded.cache_read),
+            cw5m = max(cw5m, excluded.cw5m), cw1h = max(cw1h, excluded.cw1h),
+            output = max(output, excluded.output), thinking = max(thinking, excluded.thinking),
+            web_search = max(web_search, excluded.web_search), web_fetch = max(web_fetch, excluded.web_fetch),
+            cost = max(cost, excluded.cost),
+            tools = CASE WHEN excluded.tools <> '' AND instr(tools, excluded.tools) = 0
+                         THEN trim(tools || ',' || excluded.tools, ',') ELSE tools END",
+    )?
+    .execute(params![
+        r.req_id, r.msg_id, machine, r.session_id, r.agent_id, r.ts, r.project,
+        r.model, r.entrypoint, r.effort, r.sidechain as i64, origin,
+        r.input as i64, r.cache_read as i64, r.cw5m as i64, r.cw1h as i64,
+        r.output as i64, r.thinking as i64, r.web_search as i64, r.web_fetch as i64,
+        r.fast as i64, r.skill, r.mcp_server, r.mcp_tool, r.tools, r.cc_version, r.cost, turn
+    ])?;
+    Ok(())
+}
+
+pub fn insert_limit_hit(conn: &Connection, h: &LimitHit) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO limit_hits VALUES (?1,?2,?3,?4,?5,?6)")?
+        .execute(params![h.ts, h.session_id, h.kind, h.status, h.resets_at, h.overage])?;
+    Ok(())
+}
+
+pub fn insert_tool_result(conn: &Connection, session: &str, ts: &str, bytes: u64, side: bool) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO tool_results VALUES (?1,?2,?3,?4)")?
+        .execute(params![session, ts, bytes as i64, side as i64])?;
+    Ok(())
+}
+
+pub fn insert_meter(conn: &Connection, m: &MeterSample) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO meter VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)")?
+        .execute(params![
+            m.ts_ms, m.machine, m.session_id, m.model, m.effort,
+            m.five_pct, m.five_reset, m.week_pct, m.week_reset,
+            m.spend_used, m.spend_limit, m.session_cost, m.ctx_pct,
+            m.cache_warm.map(|b| b as i64), m.cache_misses, m.cc_version,
+            m.raw_rate_limits.as_ref().map(|v| v.to_string()),
+            m.raw_prompt_cache.as_ref().map(|v| v.to_string()),
+        ])?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_agent(
+    conn: &Connection, session: &str, agent: &str, agent_type: Option<&str>, desc: Option<&str>,
+    depth: Option<i64>, shape: Option<&str>, model: Option<&str>,
+) -> Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO agents VALUES (?1,?2,?3,?4,?5,?6,?7)")?
+        .execute(params![session, agent, agent_type, desc, depth, shape, model])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        migrate(&c).unwrap();
+        c
+    }
+
+    #[test]
+    fn export_import_roundtrip_with_watermark() {
+        let a = mem();
+        a.execute("INSERT INTO requests(req_id, msg_id, machine, session_id, cost) VALUES ('r1','m1','box','s',1.5),('r2','m2','box','s',2.0)", []).unwrap();
+        let (rows, max) = export_rows(&a, "requests", 0, 100, "").unwrap();
+        assert_eq!(rows.len(), 2);
+        let (none, _) = export_rows(&a, "requests", max, 100, "").unwrap();
+        assert!(none.is_empty(), "watermark must exclude shipped rows");
+
+        let hub = mem();
+        let vals: Vec<serde_json::Value> = rows.into_iter().map(serde_json::Value::Object).collect();
+        assert_eq!(import_rows(&hub, "requests", &vals, "trading-box").unwrap(), 2);
+        // re-import (lost ack, retry) must not duplicate
+        import_rows(&hub, "requests", &vals, "trading-box").unwrap();
+        let (n, total): (i64, f64) = hub.query_row("SELECT COUNT(*), SUM(cost) FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, total), (2, 3.5));
+    }
+
+    #[test]
+    fn import_cannot_impersonate_or_inject() {
+        let hub = mem();
+        let evil = vec![json!({
+            "req_id": "r", "msg_id": "m", "machine": "main-laptop", "cost": 1.0,
+            "cost) VALUES (0); DROP TABLE requests; --": 1
+        })];
+        import_rows(&hub, "requests", &evil, "trading-box").unwrap();
+        let m: String = hub.query_row("SELECT machine FROM requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(m, "trading-box", "machine must come from authentication, not the payload");
+        assert!(import_rows(&hub, "machines", &evil, "x").is_err(), "only whitelisted tables");
+    }
+
+    #[test]
+    fn meter_retries_do_not_double_count() {
+        let hub = mem();
+        let s = vec![json!({"ts_ms": 1, "machine": "x", "session_id": "s", "week_pct": 54.0})];
+        import_rows(&hub, "meter", &s, "box").unwrap();
+        import_rows(&hub, "meter", &s, "box").unwrap();
+        let n: i64 = hub.query_row("SELECT COUNT(*) FROM meter", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+}

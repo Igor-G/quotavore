@@ -1,0 +1,107 @@
+name: Release
+
+# Push a tag like v0.1.0 to build everything and publish a GitHub release.
+# Run it by hand (Actions → Release → Run workflow) to build the files without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli:
+    name: command line (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - run: cargo build --locked --release -p tokenhog --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name=tokenhog-${{ matrix.target }}
+          mkdir -p dist "$name"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$name"/
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/tokenhog.exe" "$name"/
+            7z a "dist/$name.zip" "$name" > /dev/null
+          else
+            cp "target/${{ matrix.target }}/release/tokenhog" "$name"/
+            tar -czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+
+  app:
+    name: menu bar app (macOS, universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app
+      - run: cargo install tauri-cli --version "^2" --locked
+      - working-directory: crates/tokenhog-app
+        run: cargo tauri build --target universal-apple-darwin --bundles app
+      - name: Package
+        run: |
+          app=target/universal-apple-darwin/release/bundle/macos/Tokenhog.app
+          # ad-hoc signature for the whole bundle (no Apple Developer ID yet)
+          codesign --force --deep --sign - "$app"
+          mkdir -p dist dmg
+          tar -czf dist/Tokenhog-macos.app.tar.gz -C "$(dirname "$app")" Tokenhog.app
+          cp -R "$app" dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname Tokenhog -srcfolder dmg -ov -format UDZO dist/Tokenhog-macos.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-macos
+          path: dist/*
+
+  release:
+    name: publish
+    needs: [cli, app]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the crate version
+        run: |
+          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cp install.sh dist/ && cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

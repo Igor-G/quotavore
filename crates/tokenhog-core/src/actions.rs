@@ -1,0 +1,637 @@
+//! Applying recommendations: journaled, backed up, reversible, measured.
+//!
+//! Every applied change is journaled (file, JSON path, value before and after,
+//! a baseline measurement) in `actions.json`, with a backup of the file it
+//! touched. Undo restores the old value only if nobody changed it since;
+//! [`outcome`] measures the same slice of spend after the change.
+//!
+//! Shared by the CLI and the menu bar app; functions report what they did as
+//! human-readable lines in `log` instead of printing.
+
+use anyhow::{bail, Context as _, Result};
+use chrono::{Duration, SecondsFormat, Utc};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+
+use crate::advise::{self, Change, Finding, Metric, Op, Target, Tier};
+use crate::config::{backup, read_json, write_json_atomic};
+use crate::{calib, config, db, paths};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Applied {
+    pub file: String,
+    pub path: Vec<String>,
+    pub op: Op,
+    /// value at `path` before (None: the key didn't exist)
+    pub before: Option<Value>,
+    pub after: Value,
+    pub backup: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Action {
+    pub id: String,
+    pub finding: String,
+    pub title: String,
+    pub applied_at: String,
+    pub auto: bool,
+    pub changes: Vec<Applied>,
+    pub metric: Metric,
+    /// share of spend in the metric's slice over the 7 days before applying
+    pub baseline: Option<f64>,
+    pub weekly_spend_at_apply: f64,
+    pub estimated_saving_usd_week: Option<f64>,
+    pub undone_at: Option<String>,
+    /// why Tokenhog undid it by itself (an automatic fix that measured no effect)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted: Option<String>,
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn journal_path() -> PathBuf {
+    paths::tokenhog_home().join("actions.json")
+}
+
+fn advice_path() -> PathBuf {
+    paths::tokenhog_home().join("advice.json")
+}
+
+pub fn load_journal() -> Vec<Action> {
+    std::fs::read(journal_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_journal(j: &[Action]) -> Result<()> {
+    std::fs::create_dir_all(paths::tokenhog_home())?;
+    write_json_atomic(&journal_path(), &serde_json::to_value(j)?)
+}
+
+pub fn settings_file(t: &Target) -> PathBuf {
+    match t {
+        Target::User => paths::claude_settings(),
+        Target::Project(dir) => PathBuf::from(dir).join(".claude").join("settings.local.json"),
+        Target::File(f) => PathBuf::from(f),
+    }
+}
+
+fn get<'a>(root: &'a Map<String, Value>, path: &[String]) -> Option<&'a Value> {
+    let (first, rest) = path.split_first()?;
+    rest.iter().try_fold(root.get(first)?, |v, k| v.get(k))
+}
+
+fn parent_mut<'a>(root: &'a mut Map<String, Value>, path: &[String]) -> Result<&'a mut Map<String, Value>> {
+    let mut cur = root;
+    for k in &path[..path.len() - 1] {
+        let v = cur.entry(k.clone()).or_insert_with(|| Value::Object(Map::new()));
+        cur = v.as_object_mut().with_context(|| format!("`{k}` in settings is not an object; not touching it"))?;
+    }
+    Ok(cur)
+}
+
+/// Apply one change to its settings file. Returns the journal entry (None if already in place).
+pub fn apply_change(c: &Change, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Applied>> {
+    if let Op::Write { content, expect } = &c.op {
+        return write_file(c, content, expect.as_deref(), dry_run, log);
+    }
+    let file = settings_file(&c.target);
+    let mut root = read_json(&file)?;
+    let before = get(&root, &c.path).cloned();
+    let after = match &c.op {
+        Op::Set(v) => {
+            if before.as_ref() == Some(v) {
+                return Ok(None);
+            }
+            v.clone()
+        }
+        Op::Write { .. } => unreachable!("handled above"),
+        Op::Append(v) => {
+            let mut arr = match &before {
+                None => Vec::new(),
+                Some(Value::Array(a)) => a.clone(),
+                Some(_) => bail!("{} in {} is not a list; not touching it", c.path.join("."), file.display()),
+            };
+            if arr.contains(v) {
+                return Ok(None);
+            }
+            arr.push(v.clone());
+            Value::Array(arr)
+        }
+    };
+    let shown = format!("{} → {}", c.path.join("."), after);
+    if dry_run {
+        log.push(format!("would set {shown} in {}", file.display()));
+        return Ok(Some(Applied { file: file.display().to_string(), path: c.path.clone(), op: c.op.clone(), before, after, backup: None }));
+    }
+    let b = backup(&file)?;
+    let last = c.path.last().cloned().unwrap_or_default();
+    parent_mut(&mut root, &c.path)?.insert(last, after.clone());
+    write_json_atomic(&file, &Value::Object(root))?;
+    log.push(format!("set {shown} in {}{}", file.display(), b.as_ref().map(|b| format!(" (backup {b})")).unwrap_or_default()));
+    Ok(Some(Applied { file: file.display().to_string(), path: c.path.clone(), op: c.op.clone(), before, after, backup: b }))
+}
+
+/// A whole file: written only if it still holds what the change was worked out from.
+fn write_file(c: &Change, content: &str, expect: Option<&str>, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Applied>> {
+    let file = settings_file(&c.target);
+    let cur = std::fs::read_to_string(&file).ok();
+    if cur.as_deref() == Some(content) {
+        return Ok(None);
+    }
+    if cur.as_deref() != expect {
+        bail!("{} changed since this was suggested; run `tokenhog advise` again", file.display());
+    }
+    let lines = content.lines().count();
+    if dry_run {
+        log.push(match &cur {
+            None => format!("would create {} ({lines} lines)", file.display()),
+            Some(_) => format!("would edit {} ({})", file.display(), diff_summary(cur.as_deref().unwrap_or(""), content)),
+        });
+    } else {
+        if let Some(d) = file.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = file.with_extension("tokenhog-tmp");
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(&tmp, &file)?;
+        log.push(format!("{} {}", if cur.is_some() { "edited" } else { "created" }, file.display()));
+    }
+    Ok(Some(Applied {
+        file: file.display().to_string(), path: vec![], op: c.op.clone(),
+        before: cur.map(Value::String), after: Value::String(content.to_owned()), backup: None,
+    }))
+}
+
+/// "adds `model: sonnet`": the lines a small edit adds.
+fn diff_summary(old: &str, new: &str) -> String {
+    let added: Vec<&str> = new.lines().filter(|l| !old.lines().any(|o| o == *l)).collect();
+    match added.as_slice() {
+        [] => "no visible change".into(),
+        [a] => format!("adds `{}`", a.trim()),
+        v => format!("adds {} lines", v.len()),
+    }
+}
+
+/// Remove objects along `path` that are now empty (apply created them), deepest first.
+fn prune_empty(root: &mut Map<String, Value>, path: &[String]) {
+    for depth in (1..=path.len()).rev() {
+        let (parents, key) = (&path[..depth - 1], &path[depth - 1]);
+        let mut cur = &mut *root;
+        for k in parents {
+            match cur.get_mut(k).and_then(Value::as_object_mut) {
+                Some(next) => cur = next,
+                None => return,
+            }
+        }
+        if cur.get(key).and_then(Value::as_object).is_some_and(|o| o.is_empty()) {
+            cur.remove(key);
+        } else {
+            return;
+        }
+    }
+}
+
+pub fn undo_change(a: &Applied, force: bool, log: &mut Vec<String>) -> Result<bool> {
+    let file = PathBuf::from(&a.file);
+    if matches!(a.op, Op::Write { .. }) {
+        let cur = std::fs::read_to_string(&file).ok();
+        if cur.as_deref() != a.after.as_str() && !force {
+            log.push(format!("{} was changed since; left alone. Force to restore anyway", a.file));
+            return Ok(false);
+        }
+        match a.before.as_ref().and_then(Value::as_str) {
+            Some(old) => {
+                std::fs::write(&file, old)?;
+                log.push(format!("restored {}", a.file));
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+                log.push(format!("removed {}", a.file));
+            }
+        }
+        return Ok(true);
+    }
+    let mut root = read_json(&file)?;
+    let cur = get(&root, &a.path).cloned();
+    // Append: remove only our value, keep anything added since.
+    let restored = match (&a.op, cur) {
+        (Op::Append(v), Some(Value::Array(mut arr))) => {
+            let n = arr.len();
+            arr.retain(|x| x != v);
+            if arr.len() == n {
+                log.push(format!("{} no longer contains {v}; nothing to undo", a.path.join(".")));
+                return Ok(false);
+            }
+            (!arr.is_empty() || a.before.is_some()).then_some(Value::Array(arr))
+        }
+        (_, cur) => {
+            if cur.as_ref() != Some(&a.after) && !force {
+                log.push(format!("{} was changed since (now {}); left alone. Force to restore anyway",
+                                 a.path.join("."), cur.map_or("absent".into(), |v| v.to_string())));
+                return Ok(false);
+            }
+            a.before.clone()
+        }
+    };
+    backup(&file)?;
+    let last = a.path.last().cloned().unwrap_or_default();
+    let parent = parent_mut(&mut root, &a.path)?;
+    match &restored {
+        Some(v) => {
+            parent.insert(last, v.clone());
+        }
+        None => {
+            parent.remove(&last);
+            prune_empty(&mut root, &a.path[..a.path.len() - 1]);
+        }
+    }
+    write_json_atomic(&file, &Value::Object(root))?;
+    log.push(format!("restored {} = {} in {}", a.path.join("."), restored.map_or("(removed)".into(), |v| v.to_string()), a.file));
+    Ok(true)
+}
+
+pub struct Run {
+    pub findings: Vec<Finding>,
+    pub total: f64,
+    pub usd_per_pt: Option<f64>,
+    pub days: i64,
+}
+
+pub fn compute_with(conn: &Connection, days: i64) -> Result<Run> {
+    let now = Utc::now();
+    let from = (now - Duration::days(days)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let to = (now + Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let w = advise::Window { from: &from, to: &to, days: days as f64 };
+    let findings = advise::run(conn, &advise::Context::load(), &w)?;
+    let total: f64 = conn.query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [&from], |r| r.get(0))?;
+    // the advice cache lets `apply 3` mean exactly what the user just saw
+    let _ = std::fs::write(advice_path(), serde_json::to_vec_pretty(&findings)?);
+    Ok(Run { findings, total, usd_per_pt: calib::week_usd_per_pct(conn, now.timestamp()), days })
+}
+
+pub fn compute(days: i64) -> Result<Run> {
+    compute_with(&db::open(&paths::db_path())?, days)
+}
+
+/// A recommendation by 1-based number or id, from the list the user last saw.
+pub fn find(sel: &str, days: i64) -> Result<Finding> {
+    let cached: Vec<Finding> = std::fs::read(advice_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let list = if cached.is_empty() { compute(days)?.findings } else { cached };
+    let f = match sel.parse::<usize>() {
+        Ok(n) if n >= 1 => list.get(n - 1).cloned(),
+        _ => list.iter().find(|f| f.id == sel).cloned(),
+    };
+    f.with_context(|| format!("no recommendation `{sel}`: run `tokenhog advise` to see the current list"))
+}
+
+pub fn is_active(journal: &[Action], finding: &str) -> bool {
+    journal.iter().any(|a| a.finding == finding && a.undone_at.is_none())
+}
+
+/// Apply a finding's changes and journal them. None: dry run, or already in place.
+pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Action>> {
+    if f.changes.is_empty() {
+        bail!("`{}` is advice: there is no setting to change (`tokenhog track {}` measures it while you change the habit)", f.id, f.id);
+    }
+    let mut applied = Vec::new();
+    for c in &f.changes {
+        if let Some(a) = apply_change(c, dry_run, log)? {
+            applied.push(a);
+        }
+    }
+    if applied.is_empty() {
+        log.push("already in place; nothing to do.".into());
+        return Ok(None);
+    }
+    if dry_run {
+        return Ok(None);
+    }
+    journal(f, auto, applied).map(Some)
+}
+
+/// Start measuring a recommendation you act on yourself (a habit: there is nothing to
+/// write). It is measured like an applied fix; `untrack` (undo) stops it.
+pub fn track(f: &Finding) -> Result<Action> {
+    if f.metric == Metric::None {
+        bail!("`{}` has nothing to measure", f.id);
+    }
+    if is_active(&load_journal(), &f.id) {
+        bail!("`{}` is already being tracked", f.id);
+    }
+    journal(f, false, vec![])
+}
+
+fn journal(f: &Finding, auto: bool, applied: Vec<Applied>) -> Result<Action> {
+    let conn = db::open(&paths::db_path())?;
+    let now = Utc::now();
+    let from = (now - Duration::days(7)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let to = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let baseline = advise::measure(&conn, &f.metric, &from, &to)?;
+    let weekly: f64 = conn.query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [&from], |r| r.get(0))?;
+    let mut j = load_journal();
+    let mut id = format!("a{}", now.format("%Y%m%d%H%M%S"));
+    while j.iter().any(|a| a.id == id) {
+        id.push('b'); // two applies in the same second (the app's buttons can do that)
+    }
+    let a = Action {
+        id,
+        finding: f.id.clone(),
+        title: f.title.clone(),
+        applied_at: to,
+        auto,
+        changes: applied,
+        metric: f.metric.clone(),
+        baseline,
+        weekly_spend_at_apply: weekly,
+        estimated_saving_usd_week: f.saving_usd_week,
+        undone_at: None,
+        reverted: None,
+    };
+    j.push(a.clone());
+    save_journal(&j)?;
+    Ok(a)
+}
+
+/// Undo an action (default: the most recent active one) by action id or finding id.
+/// Returns the action and whether every change was reverted.
+pub fn undo(sel: Option<&str>, force: bool, log: &mut Vec<String>) -> Result<(Action, bool)> {
+    let mut j = load_journal();
+    let idx = match sel {
+        None => j.iter().rposition(|a| a.undone_at.is_none()),
+        Some(s) => j.iter().rposition(|a| a.undone_at.is_none() && (a.id == s || a.finding == s)),
+    }
+    .context("nothing to undo (see `tokenhog applied`)")?;
+    let mut all = true;
+    for c in j[idx].changes.clone().iter().rev() {
+        all &= undo_change(c, force, log)?;
+    }
+    if all {
+        j[idx].undone_at = Some(now_iso());
+        save_journal(&j)?;
+    }
+    Ok((j[idx].clone(), all))
+}
+
+/// Did it pay off? The same slice of spend before vs. after, per day (see `track`).
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Outcome {
+    Measured {
+        before: f64,
+        after: f64,
+        saving_usd_week: f64,
+        /// a 90% range for the saving, from how much the days vary
+        low_usd_week: f64,
+        high_usd_week: f64,
+        /// the same saving as a share of the weekly limit (None until a point's price is learned)
+        saving_pct_week: Option<f64>,
+        /// worked (≥ track.worked_share of the estimate) | partial | no effect | more rework
+        verdict: String,
+        /// false: fewer than track.min_days of data, too early to trust
+        confident: bool,
+        days: f64,
+        /// quality numbers that rose past track.rework_pct ("Failed tool calls +35%")
+        rework: Vec<String>,
+    },
+    /// less than a day since applying
+    Measuring { before: f64 },
+    Unmeasurable,
+}
+
+/// `usd_per_pt`: what a weekly-meter point costs (calib::week_usd_per_pct), to say the
+/// saving in plan terms.
+pub fn outcome(conn: &Connection, a: &Action, usd_per_pt: Option<f64>) -> Result<Outcome> {
+    let p = crate::prefs::Prefs::load();
+    let now = Utc::now().timestamp();
+    let series = crate::track::series(conn, a, &p, now);
+    let est = crate::track::estimate(&series, a, now);
+    let guards = if est.is_some() { crate::track::guardrails(conn, a, &p, now) } else { vec![] };
+    Ok(outcome_from(a, est, &guards, usd_per_pt, &p))
+}
+
+/// The verdict from an estimate and the side-effect checks (see `track::assess`).
+pub fn outcome_from(a: &Action, est: Option<crate::track::Estimate>, guards: &[crate::track::Guard], usd_per_pt: Option<f64>,
+                    p: &crate::prefs::Prefs) -> Outcome {
+    match est {
+        Some(e) if e.days_after >= 1.0 => {
+            let rework: Vec<String> = guards.iter().filter(|g| g.worse).map(|g| format!("{} +{:.0}%", g.label, g.change * 100.0)).collect();
+            let mut v = verdict(e.low, e.saving, e.high, a.estimated_saving_usd_week, p.num("track.worked_share") / 100.0).to_owned();
+            if e.low > 0.0 && !rework.is_empty() {
+                v = "cheaper, more rework".into();
+            }
+            let settled = e.days_after >= p.num("track.min_days") && v != "unclear";
+            Outcome::Measured {
+                before: e.before,
+                after: e.after,
+                saving_usd_week: e.saving,
+                low_usd_week: e.low,
+                high_usd_week: e.high,
+                saving_pct_week: usd_per_pt.filter(|p| *p > 0.0).map(|p| e.saving / p),
+                verdict: v,
+                // settled: enough days, and the range says which side of zero it is on
+                confident: settled,
+                days: e.days_after,
+                rework,
+            }
+        }
+        _ => match a.baseline {
+            Some(b) => Outcome::Measuring { before: b },
+            None => Outcome::Unmeasurable,
+        },
+    }
+}
+
+/// From the saving's 90% range, measured against what was promised:
+/// - worked / partial: the whole range is above zero (partial: under `worked` × the estimate);
+/// - costs more: the whole range is below zero;
+/// - no effect: even the top of the range is under a quarter of the estimate (or ≤ 0);
+/// - unclear: the days vary too much to tell yet.
+pub fn verdict(low: f64, saving: f64, high: f64, estimate: Option<f64>, worked: f64) -> &'static str {
+    let est = estimate.filter(|e| *e > 0.0);
+    if low > 0.0 {
+        match est {
+            Some(e) if saving < worked * e => "partial",
+            _ => "worked",
+        }
+    } else if high < 0.0 {
+        "costs more"
+    } else if high <= est.map_or(0.0, |e| 0.25 * e) {
+        "no effect"
+    } else {
+        "unclear"
+    }
+}
+
+pub fn auto_enabled() -> bool {
+    crate::prefs::bool("auto_apply")
+}
+
+pub fn set_auto(on: bool) -> Result<()> {
+    let mut cfg = config::load();
+    cfg["auto_apply"] = Value::Bool(on);
+    config::save(&cfg)
+}
+
+/// What a change must have to be applied without asking: settings to write, and a way to
+/// tell afterwards whether it paid off (an automatic fix that can't be checked can't undo
+/// itself either).
+pub fn auto_eligible(f: &Finding) -> bool {
+    f.tier == Tier::Auto && !f.changes.is_empty() && f.metric != advise::Metric::None
+}
+
+/// Undo automatic fixes that, after track.min_days, saved nothing: the saving is at most
+/// zero and even the top of its range is under a quarter of the estimate. Returns the ids undone.
+pub fn revert_failures(conn: &Connection, usd_per_pt: Option<f64>) -> Vec<String> {
+    let mut undone = Vec::new();
+    if !crate::prefs::bool("auto.revert_no_effect") {
+        return undone;
+    }
+    for a in load_journal().into_iter().filter(|a| a.auto && a.undone_at.is_none()) {
+        let Ok(Outcome::Measured { verdict, confident: true, saving_usd_week, high_usd_week, .. }) = outcome(conn, &a, usd_per_pt) else { continue };
+        let _ = high_usd_week;
+        if verdict != "no effect" && verdict != "costs more" {
+            continue;
+        }
+        let mut log = Vec::new();
+        if let Ok((_, true)) = undo(Some(&a.id), false, &mut log) {
+            let mut j = load_journal();
+            if let Some(x) = j.iter_mut().find(|x| x.id == a.id) {
+                x.reverted = Some(format!("no effect (measured {:+.2} $/wk)", -saving_usd_week));
+            }
+            let _ = save_journal(&j);
+            undone.push(a.id);
+        }
+    }
+    undone
+}
+
+/// Agent hook: apply [auto] findings once each, when the user opted in, and take back
+/// the ones that measured no effect.
+pub fn auto_tick() {
+    if !auto_enabled() {
+        return;
+    }
+    if let Ok(conn) = db::open(&paths::db_path()) {
+        let pt = calib::week_usd_per_pct(&conn, Utc::now().timestamp());
+        for id in revert_failures(&conn, pt) {
+            eprintln!("tokenhog agent: undid {id}: it saved nothing after 3 days");
+        }
+    }
+    let Ok(r) = compute(7) else { return };
+    let journal = load_journal();
+    for f in r.findings.iter().filter(|f| auto_eligible(f)) {
+        if journal.iter().any(|a| a.finding == f.id) {
+            continue; // applied before (even if undone: the user said no)
+        }
+        let mut log = Vec::new();
+        match record(f, true, false, &mut log) {
+            Ok(Some(a)) => eprintln!("tokenhog agent: auto-applied {} ({})", f.id, a.id),
+            Ok(None) => {}
+            Err(e) => eprintln!("tokenhog agent: auto-apply {}: {e:#}", f.id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn append_then_undo_leaves_the_file_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("tokenhog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join(".claude").join("settings.local.json");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let original = json!({"permissions": {"deny": ["Bash(rm:*)"]}, "model": "opus"});
+        std::fs::write(&f, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        let log = &mut Vec::new();
+
+        let c = Change {
+            target: Target::Project(dir.display().to_string()),
+            path: vec!["permissions".into(), "deny".into()],
+            op: Op::Append(json!("mcp__x__*")),
+        };
+        let a = apply_change(&c, false, log).unwrap().expect("applied");
+        assert_eq!(a.after, json!(["Bash(rm:*)", "mcp__x__*"]));
+        assert!(apply_change(&c, false, log).unwrap().is_none(), "second apply is a no-op");
+
+        // the user adds their own rule meanwhile: undo must keep it
+        let mut cur: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        cur["permissions"]["deny"].as_array_mut().unwrap().push(json!("Read(.env)"));
+        std::fs::write(&f, cur.to_string()).unwrap();
+        assert!(undo_change(&a, false, log).unwrap());
+        let now: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(now["permissions"]["deny"], json!(["Bash(rm:*)", "Read(.env)"]));
+        assert_eq!(now["model"], json!("opus"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_undo_refuses_when_changed_since() {
+        let dir = std::env::temp_dir().join(format!("tokenhog-test-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = &mut Vec::new();
+        let c = Change { target: Target::Project(dir.display().to_string()), path: vec!["env".into(), "K".into()], op: Op::Set(json!("1")) };
+        let a = apply_change(&c, false, log).unwrap().unwrap();
+        assert_eq!(a.before, None);
+        let f = dir.join(".claude").join("settings.local.json");
+        std::fs::write(&f, r#"{"env":{"K":"2"}}"#).unwrap();
+        assert!(!undo_change(&a, false, log).unwrap(), "user changed it: leave alone");
+        assert!(undo_change(&a, true, log).unwrap(), "force restores (removes)");
+        let now: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(now, json!({}), "the env object apply created is gone too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_automatic_fix_that_saved_nothing_undoes_itself() {
+        let home = std::env::temp_dir().join(format!("tokenhog-test-revert-{}", std::process::id()));
+        let project = home.join("proj");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&project).unwrap();
+        // SAFETY: this test is the only one that reads or writes TOKENHOG_HOME
+        unsafe { std::env::set_var("TOKENHOG_HOME", &home) };
+
+        // the fix: a cache setting in a project's settings, applied 5 days ago, automatically
+        let log = &mut Vec::new();
+        let c = Change { target: Target::Project(project.display().to_string()), path: vec!["promptCacheTtl".into()], op: Op::Set(json!("5m")) };
+        let applied = apply_change(&c, false, log).unwrap().unwrap();
+        let five_days_ago = (Utc::now() - Duration::days(5)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let a = Action {
+            id: "a1".into(), finding: "cache-ttl:main".into(), title: "t".into(), applied_at: five_days_ago, auto: true,
+            changes: vec![applied], metric: advise::Metric::CacheWriteShare, baseline: Some(0.30), weekly_spend_at_apply: 100.0,
+            estimated_saving_usd_week: Some(8.0), undone_at: None, reverted: None,
+        };
+        save_journal(&[a]).unwrap();
+
+        // since then cache writes rose to half of spend: no effect
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&conn).unwrap();
+        let p = crate::pricing::price_for("claude-opus-5-5");
+        let writes = p.input * 1_000_000.0 * crate::pricing::CACHE_WRITE_1H / 1e6;
+        for i in 0..4 {
+            let ts = (Utc::now() - Duration::days(i)).to_rfc3339_opts(SecondsFormat::Millis, true);
+            conn.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, model, cw1h, cost) VALUES (?1, ?1, 'm', 's', ?2, 'claude-opus-5-5', 1000000, ?3)",
+                         rusqlite::params![format!("r{i}"), ts, writes * 2.0]).unwrap();
+        }
+        match outcome(&conn, &load_journal()[0], Some(10.0)).unwrap() {
+            Outcome::Measured { verdict, confident, saving_pct_week, .. } => {
+                assert_eq!((verdict.as_str(), confident), ("costs more", true));
+                assert!((saving_pct_week.unwrap() - (-2.0)).abs() < 1e-9, "-$20/wk at $10 a point: -2% of the week");
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(revert_failures(&conn, Some(10.0)), vec!["a1".to_owned()]);
+        let j = load_journal();
+        assert!(j[0].undone_at.is_some() && j[0].reverted.as_deref().is_some_and(|r| r.starts_with("no effect")));
+        let settings: Value = serde_json::from_slice(&std::fs::read(project.join(".claude/settings.local.json")).unwrap()).unwrap();
+        assert_eq!(settings, json!({}), "the setting is gone again");
+        assert!(revert_failures(&conn, Some(10.0)).is_empty(), "once");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

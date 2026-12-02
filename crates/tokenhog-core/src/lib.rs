@@ -1,0 +1,35 @@
+//! tokenhog core: parsing Claude Code's local data, cost model, storage.
+//!
+//! Design rule: be tolerant. Claude Code's transcript format is internal and
+//! changes between versions, so every field is optional and an unparseable
+//! line is skipped, never fatal.
+
+pub mod actions;
+pub mod brand;
+pub mod advise;
+pub mod calib;
+pub mod coldtrim;
+pub mod config;
+pub mod dash;
+pub mod expose;
+pub mod filter;
+pub mod guard;
+pub mod doctor;
+pub mod db;
+pub mod ingest;
+pub mod meter;
+pub mod net;
+pub mod paths;
+pub mod prefs;
+pub mod pricing;
+pub mod remote;
+pub mod route;
+pub mod service;
+pub mod subagents;
+pub mod summary;
+pub mod tips;
+pub mod track;
+pub mod transcript;
+pub mod wire;
+
+pub use rusqlite;

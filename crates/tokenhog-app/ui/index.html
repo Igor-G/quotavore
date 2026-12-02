@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tokenhog</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand"><img src="icon.png" alt=""><span>Tokenhog</span></div>
+    <div class="spend" id="spend"></div>
+    <button class="icon-btn" id="settings" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="4.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="11.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+    </button>
+    <button class="icon-btn" id="refresh" title="Refresh" aria-label="Refresh">
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </header>
+
+  <div id="banner"></div>
+  <section id="meters" aria-label="Plan limits"></section>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="now" class="on">Now</button>
+    <button role="tab" data-tab="limit">Who used it</button>
+    <button role="tab" data-tab="fixes">Fixes <span class="badge" id="fix-count"></span></button>
+    <button role="tab" data-tab="machines">Machines</button>
+  </nav>
+
+  <main id="panel" tabindex="-1"></main>
+
+  <footer>
+    <span id="updated"></span>
+    <button class="link" id="quit">Quit</button>
+  </footer>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

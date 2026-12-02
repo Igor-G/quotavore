@@ -1,0 +1,157 @@
+#!/bin/sh
+# Tokenhog installer for macOS and Linux.
+#
+#   curl -fsSL https://github.com/Igor-G/tokenhog/releases/latest/download/install.sh | sh
+#
+# Installs the `tokenhog` command line (and on macOS the menu bar app) from GitHub Releases,
+# checks every download against the release's SHA256SUMS, then offers to set Tokenhog up.
+#
+# Options (after `sh -s --` when piping):
+#   --yes          set up without asking
+#   --no-setup     only install the files
+#   --no-app       skip the menu bar app (macOS)
+#   --version V    a specific release, e.g. v0.1.0 (default: the latest)
+# Environment:
+#   TOKENHOG_BIN_DIR   where the command line goes (default: ~/.local/bin)
+#   TOKENHOG_APP_DIR   where the app goes (default: /Applications if writable, else ~/Applications)
+#   TOKENHOG_DIST      a folder or URL holding the release files, instead of GitHub (for testing)
+set -eu
+
+REPO="Igor-G/tokenhog"
+ASSUME_YES=0 SETUP=1 APP=1 VERSION=""
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'tokenhog install: %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes|-y) ASSUME_YES=1 ;;
+    --no-setup) SETUP=0 ;;
+    --no-app) APP=0 ;;
+    --version) [ $# -ge 2 ] || die "--version needs a value"; VERSION="$2"; shift ;;
+    -h|--help) say "usage: install.sh [--yes] [--no-setup] [--no-app] [--version vX.Y.Z]"; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+# ---- what to download -------------------------------------------------------------------
+os=$(uname -s)
+arch=$(uname -m)
+case "$arch" in
+  arm64|aarch64) arch=aarch64 ;;
+  x86_64|amd64) arch=x86_64 ;;
+  *) die "no prebuilt binary for $arch; build from source: https://github.com/$REPO#install" ;;
+esac
+case "$os" in
+  Darwin)
+    # an Intel shell under Rosetta on Apple Silicon still gets the native binary
+    [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] && arch=aarch64
+    target="$arch-apple-darwin" ;;
+  Linux)
+    target="$arch-unknown-linux-musl"; APP=0 ;;
+  *)
+    die "this script is for macOS and Linux; on Windows download the .zip from https://github.com/$REPO/releases" ;;
+esac
+
+if [ -n "${TOKENHOG_DIST:-}" ]; then
+  base="${TOKENHOG_DIST%/}"
+elif [ -n "$VERSION" ]; then
+  base="https://github.com/$REPO/releases/download/$VERSION"
+else
+  base="https://github.com/$REPO/releases/latest/download"
+fi
+
+bin_dir="${TOKENHOG_BIN_DIR:-$HOME/.local/bin}"
+if [ -n "${TOKENHOG_APP_DIR:-}" ]; then
+  app_dir="$TOKENHOG_APP_DIR"
+elif [ -w /Applications ]; then
+  app_dir=/Applications
+else
+  app_dir="$HOME/Applications"
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/tokenhog-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+fetch() { # name -> $tmp/name
+  case "$base" in
+    http://*|https://*) curl -fsSL --retry 2 -o "$tmp/$1" "$base/$1" || die "couldn't download $base/$1" ;;
+    *) cp "$base/$1" "$tmp/$1" 2>/dev/null || die "not found: $base/$1" ;;
+  esac
+}
+sha256() {
+  if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+fetch_checked() { # name
+  fetch "$1"
+  want=$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
+  [ -n "$want" ] || die "$1 isn't listed in SHA256SUMS"
+  [ "$(sha256 "$tmp/$1")" = "$want" ] || die "$1 doesn't match its checksum; nothing was installed"
+}
+
+say "Installing Tokenhog ($target) from $base"
+fetch SHA256SUMS
+
+# ---- command line -----------------------------------------------------------------------
+fetch_checked "tokenhog-$target.tar.gz"
+tar -xzf "$tmp/tokenhog-$target.tar.gz" -C "$tmp"
+mkdir -p "$bin_dir"
+cp "$tmp/tokenhog-$target/tokenhog" "$bin_dir/.tokenhog.new"
+chmod 755 "$bin_dir/.tokenhog.new"
+mv -f "$bin_dir/.tokenhog.new" "$bin_dir/tokenhog" # a running agent keeps the old file until it restarts
+bin="$bin_dir/tokenhog"
+say "  command line: $bin ($("$bin" --version))"
+
+# ---- menu bar app (macOS) ---------------------------------------------------------------
+app=""
+if [ "$APP" = 1 ]; then
+  fetch_checked Tokenhog-macos.app.tar.gz
+  mkdir -p "$app_dir"
+  pkill -x tokenhog-app 2> /dev/null || true
+  rm -rf "$app_dir/Tokenhog.app"
+  tar -xzf "$tmp/Tokenhog-macos.app.tar.gz" -C "$app_dir"
+  app="$app_dir/Tokenhog.app"
+  say "  menu bar app: $app"
+fi
+
+# ---- set up -----------------------------------------------------------------------------
+setup_now=0
+if [ "$SETUP" = 1 ]; then
+  say ""
+  say "Tokenhog needs two things to work:"
+  say "  1. Claude Code's status line runs tokenhog to read your plan limits"
+  say "     (your ~/.claude/settings.json is backed up first; an existing status line keeps working)."
+  say "  2. A small background agent that starts at login and reads Claude Code's local files."
+  if [ "$ASSUME_YES" = 1 ]; then
+    setup_now=1
+  elif [ -r /dev/tty ] && { exec 3< /dev/tty; } 2> /dev/null; then
+    printf 'Set them up now? [Y/n] '
+    read -r answer <&3 || answer=n
+    exec 3<&-
+    case "$answer" in ""|y|Y|yes|Yes) setup_now=1 ;; esac
+  fi
+fi
+if [ "$setup_now" = 1 ]; then
+  [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || say "  (Claude Code's folder doesn't exist yet; Tokenhog starts tracking once you use Claude Code)"
+  "$bin" setup
+  "$bin" agent install
+elif [ "$SETUP" = 1 ]; then
+  say "Skipped. To set up later:  tokenhog setup && tokenhog agent install"
+fi
+
+# ---- done -------------------------------------------------------------------------------
+say ""
+case ":$PATH:" in
+  *":$bin_dir:"*) ;;
+  *)
+    say "Add $bin_dir to your PATH to run \`tokenhog\`, e.g.:"
+    say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.$(basename "${SHELL:-sh}")rc"
+    ;;
+esac
+if [ -n "$app" ]; then
+  open "$app" 2> /dev/null || true
+  say "Tokenhog is in your menu bar. Try \`tokenhog advise\` for ways to spend less."
+else
+  say "Done. Try \`tokenhog report\` and \`tokenhog advise\`."
+fi

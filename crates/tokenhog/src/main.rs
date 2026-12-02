@@ -1,0 +1,806 @@
+//! `tokenhog` — tokenhog.
+//!
+//!   tokenhog statusline   status line command (Claude Code runs it after each reply)
+//!   tokenhog agent        watch this machine's Claude Code data into the local database
+//!   tokenhog agent install|uninstall|status|restart   run the agent at login
+//!   tokenhog setup        install the status line into ~/.claude/settings.json (with backup)
+//!   tokenhog unsetup      undo `setup`
+//!   tokenhog hub enable|disable|pair|machines         main machine: accept other machines
+//!   tokenhog join <line>  other machine: pair with the hub and ship usage to it
+//!   tokenhog doctor       is this machine connected? what exactly to fix if not
+//!   tokenhog tunnel list|remove                       SSH tunnels the agent keeps open
+//!   tokenhog report       what the database knows so far
+//!   tokenhog advise       recommendations with evidence and estimated savings
+//!   tokenhog apply <n>    apply one (journaled, backed up); `undo` reverts, `applied` checks it paid off
+//!   tokenhog auto on|off  let the agent apply behaviour-neutral fixes by itself
+//!   tokenhog track <n>    measure a habit recommendation; `trend` shows per-prompt numbers by week
+//!   tokenhog config       every setting, its value and default; `config <key> <value>` changes one
+//!   tokenhog filter       the output filter hook (Claude Code runs it after each shell command)
+//!   tokenhog coldcache    the cold-cache hook (runs on each prompt; suggests trimming an expired big context)
+
+mod actions;
+mod hub;
+mod report;
+mod settings;
+mod ship;
+mod tunnel;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use tokenhog_core::{ingest::Ingestor, meter, paths, service};
+
+#[derive(Parser)]
+#[command(name = "tokenhog", version, about = "Where are my Claude tokens going?")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Status line command. Reads Claude Code's JSON on stdin, records the plan meter, prints one line.
+    Statusline,
+    /// Watch this machine's Claude Code data and keep the local database current.
+    Agent {
+        #[command(subcommand)]
+        action: Option<AgentAction>,
+        /// Sweep once (backfill / catch up) and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Main machine: let other machines pair with this one and send their usage here.
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
+    /// Other machine: pair with a hub using the line `tokenhog hub pair` printed.
+    Join {
+        /// The `tokenhog://host:port/CODE` line.
+        url: String,
+        /// Name to show for this machine (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Also install the agent service if it isn't yet (so shipping starts now and at every login).
+        #[arg(long)]
+        install_agent: bool,
+    },
+    /// Check connectivity (hub, paired machines, tunnels, firewall) and say what to fix.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// SSH tunnels the agent keeps open for machines on other networks.
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelAction,
+    },
+    /// Point Claude Code's status line at tokenhog (backs up settings.json first).
+    Setup {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore the previous status line.
+    Unsetup,
+    /// Summarise what has been collected.
+    Report {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+    },
+    /// Recommendations: what costs tokens without earning them, and what to change.
+    Advise {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a recommendation by number (from `advise`) or id. Backs up and journals every change.
+    Apply {
+        which: String,
+        /// Show what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+    },
+    /// Revert an applied recommendation (default: the most recent).
+    Undo {
+        /// Action id (a2026...) or recommendation id.
+        which: Option<String>,
+        /// Restore even if the setting was changed since.
+        #[arg(long)]
+        force: bool,
+    },
+    /// What has been applied, and whether it paid off.
+    Applied,
+    /// What one point of the plan meter costs, per model and interactive vs headless.
+    Calibration,
+    /// What subagents did and cost: by type and purpose, context size, nesting, costliest runs.
+    Subagents {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+    },
+    /// A few lines on a plan week that reset: use, who used it, fixes, the biggest saving left.
+    Week {
+        /// 1 = the week just before this one, 2 = before that…
+        #[arg(long, default_value_t = 1)]
+        back: usize,
+    },
+    /// JSON snapshot the menu bar app shows (meter + pace, live sessions, who used the windows).
+    Dash {
+        /// Include recommendations (slower).
+        #[arg(long)]
+        recs: bool,
+        /// Who used a window that already reset: 1 = the one before the current, 2 = before that...
+        #[arg(long, value_name = "N")]
+        back: Option<usize>,
+        /// Which limit --back steps through: 5h or week.
+        #[arg(long, default_value = "5h", value_parser = ["5h", "week"])]
+        window: String,
+    },
+    /// Warnings before a plan limit runs out: on, off, test (sends a sample), or no argument to show.
+    Alerts {
+        #[arg(value_parser = ["on", "off", "test"])]
+        state: Option<String>,
+    },
+    /// Turn auto-apply of [auto] recommendations on or off (no argument: show).
+    Auto {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
+    /// Measure a recommendation you act on yourself (advice: a habit, no setting to change).
+    Track {
+        which: String,
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+    },
+    /// Cost per prompt, requests per prompt, failed tool calls and re-runs, week by week.
+    Trend {
+        #[arg(long, default_value_t = 6)]
+        weeks: i64,
+    },
+    /// Settings: no argument lists them all; a key shows one; a key and a value changes it.
+    Config {
+        key: Option<String>,
+        value: Option<String>,
+        /// Back to the default.
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hide a recommendation (or an id prefix such as `carry:`); --show brings it back.
+    Hide {
+        id: String,
+        #[arg(long)]
+        show: bool,
+    },
+    /// PostToolUse hook: shortens shell output before Claude sees it (see `tokenhog config filter`).
+    /// With --preview FILE: show what it would do to that text.
+    Filter {
+        #[arg(long)]
+        preview: Option<PathBuf>,
+    },
+    /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
+    /// (see `tokenhog config coldtrim`).
+    Coldcache,
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// Run the agent at login (launchd / systemd --user / Task Scheduler).
+    Install,
+    /// Stop the agent and remove the login service (data is kept).
+    Uninstall,
+    /// Is the service installed and running?
+    Status,
+    /// Restart the service (e.g. after changing config).
+    Restart,
+}
+
+#[derive(Subcommand)]
+enum TunnelAction {
+    /// Configured tunnels and their state.
+    List,
+    /// Stop and forget the tunnel to this SSH target.
+    Remove { ssh: String },
+}
+
+#[derive(Subcommand)]
+enum HubAction {
+    /// Start accepting other machines on this one.
+    Enable {
+        #[arg(long, default_value_t = tokenhog_core::wire::DEFAULT_PORT)]
+        port: u16,
+        /// Interface to listen on (default all; e.g. a VPN address, or 127.0.0.1 behind an SSH tunnel).
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+    },
+    /// Stop accepting other machines.
+    Disable,
+    /// Print a one-time join line for another machine.
+    Pair {
+        /// Name for the new machine as shown in reports.
+        #[arg(long)]
+        name: Option<String>,
+        /// Address the other machine should connect to (default: this machine's LAN IP).
+        #[arg(long)]
+        host: Option<String>,
+        /// Minutes the code stays valid.
+        #[arg(long, default_value_t = 15)]
+        ttl: i64,
+        /// Other network: pair over SSH (user@host or an ~/.ssh/config alias). Sets up a reverse
+        /// tunnel the agent keeps open and runs the join there, all in one go.
+        #[arg(long, conflicts_with = "host")]
+        ssh: Option<String>,
+        /// With --ssh: port to use on the other machine's loopback (default: the hub's port).
+        #[arg(long, requires = "ssh")]
+        remote_port: Option<u16>,
+        /// Use the public address from `tokenhog hub expose` (any machine, any network).
+        #[arg(long, conflicts_with_all = ["host", "ssh"])]
+        public: bool,
+    },
+    /// Reachable from anywhere: open a public tunnel to this hub with a tool you have
+    /// (ngrok, bore, cloudflared) or announce your own address. No argument: show it.
+    Expose {
+        /// ngrok | bore | cloudflared | https://your.own.address
+        tool: Option<String>,
+        /// Close the public tunnel.
+        #[arg(long, conflicts_with = "tool")]
+        off: bool,
+    },
+    /// List paired machines.
+    Machines,
+}
+
+use tokenhog_core::config::private;
+
+pub fn save_config(cfg: &Value) -> Result<()> {
+    tokenhog_core::config::save(cfg)
+}
+
+pub fn config() -> Value {
+    tokenhog_core::config::load()
+}
+
+pub fn machine_name() -> String {
+    tokenhog_core::config::machine_name()
+}
+
+/// Hot path. Never fails loudly: a broken status line is worse than a missing sample.
+fn statusline() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let now = chrono::Utc::now();
+    let sample = meter::sample_from(&v, &machine_name(), now.timestamp_millis());
+
+    if sample.five_pct.is_some() || sample.week_pct.is_some() || sample.session_cost.is_some() {
+        let _ = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(paths::spool_dir())?;
+            let mut line = serde_json::to_vec(&sample).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            // single write on an O_APPEND file: concurrent sessions don't interleave
+            std::fs::OpenOptions::new().create(true).append(true).open(paths::meter_spool())?.write_all(&line)
+        })();
+    }
+
+    // Show the account-wide truth (max over all sessions and machines), not this
+    // session's possibly stale view. Cost and context stay per-session on purpose.
+    let mut shown = sample.clone();
+    let _ = std::fs::create_dir_all(paths::tokenhog_home());
+    meter::Current::update_file(&paths::current_meter(), &sample, now.timestamp()).apply(&mut shown);
+
+    let color = std::env::var_os("NO_COLOR").is_none();
+    let mut out = meter::render(&shown, now.timestamp(), color);
+    if let Some(chain) = config().get("chain_command").and_then(Value::as_str) {
+        if let Some(theirs) = run_chained(chain, &input) {
+            out = format!("{out} │ {theirs}");
+        }
+    }
+    // second row: the most useful thing to know about this session right now
+    if config().get("statusline_tips").and_then(Value::as_bool) != Some(false) {
+        let live = tokenhog_core::tips::Live::from_statusline(&v);
+        let conn = tokenhog_core::db::open_ro(&paths::db_path()).ok();
+        let width = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(100);
+        if let Some(t) = tokenhog_core::tips::for_session(conn.as_ref(), &live, now.timestamp()).first() {
+            out = format!("{out}\n{}", tokenhog_core::tips::render(t, width, color));
+        }
+    }
+    println!("{out}");
+}
+
+/// Keep a pre-existing status line working: run it with the same stdin.
+fn run_chained(cmd: &str, input: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = if cfg!(windows) {
+        Command::new("cmd").args(["/C", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
+    } else {
+        Command::new("sh").args(["-c", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
+    };
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let first = s.lines().next().unwrap_or("").trim().to_owned();
+    (!first.is_empty()).then_some(first)
+}
+
+fn agent(once: bool) -> Result<()> {
+    let machine = machine_name();
+    std::fs::create_dir_all(paths::tokenhog_home())?;
+    private(&paths::tokenhog_home(), 0o700);
+
+    // One agent per machine. A second one (e.g. a service plus a manual run) exits
+    // cleanly with status 0, which also tells launchd/systemd not to respawn it.
+    let lock_path = paths::tokenhog_home().join("agent.lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    if !once {
+        match lock.try_lock() {
+            Ok(()) => {
+                let _ = std::fs::write(paths::tokenhog_home().join("agent.pid"), std::process::id().to_string());
+                // doctor checks the firewall rule for this exact binary
+                if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
+                    let _ = std::fs::write(paths::tokenhog_home().join("agent.exe"), exe.display().to_string());
+                }
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let pid = std::fs::read_to_string(paths::tokenhog_home().join("agent.pid")).unwrap_or_default();
+                eprintln!("tokenhog agent: another agent is already running (pid {}); exiting", pid.trim());
+                return Ok(());
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+
+    let mut ing = Ingestor::open(&machine)?;
+    let t = Instant::now();
+    let st = ing.sweep()?;
+    eprintln!(
+        "tokenhog agent [{machine}]: swept {} files ({} read, {:.1} MB) -> {} requests, {} meter samples in {:.2}s",
+        st.files_seen, st.files_read, st.bytes as f64 / 1e6, st.requests, st.meter_samples, t.elapsed().as_secs_f64()
+    );
+    let cfg = config();
+    let mut shipper = ship::Hub::from_config(&cfg).map(ship::Shipper::new);
+    if once {
+        if let Some(s) = shipper.as_mut() {
+            s.tick(&ing.conn, &machine);
+        }
+        return Ok(());
+    }
+    // open to the network only while a machine is paired or a join code is out (net::hub_listen)
+    let hub_addr = |conn: &tokenhog_core::rusqlite::Connection| tokenhog_core::net::hub_listen(&cfg, conn, chrono::Utc::now().timestamp());
+    let mut hub_run = match hub::port_from(&cfg) {
+        Some(port) => Some(hub::spawn(&hub_addr(&ing.conn), port, machine.clone())?),
+        None => None,
+    };
+    let mut last_hub_check = Instant::now();
+    if let Some(h) = ship::Hub::from_config(&cfg) {
+        eprintln!("tokenhog agent: shipping to hub {}", h.url);
+    }
+    let mut tunnels = tunnel::Supervisor::from_config(&cfg);
+    if tunnels.is_none() {
+        let _ = std::fs::remove_file(tokenhog_core::remote::status_path());
+    }
+    if tokenhog_core::expose::from_config(&cfg).is_none() {
+        let _ = std::fs::remove_file(tokenhog_core::expose::status_path());
+    }
+    let mut public = tunnel::ExposeSup::from_config(&cfg);
+
+    use notify::{RecursiveMode, Watcher};
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    let projects = paths::projects_dir();
+    let spool = paths::spool_dir();
+    let live = paths::live_sessions_dir();
+    std::fs::create_dir_all(&spool)?;
+    watcher.watch(&projects, RecursiveMode::Recursive)?;
+    watcher.watch(&spool, RecursiveMode::NonRecursive)?;
+    if live.exists() {
+        watcher.watch(&live, RecursiveMode::NonRecursive)?;
+    }
+    eprintln!("tokenhog agent: watching {} (event-driven; full sweep every 60s)", projects.display());
+
+    let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut last_auto = Instant::now() - Duration::from_secs(3000); // first check ~10 min after start
+    let mut last_flush = Instant::now();
+    let mut last_sweep = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Ok(ev)) => pending.extend(ev.paths),
+            Ok(Err(e)) => eprintln!("tokenhog agent: watch error: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(Ok(ev)) = rx.try_recv() {
+            pending.extend(ev.paths);
+        }
+        if let Some(port) = hub::port_from(&cfg).filter(|_| last_hub_check.elapsed() >= Duration::from_secs(3)) {
+            last_hub_check = Instant::now();
+            let want = hub_addr(&ing.conn);
+            if hub_run.as_ref().is_none_or(|r| r.addr != want) {
+                if let Some(r) = hub_run.take() {
+                    r.stop();
+                }
+                match hub::spawn(&want, port, machine.clone()) {
+                    Ok(r) => hub_run = Some(r),
+                    Err(e) => eprintln!("tokenhog agent: {e}"),
+                }
+            }
+        }
+        // batch: at most one flush per second while a session is streaming
+        if !pending.is_empty() && last_flush.elapsed() >= Duration::from_secs(1) {
+            let mut live_changed = false;
+            for p in pending.drain() {
+                if p.starts_with(&spool) {
+                    let _ = ing.ingest_spool();
+                } else if p.starts_with(&live) {
+                    live_changed = true;
+                } else if p.extension().is_some_and(|x| x == "jsonl") {
+                    if let Err(e) = ing.ingest_transcript(&p) {
+                        eprintln!("tokenhog agent: {}: {e}", p.display());
+                    }
+                }
+            }
+            if live_changed {
+                let _ = ing.snapshot_live();
+            }
+            last_flush = Instant::now();
+        }
+        if last_sweep.elapsed() >= Duration::from_secs(60) {
+            let _ = ing.sweep(); // safety net for missed events; ~one stat per file
+            // what the output filter hook trimmed, for measuring it
+            if let Err(e) = tokenhog_core::filter::ingest_log(&ing.conn) {
+                eprintln!("tokenhog agent: filter log: {e}");
+            }
+            if let Err(e) = tokenhog_core::coldtrim::ingest_log(&ing.conn) {
+                eprintln!("tokenhog agent: cold-cache log: {e}");
+            }
+            // the limit guard: notification, the status line's warning, the app's banner
+            tokenhog_core::guard::tick(&ing.conn, chrono::Utc::now().timestamp());
+            last_sweep = Instant::now();
+        }
+        if let Some(s) = shipper.as_mut() {
+            s.tick(&ing.conn, &machine);
+        }
+        if let Some(t) = tunnels.as_mut() {
+            t.tick();
+        }
+        if let Some(p) = public.as_mut() {
+            p.tick();
+        }
+        if last_auto.elapsed() >= Duration::from_secs(3600) {
+            tokenhog_core::actions::auto_tick();
+            tokenhog_core::filter::prune_kept();
+            last_auto = Instant::now();
+        }
+    }
+    drop(lock);
+    Ok(())
+}
+
+fn doctor(json: bool) -> Result<()> {
+    use tokenhog_core::doctor::{self, Level};
+    let r = doctor::run();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    let color = std::env::var_os("NO_COLOR").is_none();
+    let paint = |code: &str, s: &str| if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_owned() };
+    println!("TOKENHOG DOCTOR · {} · {}", r.machine, match r.role { "hub" => "main machine (hub)", "member" => "paired with a hub", _ => "standalone" });
+    for c in &r.checks {
+        let mark = match c.level {
+            Level::Ok => paint("32", "✓"),
+            Level::Warn => paint("33", "!"),
+            Level::Fail => paint("31", "✗"),
+            Level::Info => paint("2", "·"),
+        };
+        println!("  {mark} {}", c.title);
+        for l in c.detail.iter().flat_map(|d| d.lines()) {
+            println!("      {l}");
+        }
+        if let Some(f) = &c.fix {
+            println!("      fix: {f}");
+        }
+    }
+    if r.role != "member" {
+        println!("\n  other network? any of these works (traffic is sealed end to end, relays see only ciphertext):");
+        for t in &r.tools {
+            println!("    {} {:<6} {}", if t.found { paint("32", "✓") } else { paint("2", "-") }, t.name, t.how);
+        }
+        println!("    · {:<6} a VPN/overlay you already run, or a forwarded port: tokenhog hub pair --host <address>", "other");
+    }
+    Ok(())
+}
+
+fn tunnel_remove(ssh: &str) -> Result<()> {
+    if tokenhog_core::remote::remove_tunnel(ssh)? {
+        tokenhog_core::net::restart_agent()?;
+        println!("removed the tunnel to {ssh}");
+    } else {
+        println!("no tunnel to {ssh}");
+    }
+    Ok(())
+}
+
+fn tunnels() -> Result<()> {
+    let cfg = config();
+    let list = tokenhog_core::remote::tunnels(&cfg);
+    if list.is_empty() {
+        println!("no tunnels. Pair a machine on another network with: tokenhog hub pair --ssh user@host");
+    }
+    let st = tokenhog_core::remote::statuses();
+    for t in list {
+        let s = st.iter().find(|s| s.ssh == t.ssh);
+        println!("  {:<28} remote 127.0.0.1:{:<6} {}{}", t.ssh, t.remote_port, s.map_or("not started", |s| s.state.as_str()),
+                 s.and_then(|s| s.error.as_deref()).map(|e| format!("  ({e})")).unwrap_or_default());
+    }
+    Ok(())
+}
+
+fn alerts(state: Option<&str>) -> Result<()> {
+    use tokenhog_core::guard;
+    match state {
+        Some("test") => {
+            guard::notify("Limit warnings work", "This is how Tokenhog warns you before a plan limit runs out.");
+            println!("sent a sample notification. Nothing showed? Allow notifications for Script Editor in System Settings › Notifications.");
+        }
+        Some(on) => {
+            let mut cfg = config();
+            cfg["limit_alerts"] = serde_json::json!(on == "on");
+            tokenhog_core::config::save(&cfg)?;
+            println!("limit warnings {on}");
+        }
+        None => {
+            println!("limit warnings {}", if guard::alerts_on() { "on" } else { "off" });
+            let now = chrono::Utc::now().timestamp();
+            match guard::current(now) {
+                Some(a) => println!("now: {} {}", a.title, a.body),
+                None => println!("now: nothing close to a limit"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn subagents(days: i64) -> Result<()> {
+    let conn = tokenhog_core::db::open(&paths::db_path())?;
+    let now = chrono::Utc::now();
+    let iso = |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let p = tokenhog_core::subagents::profile(&conn, &iso(now - chrono::Duration::days(days)), &iso(now + chrono::Duration::minutes(1)))?;
+    if p.runs == 0 {
+        println!("no subagent runs in the last {days} days");
+        return Ok(());
+    }
+    let m = |x: f64| if x < 100.0 { format!("${x:.2}") } else { format!("${x:.0}") };
+    println!("{} subagent runs in the last {days} days, {} at list price ({} a run at the median).", p.runs, m(p.usd), m(p.median_usd));
+    for (title, groups) in [("by type", &p.by_type), ("by what they did", &p.by_purpose)] {
+        println!("\n  {title:<22} {:>5} {:>9} {:>9} {:>9} {:>6}", "runs", "spend", "median", "p90", "Opus");
+        for g in groups.iter() {
+            println!("  {:<22} {:>5} {:>9} {:>9} {:>9} {:>5.0}%", g.name, g.runs, m(g.usd), m(g.median_usd), m(g.p90_usd), (g.top_tier_share * 100.0).round().abs());
+        }
+    }
+    println!("\n  context: peaks at {}k tokens at the median, {}k for the biggest tenth; re-reading past 100k cost {}",
+             p.peak_ctx_median / 1000, p.peak_ctx_p90 / 1000, m(p.over_100k_usd));
+    println!("  nesting: {} runs started by another subagent, {}", p.nested_runs, m(p.nested_usd));
+    println!("  setup: each run's first request (system prompt, tools, task) cost {} in all", m(p.spawn_usd));
+    println!("\n  costliest runs:");
+    for r in &p.top {
+        println!("    {:>7}  {} ({}, {}): {} requests, peak {}k", m(r.usd), r.description.as_deref().unwrap_or(&r.agent_type),
+                 r.agent_type, r.purpose, r.requests, r.peak_ctx / 1000);
+    }
+    Ok(())
+}
+
+fn week(back: usize) -> Result<()> {
+    let conn = tokenhog_core::db::open(&paths::db_path())?;
+    match tokenhog_core::summary::week(&conn, back, chrono::Utc::now().timestamp()) {
+        Some(w) => {
+            let d = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b").to_string()).unwrap_or_default();
+            println!("Plan week {} – {}", d(w.start), d(w.end));
+            for l in &w.lines {
+                println!("  {l}");
+            }
+        }
+        None => println!("no plan week on record that far back"),
+    }
+    Ok(())
+}
+
+fn calibration() -> Result<()> {
+    let conn = tokenhog_core::db::open(&paths::db_path())?;
+    let now = chrono::Utc::now().timestamp();
+    let Some(r) = tokenhog_core::calib::rate(&conn, now) else {
+        println!("Not calibrated yet: it needs 3 five-hour windows that reached 5% in the last 3 weeks,");
+        println!("with the status line installed (tokenhog setup). Until then, points are upper bounds.");
+        return Ok(());
+    };
+    let c = tokenhog_core::dash::Calibration::from(&r);
+    println!("One point of the 5-hour meter ≈ ${:.2} at list price, all work mixed ({} windows).", c.five, c.windows);
+    match c.week {
+        Some(w) => println!("One point of the weekly meter ≈ ${w:.2}."),
+        None => println!("Weekly: not enough movement on the weekly meter yet."),
+    }
+    println!("\n  {:<32} {:>9} {:>10} {:>7}  {}", "kind of work", "$ / 5h pt", "$ / week pt", "spend", "basis");
+    for s in &c.segs {
+        let basis = if s.learned {
+            format!("learned from {} stretches", s.stretches)
+        } else if s.stretches > 0 {
+            format!("shared price ({} of {} stretches needed)", s.stretches, 3)
+        } else {
+            "shared price (never ran alone long enough)".to_owned()
+        };
+        println!("  {:<32} {:>9} {:>10} {:>6.0}%  {basis}", s.label, format!("${:.2}", s.usd_per_pct),
+                 s.week_usd_per_pct.map(|w| format!("${w:.2}")).unwrap_or_else(|| "–".into()), s.share * 100.0);
+    }
+    println!("\nA stretch is 5+ meter points where one kind of work was 80%+ of the spend.");
+    Ok(())
+}
+
+fn dash(recs: bool, back: Option<usize>, window: &str) -> Result<()> {
+    let conn = tokenhog_core::db::open(&paths::db_path())?;
+    let now = chrono::Utc::now().timestamp();
+    let v = if let Some(n) = back {
+        let past = tokenhog_core::calib::history(&conn, window, now, n.max(1));
+        let w = past.get(n.max(1) - 1).ok_or_else(|| anyhow::anyhow!("only {} past {window} windows on record", past.len()))?;
+        serde_json::to_value(tokenhog_core::dash::window_usage(&conn, window, w.resets_at, now)?)?
+    } else if recs {
+        serde_json::to_value(tokenhog_core::dash::recs(&conn, 7)?)?
+    } else {
+        serde_json::to_value(tokenhog_core::dash::snapshot(&conn, chrono::Utc::now().timestamp(), &machine_name())?)?
+    };
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+fn config_cmd(key: Option<&str>, value: Option<&str>, reset: bool, json: bool) -> Result<()> {
+    use tokenhog_core::prefs;
+    if let Some(k) = key {
+        if reset {
+            prefs::set(k, None)?;
+        } else if let Some(v) = value {
+            prefs::set(k, Some(prefs::parse(k, v)?))?;
+        }
+    }
+    let views = prefs::views();
+    let shown: Vec<&prefs::View> = views.iter().filter(|v| key.is_none_or(|k| v.key == k || v.key.starts_with(&format!("{k}.")) || v.section.eq_ignore_ascii_case(k))).collect();
+    if key.is_some() && shown.is_empty() {
+        anyhow::bail!("no setting `{}` (see `tokenhog config`)", key.unwrap_or_default());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&shown)?);
+        return Ok(());
+    }
+    let mut section = "";
+    for v in shown {
+        if v.section != section {
+            section = v.section;
+            println!("\n{}", section.to_uppercase());
+        }
+        let val = match &v.value {
+            Value::Bool(b) => (if *b { "on" } else { "off" }).to_owned(),
+            Value::Array(a) => if a.is_empty() { "(none)".into() } else { a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ") },
+            Value::String(s) => s.clone(),
+            n => format!("{}{}", fmt_num(n.as_f64().unwrap_or(0.0)), if v.unit.is_empty() { String::new() } else { format!(" {}", v.unit) }),
+        };
+        println!("  {:<30} {:<22}{}  {}", v.key, val, if v.changed { " *" } else { "  " }, v.label);
+    }
+    println!("\n* changed from the default.  tokenhog config <key> <value> · --reset · --json");
+    Ok(())
+}
+
+fn fmt_num(x: f64) -> String {
+    if x.fract() != 0.0 {
+        return format!("{x}");
+    }
+    let d = format!("{}", x as i64);
+    d.chars().enumerate().fold(String::new(), |mut o, (i, c)| {
+        if i > 0 && (d.len() - i) % 3 == 0 && c != '-' {
+            o.push(',');
+        }
+        o.push(c);
+        o
+    })
+}
+
+/// Hot path (every shell command): never fails, never blocks Claude Code. No output = no change.
+fn filter_hook() {
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    let rules = tokenhog_core::filter::Rules::from_prefs(&tokenhog_core::prefs::Prefs::load());
+    if let Some(out) = tokenhog_core::filter::hook(&input, &rules, &paths::tokenhog_home()) {
+        println!("{out}");
+    }
+}
+
+fn filter_preview(p: &std::path::Path) -> Result<()> {
+    let text = std::fs::read_to_string(p)?;
+    let rules = tokenhog_core::filter::Rules::from_prefs(&tokenhog_core::prefs::Prefs::load());
+    let (out, rm) = tokenhog_core::filter::apply(&text, &rules);
+    println!("{out}");
+    eprintln!("\n{} → {} characters ({:.0}% less): {rm:?}", text.len(), out.len(), 100.0 * (1.0 - out.len() as f64 / text.len().max(1) as f64));
+    Ok(())
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Some(old) = paths::migrate_legacy_home() {
+        if !matches!(cli.cmd, Cmd::Statusline) {
+            eprintln!("tokenhog: moved your data from {} to {}", old.display(), paths::tokenhog_home().display());
+        }
+    }
+    let res = match cli.cmd {
+        Cmd::Statusline => {
+            statusline();
+            Ok(())
+        }
+        Cmd::Agent { action: None, once } => agent(once),
+        Cmd::Agent { action: Some(a), .. } => match a {
+            AgentAction::Install => service::install(),
+            AgentAction::Uninstall => service::uninstall(),
+            AgentAction::Status => service::status(),
+            AgentAction::Restart => service::restart(),
+        },
+        Cmd::Hub { action } => match action {
+            HubAction::Enable { port, bind } => hub::enable(port, &bind),
+            HubAction::Disable => hub::disable(),
+            HubAction::Pair { name, ssh: Some(target), remote_port, .. } => hub::pair_ssh(&target, name, remote_port),
+            HubAction::Pair { name, host, ttl, public, .. } => hub::pair(name, host, ttl, public),
+            HubAction::Expose { tool, off } => hub::expose(tool, off),
+            HubAction::Machines => hub::machines(),
+        },
+        Cmd::Join { url, name, install_agent } => ship::join(&url, name, install_agent),
+        Cmd::Doctor { json } => doctor(json),
+        Cmd::Tunnel { action } => match action {
+            TunnelAction::List => tunnels(),
+            TunnelAction::Remove { ssh } => tunnel_remove(&ssh),
+        },
+        Cmd::Setup { dry_run } => settings::setup(dry_run),
+        Cmd::Unsetup => settings::unsetup(),
+        Cmd::Report { days } => report::report(days),
+        Cmd::Advise { days, json } => actions::advise(days, json),
+        Cmd::Apply { which, dry_run, days } => actions::apply(&which, dry_run, days),
+        Cmd::Undo { which, force } => actions::undo(which.as_deref(), force),
+        Cmd::Applied => actions::applied(),
+        Cmd::Calibration => calibration(),
+        Cmd::Week { back } => week(back),
+        Cmd::Subagents { days } => subagents(days),
+        Cmd::Dash { recs, back, window } => dash(recs, back, &window),
+        Cmd::Auto { state } => actions::auto(state.map(|s| s == "on")),
+        Cmd::Alerts { state } => alerts(state.as_deref()),
+        Cmd::Track { which, days } => actions::track(&which, days),
+        Cmd::Trend { weeks } => actions::trend(weeks),
+        Cmd::Config { key, value, reset, json } => config_cmd(key.as_deref(), value.as_deref(), reset, json),
+        Cmd::Hide { id, show } => tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, !show)
+            .map(|_| println!("{} {id}", if show { "showing" } else { "hiding" })),
+        Cmd::Filter { preview: None } => {
+            filter_hook();
+            Ok(())
+        }
+        Cmd::Filter { preview: Some(p) } => filter_preview(&p),
+        Cmd::Coldcache => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let conn = tokenhog_core::db::open_ro(&paths::db_path()).ok();
+                let prefs = tokenhog_core::prefs::Prefs::load();
+                if let Some(out) = tokenhog_core::coldtrim::hook(&input, &prefs, conn.as_ref(), &paths::tokenhog_home(), chrono::Utc::now().timestamp()) {
+                    println!("{out}");
+                }
+            }
+            Ok(())
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("tokenhog: {e:#}");
+        std::process::exit(1);
+    }
+}

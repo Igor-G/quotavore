@@ -1,0 +1,595 @@
+# tokenhog — design (v0 draft)
+
+Decisions taken 2026-11-28.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Front-end | Menu bar (tray) app with a rich popover + detail window |
+| Plan meter source | Status line feed (no credentials). `/api/oauth/usage` = later, opt-in |
+| Machines | Every machine runs a tiny **agent**; the main machine also runs the **hub** + UI |
+| Networking | No third-party provider. Hub = small HTTPS server on the main machine; LAN → direct → reverse → self-hosted relay |
+| Distribution | Open source; single machine works with zero config; one pasted line adds a machine |
+| Platforms | Agent: macOS, Linux, Windows (x64 + arm64) from day one. Hub/UI: macOS first, Linux/Windows later from the same code |
+| Language | **Rust** core (agent + hub) + **Tauri v2** for the tray UI |
+| Auto-apply defaults | Tier 0–1 on, Tier 2 ask once per change, Tier 3 opt-in, "never" list stays manual |
+| Token cost of the tool | Zero. Rule-based recommendations only |
+
+## Why the plan meter does not need the Keychain token (for now)
+
+- The status line script receives `rate_limits.five_hour/seven_day.used_percentage` from Claude Code
+  itself, which is already logged in. We never touch a credential.
+- It only fires while some Claude Code session is open (on any paired machine). Gaps — e.g. only
+  claude.ai chat on the phone — show up as a jump in the residual the next time any session reports.
+- The token path (read `Claude Code-credentials` from Keychain / `~/.claude/.credentials.json`, call
+  undocumented `/api/oauth/usage`) gives an always-live meter + Opus/Sonnet split. Costs: handles your
+  account credential, triggers an OS keychain prompt, endpoint can change. Later, opt-in, read-only,
+  never leaves the machine. Possibly via a user-created `claude setup-token` instead of Claude Code's
+  own credential (untested).
+
+## Components
+
+```
+one Rust workspace
+├── core      parser (versioned, tolerant), cost model, rule engine, record schema
+├── agent     `tokenhog agent`      — every machine, headless, ~MBs
+│             `tokenhog statusline` — the status line command (records meter, prints a line, exits)
+├── hub       `tokenhog hub`        — main machine: ingest, SQLite, reconciler, actuator, OTLP receiver
+└── app       Tauri tray app    — main machine: UI over the hub's local API
+```
+
+### Agent (per machine, super light)
+- Watches the Claude config dir (`CLAUDE_CONFIG_DIR` or `~/.claude`; `%USERPROFILE%\.claude` on
+  Windows) with native file events (FSEvents / inotify / ReadDirectoryChangesW). No polling.
+- Parses only appended bytes (per-file offsets). Emits compact records: request usage, turn origin,
+  subagent meta, tool-result sizes, limit-hit events, live session registry. **No prompt or code text.**
+- `tokenhog statusline`: reads stdin JSON → appends a meter sample to the local spool → prints a status
+  line → exits. Target < 10 ms, no network on this path. Chains to a pre-existing status line command.
+- Optional `http` hooks to `127.0.0.1` (no process spawn, `async: true`, fail open) — only for nudges.
+- Spool: local append-only log; ships batches to the hub; **store-and-forward** (the hub is a laptop
+  that sleeps). Records are idempotent (`requestId`+`message.id`), so retries never double count.
+- First run backfills history.
+
+### Install on any machine
+```
+macOS/Linux : curl -fsSL <url>/install.sh | sh        (later: Homebrew, .deb/.rpm)
+Windows     : irm <url>/install.ps1 | iex             (later: winget / scoop)
+then        : tokenhog agent pair <CODE>                  (code shown in the app: "Add machine")
+              tokenhog agent install                      (service + status line entry, with backup)
+undo        : tokenhog agent uninstall                    (removes service, restores settings)
+```
+- Service: launchd LaunchAgent (macOS) · systemd `--user` unit + `loginctl enable-linger` for headless
+  boxes (Linux) · Task Scheduler at logon (Windows).
+- Pairing exchanges hub address + per-machine key and pins the hub certificate.
+
+### Transport — no third-party provider, ever
+The hub is a small HTTPS server inside `tokenhog hub` on the main machine. Agents try, in order:
+
+1. **LAN** — hub announced over mDNS; agents find it automatically. Covers most home/office setups.
+2. **Direct address** — any reachable `host:port` of the hub (static IP, router port-forward, VPN the
+   user already runs). Optional automatic port mapping via UPnP-IGD / NAT-PMP / PCP, **off by default**
+   (opening an internet port on a laptop must be a conscious choice).
+3. **Reverse (pull)** — when the *agent* is the reachable side (a server with a public IP, like a
+   trading box), the hub connects to the agent instead. Same protocol, same auth.
+4. **Tunnel** — built-in **SSH** (`ssh -R` / `-L`) to any box the user can already SSH into (often the
+   remote machine itself); SSH is on every OS and needs no provider. Tunnel tools the user already has
+   installed (cloudflared, ngrok, bore, …) are detected and *offered*, never required.
+5. **Self-hosted relay** — `tokenhog relay`, the same binary, runnable on any box the user owns. For when
+   nothing above works (laptop behind CGNAT / hotel Wi-Fi). Batches are end-to-end encrypted to the
+   hub's key, so the relay is untrusted and sees only ciphertext.
+
+**Connectivity doctor** (`tokenhog doctor net`, and the app's "Add machine" flow): probes LAN discovery,
+direct reachability, reverse reachability, SSH access and installed tunnel tools on both sides, then
+recommends the first option that works and explains why the others don't.
+
+Always: store-and-forward on the agent (hub sleeps), idempotent records, per-machine keys from pairing,
+pinned hub certificate. Agentless OTel mode remains for CI / cloud containers.
+
+Honest limit: a laptop behind NAT is not reachable from the internet without either a port mapping,
+a reverse connection, or a relay somewhere. There is no fourth option that avoids all three.
+
+### Hub (main machine)
+- Ingest API (agents + OTLP), SQLite (WAL), reconciler ($ ↔ %, residual), rule engine, actuator
+  (tiered, snapshot + revert), local API for the UI, notifications.
+
+### UI (menu bar)
+- Tray icon: 5h usage ring (+ colour as it nears the limit).
+- Popover: 5h and weekly gauges with reset countdowns · "burning now" (live sessions: machine,
+  project, $/h, context, busy/idle) · top sessions this week · "claude.ai chat & untracked" residual.
+- Detail window: session timeline · cost breakdown · agents (type, task, cost) · MCP / skills ·
+  who started each turn · recommendations with **Apply / Undo** · Machines (paired, last seen, add) ·
+  Settings (tiers, notifications).
+- Notifications: nearing 5h limit · idle session holding a large context · peer/task-notification
+  storms · runaway subagents · limit hit.
+
+## Open-source, install-and-go
+
+Principle: **one machine = install and it works, zero config.** Multi-machine is an add-on.
+
+- **First run (single machine):** install the app → it starts the local agent + hub → asks once to add
+  the status line to `~/.claude/settings.json` (shows the diff, keeps a backup) → backfills history →
+  dashboard is populated within seconds. No account, no network, no pairing.
+- **Add a machine:** "Add machine" in the app shows **one line** to paste on the other machine, with the
+  pairing code embedded, e.g.
+  `curl -fsSL <release-url>/install.sh | sh -s -- --pair "tokenhog://192.168.1.20:7878#K7Q-4MX"`
+  (PowerShell equivalent on Windows). It installs, pairs, registers the service, done.
+- **Channels:** GitHub Releases (single binaries + checksums) · Homebrew (formula for the CLI, cask for
+  the app) · winget + Scoop · `.deb` / `.rpm` / AUR · `cargo install` for developers.
+- **Signing:** macOS app signed + notarized, Windows binaries code-signed — otherwise Gatekeeper and
+  SmartScreen warnings break "just install it". This needs an Apple Developer ID and a Windows signing
+  certificate (yearly cost for the maintainer).
+- **Safe defaults for strangers' machines:** local-only until the user enables "accept other machines";
+  no prompt or code text ever leaves a machine; the project itself collects **no telemetry**; never
+  calls undocumented endpoints by default.
+- **Robust across thousands of setups — documented interfaces first:**
+  - Live feed via **OpenTelemetry** (documented): the agent sets Claude Code's OTel env in
+    `settings.json` to export to the agent's own `127.0.0.1` OTLP endpoint. If the user already exports
+    OTel somewhere, the agent forwards a copy there (tee), so nothing they have breaks.
+  - Plan meter via the **status line** (documented).
+  - **Transcripts** (internal format) only for backfill and the extras OTel lacks (turn origin,
+    subagent meta). Tolerant, version-gated parser + per-version fixtures in CI, so a format change
+    degrades detail instead of breaking tracking.
+- **Licence:** MIT OR Apache-2.0. Name and branding must not imply it is an Anthropic product.
+
+## Performance budget (targets, to be measured)
+- Agent idle: ~0% CPU, < 10 MB RSS. Event-driven only.
+- Status line command: < 10 ms per run (it runs on every assistant message).
+- Hooks: in-process HTTP to localhost, async, fail open. Never blocks a turn.
+- UI: webview alive only while the popover/window is open.
+
+## Why Rust + Tauri
+- Single static binaries for mac/linux/windows × x64/arm64; no runtime on remote machines.
+- Lowest memory and fastest cold start (matters for the status line command).
+- Tauri uses the OS webview (not bundled Chromium) → small app, cross-platform tray from one codebase,
+  so the hub/UI can move to Linux/Windows later without a rewrite.
+- Rejected: Swift (macOS-only), Electron (heavy), Python/Node (runtime on every box, slower startup),
+  Go+Wails (viable, slightly heavier; fallback if iteration speed matters more).
+
+## Findings from M1 (agent + status line)
+
+- **Status line meter is per-session and can be stale.** Each session reports the limits from its own
+  last API response; idle sessions report lower values than active ones for the same window, and
+  drop a window entirely once its reset passes. Rule: **true reading = MAX(pct) over samples with the
+  same `resets_at`.** Values are integers.
+- **Calibration is a lower bound.** Tracked spend ÷ meter % under-estimates what 1% is worth, because
+  untracked use (other machines, claude.ai chat) also moves the meter. Per-session "points" are therefore an
+  upper bound until other machines are tracked.
+- Measured cost: binary 2.9 MB · status line p50 5.7 ms / p95 8.4 ms · cold backfill of ~3 GB of
+  transcripts in ~5 s at 38 MB peak · steady state 0.0% CPU, ~3.9 MB RSS · catch-up sweep 0.01 s.
+- Totals cross-checked against an independent script over the same 7 days: cost and request counts
+  agree within 0.2% (the difference is the window moving between runs).
+
+## M2: login service + hub (built)
+
+- `tokenhog agent install|uninstall|status|restart` — launchd LaunchAgent (`ProcessType=Background`,
+  `Nice 10`, low-priority IO, restart on crash only) · systemd `--user` unit · Task Scheduler at logon.
+  Service files are pure functions, unit-tested on every OS; Linux/Windows install paths are compiled
+  but not yet run on real machines (needs CI runners).
+- Single instance per machine via an OS file lock; a second agent exits 0 so launchd/systemd don't respawn it.
+- `tokenhog hub enable [--port 47800] [--bind ADDR]`, `tokenhog hub pair [--name] [--host] [--ttl]`,
+  `tokenhog hub machines`, `tokenhog join '<line>'`.
+- **Wire protocol `tokenhog-v1`: no TLS.** TLS needs certificates bound to an address, and a laptop's IP
+  changes with every network, so pinned certs would keep breaking. Instead (magic-wormhole model):
+  one-time 128-bit secret in the pasted join line → derived pairing key → sealed hello → hub returns a
+  sealed per-machine 256-bit key → every batch sealed with XChaCha20-Poly1305 (random nonce, AAD binds
+  purpose + machine, timestamp rejects stale captures; replays are harmless because imports are upserts).
+  Pure Rust, no C, so it cross-compiles everywhere. Only `/v1/health` is unauthenticated.
+- Store-and-forward without a spool: the agent's SQLite is the buffer; per-table rowid watermarks only
+  advance after the hub's sealed ack. Retries never double count (meter has a unique index).
+- Hub import validates column names against its schema and overwrites `machine` with the authenticated
+  name (no SQL injection, no impersonation). Remote meter readings lift the hub's shared meter.
+- Verified by a 30-check two-machine simulation (`tests/e2e.sh`): pairing, one-time codes,
+  owner-only config, wire capture shows no plaintext, dedup, subagent meta, limit hits, -p surface,
+  forged/unknown/missing-header requests rejected, hub-down store-and-forward, single instance.
+- Known gap: rows updated *after* they were shipped (e.g. a later streaming row adding a tool name)
+  are not re-shipped; token counts are final on the first row in all observed versions.
+
+## Open items
+- Hub reachability while laptop sleeps (store-and-forward covers it; relay if not enough).
+- `used_percentage` resolution and per-model weighting — measure once the status line feed is live.
+- Linux tray icons depend on AppIndicator support in the desktop environment.
+- Background sessions (`claude --bg` / `claude agents`) are Claude Code processes → covered by transcripts; verify.
+
+## M3: recommendations (built)
+
+`tokenhog advise` → numbered findings: evidence, weekly $ impact, estimated saving in $ and
+weekly points (≤, since $/point is a lower bound), and a fix. `tokenhog apply <n|id>` [--dry-run],
+`tokenhog undo [id]` [--force], `tokenhog applied`, `tokenhog auto on|off`.
+
+Data added for it (schema v3, re-read once): `tool_calls` (tool + a short target: file path, shell
+program name, host, subagent type; never arguments), `tool_outputs` (text bytes + image count per call),
+`turns` (origin, scheduled task, compaction boundaries), `requests.turn_id`. All insert-only → shipped
+to the hub like everything else.
+
+**Carry cost model.** Each conversation (session + agent) is replayed: an output joins the context, pays
+one cache write and a cache read per later request, and leaves at a compaction or when the request's
+real context is too small to still hold it (oldest first, as Claude Code clears old tool results). So the
+estimate can never exceed what was actually sent.
+
+Rules: big-context (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`), subagent-model (`CLAUDE_CODE_SUBAGENT_MODEL`;
+skips forks, notes Explore/Plan aren't covered), carry by group (images, bash → `BASH_MAX_OUTPUT_LENGTH`
+only if a cap saves ≥$10/wk, read, web, per MCP server → `MAX_MCP_OUTPUT_TOKENS`), rereads, turns you
+didn't type (peer / task_notification / scheduled), $15+ turns, cold-cache rewrites, MCP spend per
+session-root project (`permissions.deny` in that project's `.claude/settings.local.json`).
+
+Apply safety: backup of the touched file; journal (`actions.json`) with before/after per JSON path; undo
+restores only if the value is still ours (Append removes only our entry; empty objects we created are
+pruned); verification = the same slice's share of spend before vs after (activity-independent).
+
+Tiers: **auto** (reversible, behaviour-neutral; applied hourly by the agent when `auto on`), **review**
+(trade-off; only by `apply`), **advice** (habit). No v1 rule is auto-tier: every verified knob changes
+behaviour (model, compaction, truncation, permissions). Auto-tier candidates need before/after data first.
+
+## M4: menu bar app (built)
+
+`crates/tokenhog-app`, Tauri 2, plain HTML/JS/CSS in `ui/` (no npm, no build step).
+It's excluded from `default-members`, so `cargo build` and `cargo install --path crates/tokenhog`
+never need a webview toolkit.
+
+- **Shared code.** The app links `tokenhog-core` and reads the same SQLite database the agent
+  writes (WAL allows concurrent readers). Apply and undo moved to `tokenhog_core::actions`, so
+  the app's buttons and `tokenhog apply`/`undo` run identical code: the same backup, journal,
+  "already in place" check and "changed since?" refusal. `tokenhog_core::dash` builds the JSON
+  the popover renders; `tokenhog dash [--recs]` prints the same JSON for debugging.
+- **Tray.**
+  - The icon is drawn at runtime: a ring that fills with the 5-hour window, plus the app icon's
+    snout. On macOS it's a template image.
+  - The title reads `5h% · week%`. The tooltip gives both reset times. It refreshes every 15 s.
+- **Popover.**
+  - A frameless window with native popover vibrancy on macOS. It's placed under the tray icon,
+    or above it when the taskbar is at the bottom, and hides when it loses focus.
+  - Two meters with **pace**: tracked spend in the last 30 min (5h) or 24 h (week), as a share
+    of the window's tracked spend, scaled to meter points and extrapolated to the reset. Both
+    sides are tracked spend, so the untracked-use bias cancels out. It warns "hits the limit ~HH:MM"
+    when that comes before the reset, and needs at least 15 min of window first.
+  - Tabs:
+    - **Now**: sessions working now (registry status plus traffic in the last 15 min, so
+      other machines show too) with $/h burn; idle open sessions are collapsed.
+    - **Who used it**: per-session points in the current 5h or week window, as a stacked bar by
+      turn origin, with a copyable `claude --resume <id>`.
+    - **Fixes**: recommendations with a two-step Apply (preview of the exact setting, then
+      confirm), Undo, applied history with measured outcome, and the auto-apply switch.
+    - **Machines**: paired machines and the pairing steps (one-click pairing comes in M5).
+  - Banners appear when the agent isn't running (detected by whether `agent.lock` is held) or
+    the status line isn't set up.
+- **Bundle.** `cargo tauri build --bundles app` (in `crates/tokenhog-app`) makes `Tokenhog.app`, 6.6 MB. Bundle id `dev.tokenhog.menubar`.
+- **Single instance.** `app.lock` ensures one instance. On macOS there's no Dock icon (Accessory
+  activation policy).
+- **Not yet.** Launch at login, one-click pairing, bundling the CLI inside the app (M6).
+
+## M5: connectivity doctor and pairing (built)
+
+`tokenhog_core::{net, doctor, remote}`. The CLI and the app share all of it.
+
+- **Addresses.** Every IPv4 address on this machine, classified as same network (RFC 1918),
+  VPN/overlay (tun/utun/wg/zt/ppp/ipsec interfaces, 100.64/10) or public. The default-route
+  address comes first. There's no provider-specific detection: any address that reaches the hub
+  works.
+- **Probe.** A raw HTTP/1.0 `GET /v1/health`, so core keeps no HTTP stack. Each failure is
+  classified with what to do about it: name doesn't resolve, connection refused (hub off or
+  agent down), timeout (firewall, different network or asleep), no route, something else on the
+  port, protocol mismatch. A sealed `POST /v1/ping` proves the machine's key is still accepted
+  without sending any data.
+- **Doctor** (`tokenhog doctor [--json]`, and the app's Machines tab), by role:
+  - *hub*:
+    - agent running (via the `agent.lock` probe)
+    - hub answers locally
+    - bind scope
+    - the macOS application firewall state for the agent's exact binary (recorded in `agent.exe`)
+      and how to allow it
+    - addresses to give other machines
+    - each paired machine's last report
+    - tunnel states
+  - *member*: reachability with a reason, key accepted, rows still waiting to ship. When the hub
+    URL is loopback, a failure is read as "the tunnel is down, data is buffered".
+  - *standalone*: the next step.
+  - For other networks it lists the tunnel tools found on PATH: ssh, plus bore and ngrok as
+    optional TCP relays, which see only sealed bytes.
+- **Pairing over SSH** (`tokenhog hub pair --ssh user@host`, or "Other network (SSH)" in the app).
+  The main machine is usually the one behind NAT, and it can SSH out. So:
+  1. Check SSH key login with `BatchMode=yes` (never prompt) and `StrictHostKeyChecking=accept-new`.
+     ssh errors are turned into a fix, e.g. `ssh-copy-id`.
+  2. Find the remote's OS/arch and its tokenhog binary.
+  3. Turn on the hub if needed, bound to 127.0.0.1, which is all a tunnel needs.
+  4. Record the tunnel in config.json and restart the agent.
+  5. Mint a join code for `127.0.0.1:<port>`, then run
+     `tokenhog join … --install-agent` over SSH, retrying while the tunnel comes up.
+
+  If tokenhog isn't installed there, it returns the join line to run after installing.
+- **Tunnel supervisor** (in the agent):
+  - It runs `ssh -N -R 127.0.0.1:P:127.0.0.1:P` with keepalives and `ExitOnForwardFailure`.
+    "Up" means still alive after 5 s. Restarts back off from 5 s to 300 s.
+  - stderr is explained the same way. States are written to `tunnels-status.json`.
+  - Child pids go in `tunnels.pids`. A restarted agent reaps orphans whose command line is still
+    one of our tunnels (so a recycled pid is never touched).
+  - `tokenhog tunnel list|remove`.
+- **App.**
+  - An "Accept other machines" switch (binds 0.0.0.0).
+  - Add-a-machine:
+    - *Same network / VPN*: pick an address or enter a relay host:port. It mints a join code and
+      shows "✓ paired" when the machine appears.
+    - *Other network (SSH)*: user@host → Connect & pair, with live progress lines streamed as
+      `pair-log` events.
+  - A tunnel list with Remove, and the doctor's checks with copyable fixes.
+- **Tests.**
+  - Unit: address classification, host:port parsing, probe failure classes, tunnel command
+    line, ssh error explanations.
+  - e2e (53 checks at M5; 55 with session details):
+    - doctor on member and hub, a revoked key, hub down
+    - the tunnel supervisor with a fake ssh (healthy tunnel up; broken tunnel down with the
+      ssh-copy-id fix; orphan from a `kill -9` reaped)
+    - the whole `hub pair --ssh` flow, with a fake ssh running the other side in its own sandbox
+
+## Session details and use from outside Claude Code (built)
+
+- **Session details.** `session_meta(session_id, kind, value, machine)` is insert-only and
+  shipped to the hub. The latest value of each kind wins (by rowid).
+  - Kinds: `title` (/rename), `ai_title` (Claude Code's generated title), `prompt` (the
+    `last-prompt` row, already shortened by Claude Code) and `branch` (from `gitBranch`).
+  - `"collect_prompts": false` in config.json keeps prompt text out.
+  - `dash::Info` adds the start time, the number of typed prompts, the main thread's last
+    tool calls, the subagents active in the last 5 min, and `context`: the last prompt of
+    at least 25 characters when the latest one is a nudge like "go".
+  - Label order: /rename title, then the registry name, then the generated title, then
+    the folder.
+  - Migration v4 re-reads every transcript once (~10 s per GB).
+  - New indexes on `(session_id, ts)` keep the snapshot at about 0.15 s.
+- **Use from outside Claude Code** (claude.ai chat, desktop/mobile apps, unpaired machines).
+  - `calib::rate` learns $ per 5h point as the median of tracked $ ÷ max % over the last
+    3 weeks' 5h windows that reached at least 5% (needs at least 3 windows). Windows with
+    outside use fall below the true value, so the median holds as long as most windows
+    are mostly Claude Code.
+  - A week point = the 5h price × (Σ Δ5h ÷ Σ Δweek) within the same windows. Both meters
+    see all use, so that ratio has no tracking bias.
+  - Per window: per = max(learned, this window's lower bound); untracked = pct − tracked ÷ per.
+  - Session points now use `per`, so they no longer absorb outside use. The rest is shown
+    as an "Outside Claude Code" row when it is at least 1 point.
+
+## Public tunnel, session types, status-line tips (built)
+
+- **`tokenhog hub expose ngrok|bore|cloudflared|https://own.address`** (`core::expose`,
+  CLI `tunnel::ExposeSup`) puts the hub on the internet.
+  - The agent supervises the tool: backoff restarts, it reads the public address from
+    the tool's output, and it reaps an orphaned tool after a crash (matched by command
+    line + hub port; ngrok allows one tunnel per free account).
+  - The tool writes its log in append mode, and the agent empties it past 1 MB.
+  - The hub itself stays on 127.0.0.1.
+  - Address stability: ngrok gives one fixed free domain. bore's port is pinned after
+    the first start. A cloudflared quick tunnel gets a new address on every restart.
+  - Join lines: `tokenhogs://host/CODE` = https.
+  - Members talk HTTP(S) via ureq + rustls in core (`net::request_url`, `probe_url`).
+- **The hub on the internet:** a POST is admitted only for a known machine id or a live
+  pairing id, checked BEFORE the body is read. Pairing bodies are capped at 64 KB.
+- **Address following:** every ack (and the pair reply) carries `urls`, which is
+  `expose::advertised`: the public address, plus LAN addresses when bound beyond
+  loopback. Members keep them as `hub.urls`. When the address in use fails, they probe
+  the others and switch to the first that answers.
+- **Session kind** (`Info.kind`): terminal | ide | desktop | cloud | headless (`sdk-*`
+  entrypoint or first turn `sdk`) | scheduled (first turn) | background (registry kind
+  not interactive). Shown as a badge; sessions that run on their own get the inverted badge.
+- **Tips** (`core::tips`) are ranked by the $ at stake and fed by:
+  - the status line JSON (context size, `prompt_cache.warm`), or, in the app, the last
+    request with its cache TTL;
+  - a few indexed queries on that session: the running prompt's cost, Opus subagents
+    today, turns you didn't type, MCP results;
+  - unapplied recommendations from advice.json, so a tip can end in `tokenhog apply <id>`.
+  - Status line: a second row fitted to `COLUMNS` (the action is dropped first when it
+    doesn't fit), via a read-only DB open; it takes 10–60 ms. `"statusline_tips": false`
+    turns it off.
+  - App: the expanded session lists all tips, and a tip worth ≥ $5 shows in the row.
+- e2e: 71 checks (section 13: fake bore and ngrok, `pair --public`, join, address
+  following, orphan reap, a missing authtoken explained, strangers refused before the
+  body is read).
+
+## Recommendation fixes and what we took from CodeBurn and /usage (built, 2026-12-01)
+
+- **Shell cap** writes `bashOutputMaxChars: 15000` (v2.1.261+), not `BASH_MAX_OUTPUT_LENGTH` (that only limits read-back).
+  Saving counts successful outputs above 15K that would become a 2,000-char preview + path, minus 30% for follow-up greps.
+- **Compaction** writes `autoCompactWindow: 300000` (clamped on 200K models, so no thrashing), not
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=30` (a percentage that also hits subagents and fires at ~60K on 200K models).
+  "Already handled" checks the top-level key, every `modelSettings.<model>.autoCompactWindow`, and both env vars.
+- **Settings scopes and versions**: rules read managed-settings.json as well as the user file, plus the process env,
+  and `claude --version` (PATH, then ~/.local/bin, ~/.claude/local, Homebrew). Unknown or too-old version = advice only.
+- **Measured vs estimated** on every saving (`basis`): measured = the same requests repriced (exact); estimated = a model.
+- **Cache TTL rule** (CodeBurn's one-hour-cache idea, both directions): reprices main and subagent conversations under
+  1h vs 5m. They differ only after 5–60 min pauses; proposes `promptCacheTtl` / `subagentPromptCacheTtl` when the other
+  TTL saves ≥ $5/week.
+- **Effort rule** (from /usage): `modelSettings.<model>.effortLevel` pinned above the model default; slice = output cost.
+- **Verdicts** (CodeBurn `act report`): worked ≥ 70% of the estimate, partial, no effect (+ undo hint); "early" under 3 days.
+- Not taken: grades that count findings instead of dollars, flat per-unit savings, User-Agent spoofing, summing
+  overlapping findings. Still to take: MCP tool coverage from `deferred_tools_delta`, unused skills/agents, alwaysLoad
+  and tool-search regressions, long-context and fast-mode premiums by repricing, evidence-based model defaults.
+
+## Past windows in "Who used it" (built, 2026-12-01)
+
+The list was scoped to the current plan window only, so a reset (5h, or the weekly one)
+emptied it although every request was still in the database. Now `calib::history` lists
+windows that already reset: 5h windows from meter readings (they open on the first
+message after a reset, so they can't be inferred), and weeks from the fixed weekly
+schedule back to the first tracked request. The app steps through them with ‹ ›, and an
+empty current window links to the one before. Weeks with no meter reading show share of
+spend, not points: today's price of a point doesn't hold for them (one priced out at 127%).
+CLI: `tokenhog dash --window week --back 1`.
+
+## App polish pass (built, 2026-12-01)
+
+- Pace: no projection until a fifth of the window has passed, and it averages the last
+  30 minutes with the window's own rate. "Hits the limit" still fires at once on a burst,
+  from 10% up.
+- Findings: savings first (by saving), then "worth knowing" (by spend involved), then
+  smaller ones folded away; each card says "Saves ≈$X/wk of $Y/wk it touches". Evidence
+  names sessions as the app does ("Glotbee (~/IdeaProjects/translator)") with local times.
+  "<server> results stay in context" folds into "<server> in <project>". Compaction finding
+  counts the part above 300k, the same line the fix compacts at.
+- Now tab: one compact meter card; sessions idle over a day are grouped without tips;
+  spend is by plan window (this 5h, this week, last week → opens that week in Who used it);
+  session tips that have a fix link to its card.
+- Hub: configured 0.0.0.0 listens on 127.0.0.1 until a machine is paired or a join code is
+  out (`net::hub_listen`); the agent re-checks every 3 s and rebinds. Explicit
+  `--bind 127.0.0.1` is kept.
+
+## Brand: the bitten token (built, 2026-12-01)
+
+The mark is a coin stamped with a snout, bitten on the top-left rim; the bite is the
+5-hour meter in the menu bar. One geometry (`tokenhog_core::brand`) draws the tray icon
+at runtime, and `cargo run -p tokenhog-app --example icons` regenerates the app icons,
+the popover's header mark and `brand/*.svg`. The bite is top-left because a right-side
+bite on a round shape is Apple's (EUIPO, May 2026: Apple won against a right-bitten
+round fruit in tech goods despite "very low" similarity), and it is capped short of the
+snout so a full meter never reads as a crescent moon (a test checks both). Brand pink
+#FF5C8A is the brand only; the UI's action colour stays blue and the only red means
+"over the limit". The design system (tokens from style.css, the brand book, component
+previews) is a Claude Design System artifact. Still to do: a formal trademark search,
+classes 9 and 42.
+
+## Plan-% priced per kind of work (built, 2026-12-01)
+
+The plan meter doesn't charge every list-price dollar alike (claude -p reportedly ~1.8x per
+token, anthropics/claude-code#97074), so `calib::rate` now learns a price per kind of work:
+model family × interactive or headless (entrypoint `sdk*`). Each past 5h window's meter
+readings are cut into stretches of 5+ points (the meter reads whole points, so shorter is
+noise); a stretch where one kind is 80%+ of the spend gives that kind a $/pt. Three such
+stretches make a learned price: their median, pulled toward the shared price by two
+stretches' worth. Others keep the shared price and say so. Windows and sessions are then
+priced kind by kind (`Rate::points`), so a headless-heavy session shows its real weight,
+and "outside Claude Code" is what the per-kind pricing can't explain. The guard that a
+window's price can't be cheaper than its own spend proves now allows for the meter's
+whole-point rounding (tracked / (pct + 1)). `tokenhog calibration` prints the table; the
+app shows it under "How points are priced".
+
+## Limit guard (built, 2026-12-02)
+
+Claude Code documents no pre-limit warning (only "You've hit your session limit") and no
+plan-usage API beyond the status line's `rate_limits` (Pro/Max/Ultra, plus `spend_limit`
+behind a gateway). So `guard::assess` turns the meters into at most one alert: Near (≥90%),
+Soon (runs out within 45 min for 5h / 12 h for the week at the recent pace, from 25%), Pace
+(runs out before the reset, from 40% / 60%). It names up to two sessions with ≥20% of the
+recent spend (last 30 min for 5h, last day for the week), what drives each when one thing
+is >50% (subagents, peer messages, background tasks, scheduled, `claude -p`), and the open
+recommendation that fits. The agent runs it every minute (`guard::tick`): writes
+alert.json, and notifies once per window × level (guard.json). It shows in three places:
+a system notification (osascript / notify-send), the popover's banner (Show the session,
+See the fix, Who used it), and the Claude Code status line, ahead of any tip, at no token
+cost (the status line isn't sent to the model). `tokenhog alerts on|off|test`. Considered
+and not used yet: a UserPromptSubmit hook `systemMessage` (the docs don't confirm which
+events display it, and hooks need the user's consent to install); OTel `api_error` 429s
+(reactive, not predictive). Next: SessionStart resume fields for the cold-resume tip.
+
+## Results in plan %, and an auto tier that checks itself (built, 2026-12-02)
+
+Every measured outcome also says its saving as a share of the weekly limit
+(`saving_pct_week` = $ saved ÷ the learned weekly $/pt); the Fixes tab leads with what the
+fixes in place give back, counting only confident (3+ day) measurements. The auto tier now
+requires a measurable metric (`auto_eligible`): a fix that can't be checked can't undo
+itself. `auto_tick` first undoes automatic fixes that measured "no effect" after 3+ days
+(`revert_failures`, journaled with `reverted`; a setting the user changed since is left
+alone), then applies new eligible ones, never one applied before. Cache TTL is the first
+auto rule (only the price of cache writes changes; cache-write share measures it). Checked
+and left as advice: turning off background requests (away summaries, prompt suggestions)
+— they never appear in transcripts, so their effect can't be measured here. Auto-apply
+stays opt-in.
+
+## Attached context, cache timing, weekly summary, subagents (built, 2026-12-02)
+
+**Attached context.** Transcripts record what Claude Code attaches: `instructions` (CLAUDE.md,
+MEMORY.md), `nested_memory` (path rules), `skill_listing`, `invoked_skills`,
+`mcp_instructions_delta`, `hook_additional_context`, `agent_listing_delta`. Ingest keeps their
+sizes in `context_items` (shipped to the hub like the rest; migration v5 re-reads
+transcripts once). `advise::context_costs` prices each item by the later main-thread requests
+of its session at the cache-read price (≈4 chars/token; a lower bound). Findings: the skill
+listing, with `skillOverrides: "name-only"` for the user's own skills (in ~/.claude/skills)
+unused for 30 days (bundled, account and plugin skills are left alone; plugins aren't
+affected by skillOverrides); invoked skill bodies that stay (`context: fork` for your own);
+instruction files over budget (under 200 lines, `.claude/rules` with `paths:`, block HTML
+comments are stripped, @imports don't help, MEMORY.md loads 200 lines / 25KB). Formats checked
+against code.claude.com on 2026-12-02. On the author's data the beep-server CLAUDE.md is 936
+lines (~20k tokens per request).
+
+**Cache timing.** The status-line tips use Claude Code's `prompt_cache.recache_tokens_if_cold`
+and `expires_at`: a countdown in the last 3 minutes before a big warm cache expires, and the
+cold-cache cost in plan % (the agent leaves the learned $/pt in alert.json so the status line
+needn't query).
+
+**Weekly summary.** `summary::week`: use, top sessions in points, outside Claude Code, what fixes
+gave back, the biggest saving left. Notified once in the day after a week resets;
+`tokenhog week [--back N]`.
+
+**Subagents.** `subagents::profile`: each run (agent id) with type, purpose from its tool mix
+(Bash commands count as what they stand in for: grep/sed/cat as reading, curl as fetching),
+model, cost, peak context, cost past 100k, setup cost, nesting depth. Findings: large subagent
+contexts, nested subagents, runs over $10; the subagent-model finding now splits spend by
+purpose and offers a read-only `researcher.md` on Sonnet when research and exploring are 40%+
+of it. `tokenhog subagents [--days N]`; the app shows it under "Who used it".
+
+## Settings registry (`prefs.rs`)
+
+Every knob is one entry in `prefs::ALL`: key, section, label, help, type (on/off, number with range and unit, choice, list) and default. Values live in config.json under the key; a missing key means the default, and out-of-range values are clamped. `tokenhog config` and the app's settings view (the sliders icon) are both generated from the registry, so a new knob appears in both by being listed there. Sections cover recommendations (minimum saving, hidden ids, the cheaper model to suggest, caps, compaction window), automatic fixes, tracking, the limit guard, status-line tips, the output filter, model routing, and privacy.
+
+## Tracking whether fixes work (`track.rs`)
+
+A fix is measured per local day: the metric's share of that day's spend, `track.baseline_days` before the change and every day after it. The day of the change is split at the moment it was made. Closed days are cached in `daily` once every machine could have reported them (36 h).
+
+- **Range, not a point:** spend-weighted means before and after, with a 90% range from how much the days vary. The verdict uses the range: worked or partial only when the whole range is above zero, costs more when it is all below, no effect when even its top is under a quarter of the estimate, otherwise "too early to tell". Automatic fixes are undone on "no effect" or "costs more" (`auto.revert_no_effect`).
+- **Adoption:** settings load when a session starts. Each kind of change has a check that it shows in requests from sessions started after it: subagents on the new model, no output over the cap, cache writes on the new TTL, a shorter skill listing, the filter trimming, the new agent being picked. The result is "in effect", "waiting" or "not in effect", plus the share of spend still in sessions opened before the change ("restart them").
+- **Side effects:** requests per prompt, subagent runs per prompt, failed tool calls and retries after a failure (a shell command run again right after it failed), before vs after. A rise past `track.rework_pct` turns "worked" into "cheaper, more rework". `tokenhog trend` shows the same numbers week by week.
+- **Habits are measurable too:** `tokenhog track <n>` (the Track button) journals an advice recommendation with no changes and measures it the same way. Every recommendation now has a metric.
+
+## Model routing (`route.rs`)
+
+No hook picks a model per request, and switching the main conversation's model rebuilds its cache, so routing happens where a fresh context starts anyway:
+- **`route:researcher`** writes `~/.claude/agents/researcher.md`: read-only tools, `model: <cheaper>`. It is offered when research and code reading by subagents on the top model are worth `route.min_usd_week`.
+- **`route:skill:<name>`**, for the user's own skills whose tool calls are mostly reads (`route.read_only_share`) and that mostly start their own session, adds `model:` to SKILL.md's front matter. Skills used mid-conversation get advice to use `context: fork` instead.
+- **`route:headless`** is advice to pass `--model` to `claude -p` and scheduled jobs.
+
+File writes are a new change type (`Target::File` + `Op::Write { content, expect }`). A write is refused if the file changed since the recommendation was computed. Undo restores or removes the file, and only if nobody edited it since.
+
+## Context filtering (`filter.rs`)
+
+Trimming context on the way in is the only trim that costs nothing, because nothing is cached yet. `tokenhog filter` is a PostToolUse hook on Bash. It returns `hookSpecificOutput.updatedToolOutput` with the tool's own fields and shortened stdout and stderr:
+- strips colour codes;
+- collapses progress bars and redraws;
+- folds runs of repeated lines (numbers may differ only in lines that carry text);
+- drops passing tests from cargo, pytest, jest and go when a run shows 5 or more.
+
+Commands whose output is data Claude asked for are never touched: file reads, grep, git diff and log, curl, sqlite3. The full output is kept for two days under `filtered/` and the trimmed output ends with its path. Each trim is logged to `filter.jsonl` (sizes only), and the agent loads it into `filter_events`. The carry model then uses the trimmed size.
+
+At ingest every tool output gets `trim`, the bytes the filter would remove. So the recommendation's saving is a replay of the user's own last 7 days. When most shell output is file and data reads, the saving is small and the finding stays under the threshold.
+
+The related advice findings are:
+- **`dead-ends`:** failed tool output kept in context, with the fix "/rewind past it". The status line also shows a dead-end tip after a turn that mostly failed.
+- **`superseded`:** older copies of a command that was run again.
+
+## Trimming on a cold cache (`coldtrim.rs`)
+
+After a break longer than the cache lifetime, the next message re-writes the whole conversation anyway, so that is the cheapest moment to trim it. Compacting then costs only the summary (output, then a small cache write), and every later message re-reads the summary instead of the conversation. The estimate counts the smaller context over the next `coldtrim.horizon_requests` (default 50) and assumes a `coldtrim.summary_tokens` summary (default 20k).
+
+Claude Code already does part of this: `idleCompaction` (on by default, v2.1.290+) compacts a conversation about an hour after its last request. It only does so on the one-hour cache and from `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (default 200k, floor 100k). Hooks can't run /compact. So there are two recommendations:
+- **`cold-cache:idle`** lowers that threshold to `coldtrim.min_tokens` (default 150k). It is offered when cold returns between the two thresholds were not compacted. Adoption check: idle returns to big one-hour-cache conversations that were compacted since.
+- **`cold-cache:gate`** is a UserPromptSubmit hook (`tokenhog coldcache`) for what idle compaction misses: the five-minute cache, and sessions resumed after they were closed.
+  - When the last main request is older than the cache lifetime, the context is at least `coldtrim.min_tokens`, and there was no compaction since, the hook blocks the first message. Its reason states the re-write cost and the per-message cost, and suggests /compact, /rewind › Summarize up to here, or /clear. Claude Code echoes the original prompt under the reason.
+  - Sending again within `coldtrim.resend_minutes` goes through.
+  - `coldtrim.mode` = gate (stop the first message) | remind (a `systemMessage` notice only) | off.
+  - Events go to `coldtrim.jsonl`, then to `hook_events`. Adoption shows how many stopped messages were trimmed rather than re-sent.
+
+Both use the `cold_resume` part metric, which measures what re-writing an expired cache costs, so tracking shows the effect.
+
+## Install and releases (built, 2026-12-02)
+
+- **Release workflow** (`.github/workflows/release.yml`, on a `v*` tag; run by hand to build without
+  publishing): the command line for aarch64/x86_64 macOS, static musl Linux (x86_64, aarch64) and
+  Windows x64; the app as a universal `Tokenhog.app` (ad-hoc signed) in a `.tar.gz` and a `.dmg`;
+  one `SHA256SUMS`; `install.sh` attached so `releases/latest/download/install.sh` always matches.
+  The publish job refuses a tag that differs from the workspace version.
+- **`install.sh`** (macOS, Linux): picks the target (native arm64 under Rosetta), verifies each file
+  against `SHA256SUMS` before installing anything, puts the CLI in `~/.local/bin` (atomic rename, so
+  a running agent is unaffected until restart) and the app in `/Applications` (or `~/Applications`),
+  then asks on the terminal before `tokenhog setup` + `agent install` (`--yes`, `--no-setup`,
+  `--no-app`, `--version`). With no terminal it skips setup and prints the two commands.
+  `TOKENHOG_DIST` installs from a local folder, which is how it's tested.
+  A file fetched with curl carries no quarantine flag, so the unsigned app opens without the
+  Gatekeeper prompt; the `.dmg` from a browser still gets it until there's a Developer ID.
+- **`paths::cli()`** finds the command line for hooks and for the app: this process, then
+  `~/.local/bin`, then `~/.cargo/bin`, then PATH (a GUI app's PATH is minimal).
+- **App:** the "not collecting" and "no plan meter" banners run `agent install` / `setup` through
+  that CLI with one click, so the status line and the login service point at the CLI, not the app.

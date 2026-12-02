@@ -705,6 +705,8 @@ pub struct Recs {
     pub applied: Vec<AppliedView>,
     /// the measured total of the fixes in place
     pub given_back: Option<GivenBack>,
+    /// what the open fixes could save together (estimated, alternatives counted once)
+    pub potential: Option<GivenBack>,
     /// what subagents did and cost in the same period
     pub subagents: Option<crate::subagents::Profile>,
     pub computed_at: i64,
@@ -713,7 +715,7 @@ pub struct Recs {
 pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
     let run = actions::compute_with(conn, days)?;
     let journal = actions::load_journal();
-    let recs = run
+    let recs: Vec<Rec> = run
         .findings
         .into_iter()
         .enumerate()
@@ -758,7 +760,15 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
         pct_week: measured.iter().map(|m| m.1).sum(),
         fixes: measured.len(),
     });
+    // open fixes only: an applied one is already in given_back
+    let open: Vec<&Finding> = recs.iter().filter(|r| r.applied.is_none()).map(|r| &r.finding).collect();
+    let usd = crate::advise::combined_saving(open.iter().copied(), run.total * 7.0 / days.max(1) as f64);
+    let potential = (usd > 0.0).then(|| GivenBack {
+        usd_week: usd,
+        pct_week: run.usd_per_pt.map(|p| usd / p),
+        fixes: open.iter().filter(|f| f.saving_usd_week.is_some_and(|s| s > 0.0)).count(),
+    });
     let now = chrono::Utc::now();
     let subagents = crate::subagents::profile(conn, &iso(now.timestamp() - days * 86400), &iso(now.timestamp() + 60)).ok().filter(|p| p.runs > 0);
-    Ok(Recs { days, total_usd: run.total, usd_per_pt: run.usd_per_pt, recs, applied, given_back, subagents, computed_at: now.timestamp() })
+    Ok(Recs { days, total_usd: run.total, usd_per_pt: run.usd_per_pt, recs, applied, given_back, potential, subagents, computed_at: now.timestamp() })
 }

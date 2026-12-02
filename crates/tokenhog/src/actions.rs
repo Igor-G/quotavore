@@ -34,6 +34,11 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
     if r.findings.is_empty() {
         println!("  nothing worth changing right now.");
     }
+    let open = r.findings.iter().filter(|f| !core::is_active(&journal, &f.id));
+    let together = tokenhog_core::advise::combined_saving(open, r.total * 7.0 / r.days.max(1) as f64);
+    if together > 0.0 {
+        println!("together: up to ≈{}/wk{}, alternatives counted once", money(together), pts(together, r.usd_per_pt));
+    }
     for (i, f) in r.findings.iter().enumerate() {
         let tier = match f.tier { Tier::Auto => "auto", Tier::Review => "review", Tier::Advice => "advice" };
         let basis = match f.basis { Basis::Measured => "measured", Basis::Modelled => "estimated" };

@@ -23,3 +23,9 @@ tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSSet"] }
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings", "block2", "bitflags"] }

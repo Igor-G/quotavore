@@ -246,21 +246,69 @@ impl From<AlertIn> for Alert {
     }
 }
 
-/// A system notification. macOS: osascript (no extra dependency); Linux: notify-send
-/// when present; elsewhere nothing (the app's banner and the status line still show it).
-pub fn notify(title: &str, body: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-        let script = format!("display notification {} with title \"Tokenhog\" subtitle {}", q(body), q(title));
-        let _ = std::process::Command::new("osascript").arg("-e").arg(script).status();
+/// A system notification, sent from a background thread (the agent's minute doesn't wait
+/// for it). macOS: through the Tokenhog app when it's installed, so it shows as Tokenhog and
+/// a click opens the app; otherwise osascript, which macOS shows as Script Editor. Linux:
+/// notify-send when present. Elsewhere nothing (the app's banner and the status line still
+/// show alerts). The handle says which way it went, for `tokenhog alerts test`.
+pub fn notify(title: &str, body: &str) -> std::thread::JoinHandle<Sent> {
+    let (title, body) = (title.to_owned(), body.to_owned());
+    std::thread::spawn(move || send(&title, &body))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    App,
+    Osascript,
+    NotifySend,
+    Nothing,
+}
+
+#[cfg(target_os = "macos")]
+fn send(title: &str, body: &str) -> Sent {
+    if let Some(app) = crate::paths::app_executable() {
+        let ok = std::process::Command::new(app).arg("--notify").arg(title).arg(body)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().ok().and_then(|c| wait_for(c, std::time::Duration::from_secs(45))).is_some_and(|s| s.success());
+        if ok {
+            return Sent::App;
+        }
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send").arg("--app-name=Tokenhog").arg(title).arg(body).status();
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let script = format!("display notification {} with title \"Tokenhog\" subtitle {}", q(body), q(title));
+    match std::process::Command::new("osascript").arg("-e").arg(script).status() {
+        Ok(s) if s.success() => Sent::Osascript,
+        _ => Sent::Nothing,
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = (title, body);
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for(mut child: std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            return Some(s);
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send(title: &str, body: &str) -> Sent {
+    match std::process::Command::new("notify-send").arg("--app-name=Tokenhog").arg(title).arg(body).status() {
+        Ok(s) if s.success() => Sent::NotifySend,
+        _ => Sent::Nothing,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn send(_title: &str, _body: &str) -> Sent {
+    Sent::Nothing
 }
 
 /// Records that `id` was delivered; false if it already had been (so: deliver only on true).

@@ -79,6 +79,19 @@ pub fn config_path() -> PathBuf {
     tokenhog_home().join("config.json")
 }
 
+/// The menu bar app's executable inside its bundle (macOS), where the installer or a drag
+/// to Applications puts it: /Applications first, then ~/Applications.
+pub fn app_executable() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut dirs = vec![PathBuf::from("/Applications")];
+    if let Some(h) = dirs::home_dir() {
+        dirs.push(h.join("Applications"));
+    }
+    dirs.into_iter().map(|d| d.join("Tokenhog.app/Contents/MacOS/tokenhog-app")).find(|p| p.is_file())
+}
+
 /// The `tokenhog` command line: this process if it is tokenhog, else where the installer puts it
 /// (`~/.local/bin`), else `cargo install`'s `~/.cargo/bin`, else PATH. A GUI app's PATH is minimal,
 /// so the fixed places come first.

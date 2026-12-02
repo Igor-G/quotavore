@@ -549,8 +549,14 @@ fn alerts(state: Option<&str>) -> Result<()> {
     use tokenhog_core::guard;
     match state {
         Some("test") => {
-            guard::notify("Limit warnings work", "This is how Tokenhog warns you before a plan limit runs out.");
-            println!("sent a sample notification. Nothing showed? Allow notifications for Script Editor in System Settings › Notifications.");
+            let sent = guard::notify("Limit warnings work", "This is how Tokenhog warns you before a plan limit runs out.").join();
+            println!("{}", match sent {
+                Ok(guard::Sent::App) => "sent a sample notification. Nothing showed? Allow notifications for Tokenhog in System Settings › Notifications.",
+                Ok(guard::Sent::Osascript) => "sent a sample notification through Script Editor (install the Tokenhog app to have it show as Tokenhog). \
+                                              Nothing showed? Allow notifications for Script Editor in System Settings › Notifications.",
+                Ok(guard::Sent::NotifySend) => "sent a sample notification with notify-send.",
+                _ => "couldn't send a notification on this system; the warning still shows in Claude Code's status line.",
+            });
         }
         Some(on) => {
             let mut cfg = config();

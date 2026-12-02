@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gauge;
+mod notify;
 
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
@@ -143,6 +144,10 @@ async fn set_alerts(on: bool) -> Result<bool, String> {
     let mut cfg = config::load();
     cfg["limit_alerts"] = json!(on);
     config::save(&cfg).map_err(err)?;
+    #[cfg(target_os = "macos")]
+    if on {
+        std::thread::spawn(|| notify::authorize(Duration::from_secs(300)));
+    }
     Ok(alerts_on())
 }
 
@@ -361,6 +366,9 @@ fn single_instance() -> Option<File> {
 }
 
 fn main() {
+    if let Some(code) = notify::from_args() {
+        std::process::exit(code);
+    }
     let Some(_lock) = single_instance() else {
         eprintln!("tokenhog-app: already running");
         return;
@@ -372,6 +380,12 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon
 
+            // ask for notification permission now, while the app is in front, rather than
+            // when the first limit warning arrives
+            #[cfg(target_os = "macos")]
+            if alerts_on() {
+                std::thread::spawn(|| notify::authorize(Duration::from_secs(300)));
+            }
             build_window(app.handle())?;
             let open = MenuItem::with_id(app, "open", "Open Tokenhog", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Tokenhog", true, None::<&str>)?;

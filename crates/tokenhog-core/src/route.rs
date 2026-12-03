@@ -65,6 +65,13 @@ pub fn with_model(skill_md: &str, model: &str) -> Option<String> {
 
 /// Top-tier spend in a slice, for measuring (Metric::TopTierShare).
 pub fn top_tier_usd(conn: &Connection, slice: &str, from: &str, to: &str) -> anyhow::Result<f64> {
+    if slice == "gather_subagents" {
+        let mut q = conn.prepare(
+            "SELECT r.model, SUM(r.cost) FROM requests r JOIN agents a ON a.session_id = r.session_id AND a.agent_id = r.agent_id
+             WHERE r.sidechain = 1 AND a.task_kind = 'gather' AND r.ts >= ?1 AND r.ts < ?2 GROUP BY 1")?;
+        let v: Vec<(String, f64)> = q.query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        return Ok(v.into_iter().filter(|(m, _)| top_tier(m)).map(|(_, c)| c).sum());
+    }
     if slice == "read_only_subagents" {
         return Ok(subagents::runs(conn, from, to)?
             .iter()
@@ -85,9 +92,109 @@ pub(crate) fn run(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<Fi
     let cheap = ctx.prefs.choice("advise.cheaper_model");
     let min = ctx.prefs.num("route.min_usd_week");
     let need = ctx.prefs.num("route.read_only_share") / 100.0;
+    by_task(conn, ctx, w, &cheap, min, out)?;
     researcher(conn, w, &cheap, min, out)?;
     skills(conn, w, &cheap, min, need, out)?;
     headless(conn, w, &cheap, min, need, out)?;
+    Ok(())
+}
+
+/// The task-routing hook (`tokenhog taskmodel`) is in the user's PreToolUse hooks.
+pub(crate) fn by_task_installed(ctx: &Context) -> bool {
+    ctx.setting(&["hooks", "PreToolUse"]).and_then(serde_json::Value::as_array).is_some_and(|a| {
+        a.iter().any(|m| m.get("hooks").and_then(serde_json::Value::as_array).is_some_and(|h| {
+            h.iter().any(|x| x.get("command").and_then(serde_json::Value::as_str).is_some_and(crate::taskmodel::is_ours))
+        }))
+    })
+}
+
+/// Pick each subagent's model from its task (see `taskmodel.rs`): lookups and research to the
+/// cheaper model, building and reviewing on the main one. Spend by task kind comes from the
+/// task each general-purpose subagent was given (`agents.task_kind`).
+fn by_task(conn: &Connection, ctx: &Context, w: &Window, cheap: &str, min: f64, out: &mut Vec<Finding>) -> anyhow::Result<()> {
+    if by_task_installed(ctx) {
+        return Ok(());
+    }
+    let mut q = conn.prepare(
+        "SELECT COALESCE(a.task_kind, ''), r.model, SUM(r.cost), COUNT(DISTINCT r.session_id || r.agent_id)
+         FROM requests r JOIN agents a ON a.session_id = r.session_id AND a.agent_id = r.agent_id
+         WHERE r.sidechain = 1 AND a.agent_type = 'general-purpose' AND r.ts >= ?1 AND r.ts < ?2 GROUP BY 1, 2")?;
+    let rows: Vec<(String, String, f64, i64)> =
+        q.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    let sum = |f: &dyn Fn(&str, &str) -> bool| -> (f64, i64) {
+        rows.iter().filter(|(k, m, _, _)| f(k, m)).fold((0.0, 0), |(u, n), r| (u + r.2, n + r.3))
+    };
+    let work = |k: &str| k == "build" || k == "review";
+    let (gather_top, gather_n) = sum(&|k, m| k == "gather" && top_tier(m));
+    let (work_top, work_n) = sum(&|k, m| work(k) && top_tier(m));
+    let (work_cheap, _) = sum(&|k, m| work(k) && !top_tier(m));
+    let (unclear, _) = sum(&|k, _| k.is_empty());
+    let saving: f64 = rows.iter().filter(|(k, m, _, _)| k == "gather" && top_tier(m)).map(|r| r.2 * ratio(cheap, &r.1)).sum();
+    let env = ctx.env("CLAUDE_CODE_SUBAGENT_MODEL").and_then(|v| v.as_str().map(str::to_owned));
+    let moved_down = env.as_deref().is_some_and(|m| !top_tier(m));
+    let examples = |kind: &str| -> Vec<String> {
+        conn.prepare(
+            "SELECT a.description FROM agents a JOIN requests r ON a.session_id = r.session_id AND a.agent_id = r.agent_id
+             WHERE a.task_kind = ?1 AND a.description IS NOT NULL AND r.ts >= ?2 AND r.ts < ?3
+             GROUP BY a.session_id, a.agent_id ORDER BY SUM(r.cost) DESC LIMIT 3")
+            .and_then(|mut q| q.query_map([kind, w.from, w.to], |r| r.get::<_, String>(0))?.collect())
+            .unwrap_or_default()
+    };
+    let quote = |v: Vec<String>| v.into_iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
+    let mut ev = vec![
+        format!("lookups and research: {gather_n} runs, ≈{}/week on your top model (for example {})", money(w.weekly(gather_top)), quote(examples("gather"))),
+        format!("building, fixing and reviewing: {work_n} runs, ≈{}/week on your top model (for example {})", money(w.weekly(work_top)), quote(examples("review"))),
+    ];
+    if unclear > 0.0 {
+        ev.push(format!("unclear tasks, left alone: ≈{}/week", money(w.weekly(unclear))));
+    }
+    ev.push("the kind comes from each task's description and the opening of its prompt; an edit asked for anywhere keeps a task off the cheaper model".into());
+    let cmd = crate::taskmodel::command();
+    let mut fix = format!(
+        "Add a hook that picks each subagent's model from its task when Claude doesn't name one: lookups and research \
+         on {cheap}, building, fixing and reviewing on your main model, anything unclear left alone. It never changes \
+         forks, built-in agents or agents whose file sets a model, and says in one line when it changes one. A subagent \
+         starts a fresh context, so the model costs no cache. `tokenhog config route.by_task dry-run` only records what \
+         it would do.");
+    let (title, saving_week, impact) = if moved_down {
+        let m = env.clone().unwrap_or_default();
+        let extra: f64 = rows.iter().filter(|(k, mm, _, _)| work(k) && top_tier(mm)).map(|r| r.2 * ratio(&m, &r.1)).sum();
+        fix.push_str(&format!(
+            " CLAUDE_CODE_SUBAGENT_MODEL={m} also moves building and reviewing to {m}; with the hook, that work stays \
+             on your main model (≈{}/week more than {m} alone) while lookups keep the saving.",
+            money(w.weekly(extra))));
+        let name = m[..1].to_uppercase() + &m[1..];
+        (format!("Subagents that build and review run on {name}: keep them on your main model"), None, w.weekly(work_top + work_cheap))
+    } else {
+        (format!("Subagent lookups and research run on your top model: ≈{}/week", money(w.weekly(gather_top))),
+         Some(w.weekly(saving)), w.weekly(gather_top))
+    };
+    if impact < min || (!moved_down && w.weekly(saving) < min.min(3.0)) {
+        return Ok(());
+    }
+    let changes = match cmd {
+        Some(c) => vec![Change {
+            target: Target::User,
+            path: vec!["hooks".into(), "PreToolUse".into()],
+            op: Op::Append(serde_json::json!({"matcher": "Agent|Task", "hooks": [{"type": "command", "command": c, "timeout": 5}]})),
+        }],
+        None => {
+            fix.push_str(" Install the tokenhog command first.");
+            vec![]
+        }
+    };
+    out.push(Finding {
+        id: "route:by-task".into(),
+        tier: Tier::Review,
+        title,
+        evidence: ev,
+        impact_usd_week: impact,
+        saving_usd_week: saving_week,
+        fix,
+        changes,
+        basis: Basis::Modelled,
+        metric: Metric::TopTierShare { slice: "gather_subagents".into() },
+    });
     Ok(())
 }
 

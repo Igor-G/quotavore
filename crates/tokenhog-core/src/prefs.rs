@@ -129,6 +129,13 @@ pub const ALL: &[Pref] = &[
     Pref { key: "route.read_only_share", section: "Model routing", label: "Read-only means at least",
            help: "Share of a skill's or agent's tool calls that read, search or fetch for it to count as read-only.",
            def: n(70.0, 30.0, 100.0, "%") },
+    Pref { key: "route.by_task", section: "Model routing", label: "Pick each subagent's model from its task",
+           help: "With the task-routing hook installed: on changes the model; dry-run only records what it would do; off. Lookups and research go to the cheaper model, building, fixing and reviewing stay on your main one, unclear tasks are left alone.",
+           def: Def::Choice { v: "on", options: &["on", "dry-run", "off"] } },
+    Pref { key: "route.keep_work_on_main", section: "Model routing", label: "Keep building and reviewing on your main model",
+           help: "Even when CLAUDE_CODE_SUBAGENT_MODEL moves subagents to a cheaper model.", def: Def::Bool(true) },
+    Pref { key: "route.by_task_notice", section: "Model routing", label: "Say when it changes a subagent's model",
+           help: "A one-line notice in Claude Code, such as “Docs lookup” runs on Sonnet (looking things up).", def: Def::Bool(true) },
     // ---- privacy
     Pref { key: "collect_prompts", section: "Privacy", label: "Keep your last prompt per session",
            help: "Used only to name sessions in the app; never sent anywhere.", def: Def::Bool(true) },

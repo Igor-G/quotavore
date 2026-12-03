@@ -204,6 +204,13 @@ enum Cmd {
     /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
     /// (see `tokenhog config coldtrim`).
     Coldcache,
+    /// PreToolUse hook on the Agent tool: pick a subagent's model from its task
+    /// (see `tokenhog config route.by_task`).
+    Taskmodel {
+        /// Classify tasks instead: JSON lines of {"description", "prompt"} in, one kind per line out.
+        #[arg(long, hide = true)]
+        classify: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -472,6 +479,9 @@ fn agent(once: bool) -> Result<()> {
             // what the output filter hook trimmed, for measuring it
             if let Err(e) = tokenhog_core::filter::ingest_log(&ing.conn) {
                 eprintln!("tokenhog agent: filter log: {e}");
+            }
+            if let Err(e) = tokenhog_core::taskmodel::ingest_log(&ing.conn) {
+                eprintln!("tokenhog agent: task routing log: {e:#}");
             }
             if let Err(e) = tokenhog_core::coldtrim::ingest_log(&ing.conn) {
                 eprintln!("tokenhog agent: cold-cache log: {e}");
@@ -929,6 +939,24 @@ fn main() {
             Ok(())
         }
         Cmd::Filter { preview: Some(p) } => filter_preview(&p),
+        Cmd::Taskmodel { classify } => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                if classify {
+                    for l in input.lines() {
+                        let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
+                        let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                        println!("{}", tokenhog_core::taskmodel::classify(&g("description"), &g("prompt")).map_or("unclear", |k| k.as_str()));
+                    }
+                } else {
+                    let prefs = tokenhog_core::prefs::Prefs::load();
+                    if let Some(out) = tokenhog_core::taskmodel::hook(&input, &prefs, &paths::tokenhog_home(), chrono::Utc::now().timestamp()) {
+                        println!("{out}");
+                    }
+                }
+            }
+            Ok(())
+        }
         Cmd::Coldcache => {
             let mut input = String::new();
             if std::io::stdin().read_to_string(&mut input).is_ok() {

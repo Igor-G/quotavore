@@ -165,6 +165,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL WHERE path NOT LIKE '%filter.jsonl'; PRAGMA user_version = 6;")?;
     }
+    if v < 7 {
+        // agents gained `task_kind` (gather / build / review, from the task they were given):
+        // re-read subagent transcripts once
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('agents') WHERE name = 'task_kind'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE agents ADD COLUMN task_kind TEXT;")?;
+        }
+        conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL WHERE path LIKE '%/subagents/%'; PRAGMA user_version = 7;")?;
+    }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)
     conn.execute_batch(
@@ -410,10 +419,12 @@ pub fn insert_meter(conn: &Connection, m: &MeterSample) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_agent(
     conn: &Connection, session: &str, agent: &str, agent_type: Option<&str>, desc: Option<&str>,
-    depth: Option<i64>, shape: Option<&str>, model: Option<&str>,
+    depth: Option<i64>, shape: Option<&str>, model: Option<&str>, task_kind: Option<&str>,
 ) -> Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO agents VALUES (?1,?2,?3,?4,?5,?6,?7)")?
-        .execute(params![session, agent, agent_type, desc, depth, shape, model])?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO agents (session_id, agent_id, agent_type, description, spawn_depth, request_shape, model, task_kind)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![session, agent, agent_type, desc, depth, shape, model, task_kind])?;
     Ok(())
 }
 

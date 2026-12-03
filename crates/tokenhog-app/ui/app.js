@@ -478,13 +478,10 @@ function trackedRow(a) {
   // why a change in place isn't showing yet, on the row itself rather than only when opened
   let why = "";
   if (ad.state === "waiting") {
-    const ns = ad.new_session_share;
-    why = ns == null ? " · no Claude Code use since"
-      : ns < 0.5 ? " · open sessions keep the old settings; new ones use it"
-      : " · " + (ad.detail || "").split(";")[0];
+    why = " · " + ((ad.detail || "").split("; ")[0] || "nothing has used it yet");
   }
-  // the open-sessions part is already on the row
-  const adetail = (ad.detail || "").split("; ").filter((x) => !(why && /sessions opened before the change/.test(x)) && !(why && why.endsWith(x))).join("; ");
+  // the first reason is already on the row
+  const adetail = (ad.detail || "").split("; ").filter((x) => !(why && why.endsWith(x))).join("; ");
   const meta = `since ${esc(new Date(a.applied_at).toLocaleDateString([], { day: "numeric", month: "short" }))}${a.auto ? " · applied by itself" : ""}${esc(why)}`;
   return `<div class="use ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
     <div class="head"><span class="title">${esc(plainTitle(a.title))}</span><span class="state status ${cls}">${esc(state_)}</span></div>
@@ -867,7 +864,7 @@ document.addEventListener("click", async (e) => {
   if (d.apply) {
     return act(async () => {
       const r = await invoke("apply", { id: d.apply });
-      toast(r.action ? "Applied. Sessions already open keep the old settings; new ones use it. It's under Applied." : "Already in place.");
+      toast(r.action ? "Applied. It's listed under Applied, which shows when Claude Code starts using it." : "Already in place.");
     });
   }
   if (d.undo) {

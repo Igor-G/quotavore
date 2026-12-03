@@ -304,7 +304,13 @@ pub fn guardrails(conn: &Connection, a: &Action, p: &Prefs, now: i64) -> Vec<Gua
 
 // ---- adoption: is the change in effect? ---------------------------------------------------
 
-const NEW: &str = "session_id IN (SELECT session_id FROM requests GROUP BY session_id HAVING MIN(ts) >= ?1)";
+/// Sessions opened since the change.
+const NEW_SESSION: &str = "session_id IN (SELECT session_id FROM requests GROUP BY session_id HAVING MIN(ts) >= ?1)";
+/// Any session. Claude Code re-reads settings.json in open sessions (seen on 2.1.335: a
+/// session opened before CLAUDE_CODE_SUBAGENT_MODEL was set ran its next subagent on it), so
+/// use since the change in any session shows a change working; a change only counts as not
+/// working on sessions opened after it, since not every setting may apply mid-session.
+const ANY_SESSION: &str = "session_id IS NOT NULL";
 
 fn q2(conn: &Connection, sql: &str, since: &str, until: &str) -> (f64, f64) {
     conn.query_row(sql, [since, until], |r| Ok((r.get::<_, Option<f64>>(0)?.unwrap_or(0.0), r.get::<_, Option<f64>>(1)?.unwrap_or(0.0))))
@@ -317,6 +323,12 @@ fn pct(x: f64) -> String {
 
 /// One change: in effect, not yet observable, or not showing.
 fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &str) -> Option<(&'static str, String)> {
+    let any = check_in(conn, c, since, until, ANY_SESSION)?;
+    if any.0 == "not_working" { check_in(conn, c, since, until, NEW_SESSION) } else { Some(any) }
+}
+
+#[allow(non_snake_case)]
+fn check_in(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &str, NEW: &str) -> Option<(&'static str, String)> {
     let path: Vec<&str> = c.path.iter().map(String::as_str).collect();
     let val = c.after.as_str().map(str::to_owned).unwrap_or_else(|| c.after.to_string());
     let num = c.after.as_f64().or_else(|| c.after.as_str().and_then(|s| s.parse().ok()));
@@ -329,11 +341,11 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
                  AND r.{NEW}", pricing::family(&val));
             let (all, on) = q2(conn, &sql, since, until);
             if all < 0.05 {
-                ("waiting", "no subagents in sessions started since".into())
+                ("waiting", "no subagents since".into())
             } else if on / all >= 0.5 {
-                ("in_effect", format!("{} of subagent spend in new sessions is on {val}", pct(on / all)))
+                ("in_effect", format!("{} of subagent spend since is on {val}", pct(on / all)))
             } else {
-                ("not_working", format!("only {} of subagent spend in new sessions is on {val}: the setting isn't loaded, or agents with their own `model:` or Claude's choice per call override it", pct(on / all)))
+                ("not_working", format!("only {} of subagent spend since is on {val}: the setting isn't loaded, or agents with their own `model:` or Claude's choice per call override it", pct(on / all)))
             }
         }
         ["bashOutputMaxChars"] | ["env", "MAX_MCP_OUTPUT_TOKENS"] => {
@@ -343,9 +355,9 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
                  WHERE {tool} AND COALESCE(o.is_error, 0) = 0 AND o.ts >= ?1 AND o.ts < ?2 AND o.{NEW}");
             let (n, over) = q2(conn, &sql, since, until);
             if n == 0.0 {
-                ("waiting", "no output of that kind in sessions started since".into())
+                ("waiting", "no output of that kind since".into())
             } else if over == 0.0 {
-                ("in_effect", format!("none of {n:.0} outputs in new sessions went over the cap"))
+                ("in_effect", format!("none of {n:.0} outputs since went over the cap"))
             } else {
                 ("not_working", format!("{over:.0} of {n:.0} outputs in new sessions went over the cap"))
             }
@@ -355,11 +367,11 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
             let sql = format!("SELECT MAX(input + cache_read + cw5m + cw1h), COUNT(*) FROM requests WHERE sidechain = 0 AND ts >= ?1 AND ts < ?2 AND {NEW}");
             let (max, n) = q2(conn, &sql, since, until);
             if n == 0.0 || max < cap * 0.8 {
-                ("waiting", "no session started since has grown that big yet".into())
+                ("waiting", "no conversation has grown that big since".into())
             } else if max <= cap * 1.1 {
-                ("in_effect", format!("largest context in new sessions: {:.0}k", max / 1000.0))
+                ("in_effect", format!("largest context since: {:.0}k", max / 1000.0))
             } else {
-                ("not_working", format!("a new session reached {:.0}k", max / 1000.0))
+                ("not_working", format!("a conversation reached {:.0}k", max / 1000.0))
             }
         }
         ["promptCacheTtl"] | ["subagentPromptCacheTtl"] => {
@@ -368,7 +380,7 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
             let (all, h1) = q2(conn, &sql, since, until);
             let want_1h = val.contains('h');
             if all == 0.0 {
-                ("waiting", "no cache writes in sessions started since".into())
+                ("waiting", "no cache writes since".into())
             } else if (h1 / all >= 0.5) == want_1h {
                 ("in_effect", format!("{} of new cache writes are 1-hour", pct(h1 / all)))
             } else {
@@ -382,7 +394,7 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
                 "SELECT COALESCE(AVG(chars), 0) FROM context_items WHERE kind = 'skill_listing' AND ts < ?1 AND ts >= datetime(?1, '-7 days')",
                 [since], |r| r.get(0)).unwrap_or(0.0);
             if n == 0.0 {
-                ("waiting", "no session started since".into())
+                ("waiting", "no Claude Code use since".into())
             } else if after < before * 0.99 {
                 ("in_effect", format!("the skill listing is {:.0} characters shorter", before - after))
             } else {
@@ -406,9 +418,9 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
             let sql = format!("SELECT COUNT(*), SUM(mcp_server = '{}') FROM requests WHERE ts >= ?1 AND ts < ?2 AND {NEW}", server.replace('\'', ""));
             let (n, used) = q2(conn, &sql, since, until);
             if n == 0.0 {
-                ("waiting", "no session started since".into())
+                ("waiting", "no Claude Code use since".into())
             } else if used == 0.0 {
-                ("in_effect", format!("{server} not used in new sessions"))
+                ("in_effect", format!("{server} not used since"))
             } else {
                 ("not_working", format!("{server} still used in new sessions"))
             }
@@ -434,6 +446,20 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
                 ("in_effect", format!("stopped {gated:.0} messages on an expired cache; {trimmed:.0} were trimmed first, {passed:.0} sent anyway"))
             }
         }
+        ["hooks", "PreToolUse"] => {
+            let mut q = conn.prepare(
+                "SELECT action, COUNT(*) FROM hook_events WHERE kind = 'taskmodel' AND ts >= ?1 AND ts < ?2 GROUP BY 1").ok()?;
+            let rows: Vec<(String, i64)> = q.query_map([since, until], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+            let n = |pre: &str| rows.iter().filter(|(a, _)| a.starts_with(pre)).map(|r| r.1).sum::<i64>();
+            let (set, total) = (n("set:"), rows.iter().map(|r| r.1).sum::<i64>());
+            let down = n("set:gather:");
+            if total == 0 {
+                ("waiting", "no subagent started since".into())
+            } else {
+                ("in_effect", format!("{total} subagents since: {down} lookups moved to a cheaper model, {} kept on the main model, \
+                                      {} already on the right one or left alone", set - down, total - set))
+            }
+        }
         ["hooks", "PostToolUse"] => {
             let (n, saved) = q2(conn, "SELECT COUNT(*), SUM(before - after) FROM filter_events WHERE ts >= ?1 AND ts < ?2", since, until);
             if n > 0.0 {
@@ -443,7 +469,7 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
                     "SELECT COUNT(*), 0 FROM tool_outputs o JOIN tool_calls c USING (tool_use_id) WHERE c.tool = 'Bash' AND o.trim > 300 AND o.ts >= ?1 AND o.ts < ?2 AND o.{NEW}"),
                     since, until);
                 if big > 0.0 { ("not_working", format!("{big:.0} outputs in new sessions could have been trimmed and weren't")) }
-                else { ("waiting", "nothing to trim in sessions started since".into()) }
+                else { ("waiting", "nothing to trim since".into()) }
             }
         }
         [] if matches!(c.op, Op::Write { .. }) => {
@@ -471,7 +497,7 @@ fn check(conn: &Connection, c: &crate::actions::Applied, since: &str, until: &st
 pub fn adoption(conn: &Connection, a: &Action, now: i64) -> Adoption {
     let since = a.applied_at.clone();
     let until = a.undone_at.clone().unwrap_or_else(|| iso(now + 60));
-    let (all, fresh) = q2(conn, &format!("SELECT SUM(cost), SUM(CASE WHEN {NEW} THEN cost ELSE 0 END) FROM requests WHERE ts >= ?1 AND ts < ?2"), &since, &until);
+    let (all, fresh) = q2(conn, &format!("SELECT SUM(cost), SUM(CASE WHEN {NEW_SESSION} THEN cost ELSE 0 END) FROM requests WHERE ts >= ?1 AND ts < ?2"), &since, &until);
     let new_share = (all > 0.0).then(|| fresh / all);
     if a.changes.is_empty() {
         return Adoption { state: "habit", detail: "tracked while you change how you work".into(), new_session_share: new_share };
@@ -485,7 +511,7 @@ pub fn adoption(conn: &Connection, a: &Action, now: i64) -> Adoption {
         }
     }
     let restart = new_share.filter(|s| *s < 0.5).map(|s| {
-        format!("{} of the spend since is in sessions opened before the change, which keep the old settings; restart them", pct(1.0 - s))
+        format!("{} of the spend since is in sessions opened before the change; if it still doesn't show, restart them", pct(1.0 - s))
     });
     let state = if checks.iter().any(|c| c.0 == "not_working") {
         "not_working"

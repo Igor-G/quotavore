@@ -85,6 +85,29 @@ impl Live {
     }
 }
 
+/// Claude Code compacts this conversation by itself when its 1h cache runs out (idle
+/// compaction, on by default from v2.1.290 above `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`,
+/// 200k unless set), so a countdown would only be noise. Reads the user's settings file
+/// and the environment Claude Code passes to the status line.
+fn idle_compaction_covers(live: &Live, ctx: f64) -> bool {
+    if !live.cache_1h {
+        return false;
+    }
+    let env = |k: &str| std::env::var(k).ok();
+    if env("DISABLE_AUTO_COMPACT").is_some() || env("DISABLE_COMPACT").is_some() {
+        return false;
+    }
+    let settings: Value = std::fs::read(paths::claude_settings()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let off = |k: &str| settings.get(k).and_then(Value::as_bool) == Some(false);
+    if off("idleCompaction") || off("autoCompactEnabled") {
+        return false;
+    }
+    let threshold = env("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS").and_then(|v| v.parse::<f64>().ok())
+        .or_else(|| settings.pointer("/env/CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS").and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or(v.as_f64())))
+        .unwrap_or(200_000.0);
+    ctx >= threshold
+}
+
 fn k(tokens: u64) -> String {
     if tokens >= 1_000_000 { format!("{:.1}M", tokens as f64 / 1e6) } else { format!("{}k", tokens / 1000) }
 }
@@ -133,27 +156,43 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
     // in plan terms too, from the price the agent last learned (no queries on this path)
     let plan = |usd: f64| crate::guard::point_price().map(|p| format!(", {:.1}% of your 5h limit", usd / p)).unwrap_or_default();
     if let Some(ctx) = live.recache_tokens.filter(|t| *t > 0).or(live.ctx_tokens) {
-        let rebuy = ctx as f64 * price.input * if live.cache_1h { 2.0 } else { 1.25 } / 1e6;
+        let c = ctx as f64;
+        let rebuy = c * price.input * if live.cache_1h { 2.0 } else { 1.25 } / 1e6;
+        // /compact reads the whole conversation and writes a summary: from the cache while it's
+        // warm, as uncached input once it has expired (Claude Code's prompt-caching docs)
+        let summary = prefs.num("coldtrim.summary_tokens");
+        let compact_warm = c * price.cache_read / 1e6 + summary * price.output / 1e6;
+        let compact_cold = c * price.input / 1e6 + summary * price.output / 1e6;
+        let worth_compacting = c >= (summary * 3.0).max(80_000.0);
         let left = live.cache_expires_at.map(|t| t - now);
         if live.cache_warm == Some(false) && ctx >= 80_000 {
-            // /clear costs nothing; /compact and resuming cost most on a cold cache (Claude Code's docs)
             out.push(Tip {
                 id: "cold-cache",
                 usd: rebuy * 3.0,
-                text: format!("cache expired: next message re-sends {} (≈{}{})", k(ctx), money(rebuy), plan(rebuy)),
-                action: Some("/compact first · new topic? /clear".into()),
+                text: format!("cache expired: sending re-caches {} (≈{}{})", k(ctx), money(rebuy), plan(rebuy)),
+                action: Some(if worth_compacting {
+                    format!("/compact ≈{} · new topic? /clear (free)", money(compact_cold))
+                } else {
+                    "new topic? /clear (free)".into()
+                }),
             });
-        } else if live.cache_warm == Some(true) && ctx >= 80_000 && left.is_some_and(|l| (0..=warn_secs).contains(&l)) {
+        } else if live.cache_warm == Some(true) && ctx >= 80_000 && left.is_some_and(|l| (0..=warn_secs).contains(&l))
+            && !idle_compaction_covers(live, c)
+        {
             let l = left.unwrap_or(0);
+            let when = if l >= 60 { format!("{}m", l / 60) } else { format!("{l}s") };
             out.push(Tip {
                 id: "cache-expiring",
                 usd: rebuy * 3.0,
-                text: format!("cache expires in {}: after that the next message re-sends {} (≈{})",
-                              if l >= 60 { format!("{}m", l / 60) } else { format!("{l}s") }, k(ctx), money(rebuy)),
+                text: if worth_compacting {
+                    format!("cache expires in {when}: away longer? /compact now ≈{} (≈{} after)", money(compact_warm), money(compact_cold))
+                } else {
+                    format!("cache expires in {when}: after that the next message re-sends {} (≈{})", k(ctx), money(rebuy))
+                },
                 action: None,
             });
         } else if ctx >= 200_000 {
-            let per_msg = ctx as f64 * price.cache_read / 1e6;
+            let per_msg = c * price.cache_read / 1e6;
             out.push(Tip {
                 id: "big-context",
                 usd: per_msg * 20.0,
@@ -323,10 +362,12 @@ mod tests {
         assert_eq!((l.recache_tokens, l.cache_expires_at), (Some(350_000), Some(1090)));
         let t = for_session(None, &l, 1000);
         assert_eq!(t[0].id, "cache-expiring");
-        assert!(t[0].text.starts_with("cache expires in 1m: after that the next message re-sends 350k"), "{}", t[0].text);
+        // 5m cache, 350k: compacting now reads it from the cache (+ a 20k summary); after, uncached
+        assert!(t[0].text.starts_with("cache expires in 1m: away longer? /compact now ≈$0.47 (≈$1.80 after)"), "{}", t[0].text);
         // long before expiry: no countdown
-        assert!(for_session(None, &l, 500).iter().all(|t| t.id != "cache-expiring"));
+        assert!(for_session(None, &l, 0).iter().all(|t| t.id != "cache-expiring"));
         let cold = for_session(None, &Live { cache_warm: Some(false), ..l }, 2000);
-        assert!(cold[0].text.contains("re-sends 350k"), "{}", cold[0].text);
+        assert!(cold[0].text.contains("re-caches 350k (≈$1.75"), "{}", cold[0].text);
+        assert_eq!(cold[0].action.as_deref(), Some("/compact ≈$1.80 · new topic? /clear (free)"));
     }
 }

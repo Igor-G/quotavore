@@ -146,17 +146,20 @@ pub fn message(c: &Cold, p: &Prefs, pct_per_usd: Option<f64>) -> (String, String
     let rewrite = c.ctx * pr.input * w / 1e6;
     let summary = p.num("coldtrim.summary_tokens");
     let per_msg = (c.ctx - summary).max(0.0) * pr.cache_read / 1e6;
+    // with the cache gone, /compact reads the conversation once as uncached input
+    let compact = c.ctx * pr.input / 1e6 + summary * pr.output / 1e6;
     let plan = pct_per_usd.map(|r| format!(", ≈{:.1}% of your 5-hour limit", rewrite * r)).unwrap_or_default();
     let k = (c.ctx / 1000.0).round();
-    let short = format!("Cache expired {} ago: this message re-writes {k}k tokens ({}{plan}). /compact first and every later message re-reads ≈{}k instead.",
-                        ago(c.idle_s), money(rewrite), (summary / 1000.0).round());
+    let short = format!("Cache expired {} ago: this message re-writes {k}k tokens ({}{plan}). /compact first (≈{}) and every later message re-reads ≈{}k instead.",
+                        ago(c.idle_s), money(rewrite), money(compact), (summary / 1000.0).round());
     let long = format!(
         "The cache for this conversation expired {} ago, so this message would re-write all {k}k tokens of it ({}{plan}), and every \
          later message would re-read them (≈{} each).\n\n\
-         Trim it first: /compact (add what to keep, e.g. `/compact keep the API decisions`) leaves a ≈{}k summary, or /rewind and \
-         pick a message › \"Summarize up to here\" to keep the recent turns word for word. For a new topic, /clear costs nothing.\n\n\
+         Trim it first: /compact (add what to keep, e.g. `/compact keep the API decisions`) re-reads the conversation once (≈{}) \
+         and leaves a ≈{}k summary, or /rewind and pick a message › \"Summarize up to here\" to keep the recent turns word for word. \
+         For a new topic, /clear costs nothing.\n\n\
          To continue without trimming, send the same message again within {} minutes.",
-        ago(c.idle_s), money(rewrite), money(per_msg), (summary / 1000.0).round(), p.num("coldtrim.resend_minutes"));
+        ago(c.idle_s), money(rewrite), money(per_msg), money(compact), (summary / 1000.0).round(), p.num("coldtrim.resend_minutes"));
     (short, long)
 }
 

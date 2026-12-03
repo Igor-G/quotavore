@@ -388,12 +388,16 @@ function recRow(r) {
   const key = "rec:" + r.id;
   const habit = !(r.changes && r.changes.length);
   const saves = r.saving_usd_week != null;
-  const big = saves ? (r.saving_pts != null ? pts(r.saving_pts) + "%" : `≈${money(r.saving_usd_week)}/wk`) : r.impact_usd_week ? `${money(r.impact_usd_week)}/wk` : "";
+  // a change with no saving estimate shows no figure: the spend it touches isn't a saving
+  const big = saves ? (r.saving_pts != null ? pts(r.saving_pts) + "%" : `≈${money(r.saving_usd_week)}/wk`) : habit && r.impact_usd_week ? `${money(r.impact_usd_week)}/wk` : "";
   const what = r.applied ? `<span class="status good">${habit ? "Tracking" : "Applied"}</span>` : esc(WHAT[r.tier_label] || "");
-  const meta = saves ? `≈${money(r.saving_usd_week)}/wk · ${what}` : r.applied ? what : "where the money goes";
+  const meta = saves ? `≈${money(r.saving_usd_week)}/wk · ${what}`
+    : !habit ? ["saving not estimated", r.impact_usd_week ? `touches ${money(r.impact_usd_week)}/wk` : "", what].filter(Boolean).join(" · ")
+    : r.applied ? what : "where the money goes";
   const basis = saves
     ? [r.basis === "measured" ? "Measured on your requests" : "Estimated", r.impact_usd_week ? `from ${money(r.impact_usd_week)}/wk it touches` : "",
        r.saving_pts != null ? `up to ${pts(r.saving_pts)}% of your weekly limit` : ""].filter(Boolean).join(", ") + "."
+    : !habit ? "No saving estimated: how much it gives back depends on how you work, so it's measured after you apply it."
     : "No saving estimated: it depends on how you work.";
   const hide = `<button class="link quiet" data-hide="${esc(r.id)}" title="Don't show this again (Settings › Advanced brings it back)">Hide</button>`;
   let acts;
@@ -420,8 +424,10 @@ function recRow(r) {
 function renderFixes(s) {
   const R = state.recs;
   if (!R) return `<div class="empty">Looking for savings…</div>`;
-  const fixes = R.recs.filter((r) => r.saving_usd_week != null);
-  const know = R.recs.filter((r) => r.saving_usd_week == null);
+  // everything you can apply is a fix, estimated or not; the rest explains where the spend goes
+  const isFix = (r) => r.saving_usd_week != null || (r.changes && r.changes.length);
+  const fixes = R.recs.filter(isFix);
+  const know = R.recs.filter((r) => !isFix(r));
   const S = saveSummary();
   let h = S ? `<div class="hero"><span class="fig">${S.fig}</span><span class="txt"><b>${S.label}</b><small>${S.meta}</small></span></div>` : "";
   h += fixes.length ? `<div class="list">${fixes.map(recRow).join("")}</div>` : `<div class="list"><div class="empty">Nothing worth changing right now.</div></div>`;

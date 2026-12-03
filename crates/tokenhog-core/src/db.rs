@@ -179,6 +179,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS requests_session_ts ON requests(session_id, ts);
          CREATE INDEX IF NOT EXISTS tool_calls_session_ts ON tool_calls(session_id, ts);")?;
+    // one subagent's requests and tool calls (the subagent rules look these up per run:
+    // without them a refresh of the recommendations took seconds on long sessions)
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS requests_agent ON requests(session_id, agent_id, ts);
+         CREATE INDEX IF NOT EXISTS tool_calls_agent ON tool_calls(session_id, agent_id);")?;
     // retried batches must never double count meter samples
     conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS meter_unique ON meter(ts_ms, machine, session_id);")?;
     Ok(())

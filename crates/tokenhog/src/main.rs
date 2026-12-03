@@ -16,7 +16,7 @@
 //!   tokenhog track <n>    measure a habit recommendation; `trend` shows per-prompt numbers by week
 //!   tokenhog config       every setting, its value and default; `config <key> <value>` changes one
 //!   tokenhog filter       the output filter hook (Claude Code runs it after each shell command)
-//!   tokenhog trim [id]    when and where to trim a session, and what is stale in it
+//!   tokenhog trim [id]    when and where to trim a session, and what is stale in it (--smart: ask Haiku; --fork: a trimmed copy)
 //!   tokenhog coldcache    the cold-cache hook (runs on each prompt; suggests trimming an expired big context)
 
 mod actions;
@@ -194,6 +194,12 @@ enum Cmd {
         session: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Ask Claude Haiku now which outputs are safe to drop (≈$0.002; cached until the session moves on).
+        #[arg(long)]
+        smart: bool,
+        /// Write a copy of the session without the stale outputs, to /resume instead (the original is kept).
+        #[arg(long)]
+        fork: bool,
     },
     /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
     /// (see `tokenhog config coldtrim`).
@@ -418,6 +424,7 @@ fn agent(once: bool) -> Result<()> {
     let mut last_auto = Instant::now() - Duration::from_secs(3000); // first check ~10 min after start
     let mut last_flush = Instant::now();
     let mut last_sweep = Instant::now();
+    let picking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Ok(ev)) => pending.extend(ev.paths),
@@ -471,6 +478,22 @@ fn agent(once: bool) -> Result<()> {
             }
             // the limit guard: notification, the status line's warning, the app's banner
             tokenhog_core::guard::tick(&ing.conn, chrono::Utc::now().timestamp());
+            // smart trim: one picker call at a time, for the biggest conversation that needs one
+            if !picking.load(std::sync::atomic::Ordering::SeqCst) {
+                let now = chrono::Utc::now().timestamp();
+                if let Some(sid) = tokenhog_core::smarttrim::due(&ing.conn, now, &tokenhog_core::prefs::Prefs::load()).into_iter().next() {
+                    picking.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let flag = picking.clone();
+                    std::thread::spawn(move || {
+                        let r = tokenhog_core::db::open_ro(&paths::db_path()).and_then(|c| tokenhog_core::smarttrim::pick(&c, &sid, now));
+                        if let Err(e) = r {
+                            eprintln!("tokenhog agent: smart trim {sid}: {e:#}");
+                            tokenhog_core::smarttrim::record_failure(&sid, &format!("{e:#}"), now);
+                        }
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+            }
             last_sweep = Instant::now();
         }
         if let Some(s) = shipper.as_mut() {
@@ -724,8 +747,8 @@ fn fmt_num(x: f64) -> String {
 }
 
 /// Hot path (every shell command): never fails, never blocks Claude Code. No output = no change.
-fn trim(session: Option<&str>, json: bool) -> Result<()> {
-    use tokenhog_core::trim;
+fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool) -> Result<()> {
+    use tokenhog_core::{smarttrim, trim};
     let conn = tokenhog_core::db::open_ro(&paths::db_path())?;
     let sid: String = match session {
         Some(s) => conn.query_row(
@@ -734,6 +757,29 @@ fn trim(session: Option<&str>, json: bool) -> Result<()> {
     };
     let now = chrono::Utc::now().timestamp();
     let prefs = tokenhog_core::prefs::Prefs::load();
+    let have = smarttrim::load(&conn, &sid).is_some();
+    if (smart && !have) || (fork && !have && prefs.bool("smarttrim.enabled")) {
+        eprintln!("asking Haiku which outputs are safe to drop…");
+        let p = smarttrim::pick(&conn, &sid, now)?;
+        eprintln!("picked {} outputs (≈{:.0}k tokens) for ${:.4}", p.drop.len(), p.tokens() / 1000.0, p.cost_usd);
+    }
+    if fork {
+        let plan = trim::plan(&conn, &sid, false, now, &prefs).ok_or_else(|| anyhow::anyhow!("no main-thread requests for {sid}"))?;
+        // smart picks, else the outputs the rules found stale (the fork re-checks each one)
+        let drop: std::collections::HashMap<String, String> = match plan.smart.as_ref().filter(|s| !s.drop.is_empty()) {
+            Some(sm) => sm.drop.iter().map(|d| (d.id.clone(), d.why.clone())).collect(),
+            None => plan.items.iter().map(|i| (i.id.clone(), format!("{:?}", i.why).to_lowercase())).collect(),
+        };
+        let f = smarttrim::fork(&sid, &drop)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&f)?);
+        } else {
+            println!("Wrote \"{}\": {} outputs replaced by a note, ≈{:.0}k tokens fewer. The original session is unchanged.",
+                     f.title, f.dropped, f.tokens / 1000.0);
+            println!("In Claude Code: /resume and pick \"{}\", or run: claude --resume {}", f.title, f.id);
+        }
+        return Ok(());
+    }
     let live = tokenhog_core::tips::Live::from_db(&conn, &sid, now);
     let warm = live.cache_warm == Some(true);
     let Some(plan) = trim::plan(&conn, &sid, warm, now, &prefs) else {
@@ -766,11 +812,20 @@ fn trim(session: Option<&str>, json: bool) -> Result<()> {
         println!("comeback: after a break like this, {:.0}% come back after the cache expired, {:.0}% don't come back", late * 100.0, never * 100.0);
     }
     println!("\nstale: {} of {} ({:.0}%)", k(plan.stale), k(plan.ctx), plan.stale / plan.ctx.max(1.0) * 100.0);
+    if let Some(sm) = &plan.smart {
+        println!("  smart trim: Haiku picked {} outputs (≈{}) for ${:.4}", sm.drop.len(), k(sm.tokens()), sm.cost_usd);
+        for d in sm.dead_ends.iter().take(3) {
+            println!("  dead end {}: {}", d["turns"].as_str().unwrap_or("?"), d["why"].as_str().unwrap_or(""));
+        }
+    }
     let mut items = plan.items.clone();
     items.sort_by(|a, b| b.tokens.total_cmp(&a.tokens));
     for i in items.iter().take(12) {
         let what = format!("{} {}", i.tool, i.target.as_deref().map(|t| t.rsplit('/').next().unwrap_or(t)).unwrap_or(""));
         println!("  {:>6}  {:<11} {:<40} {} after it", k(i.tokens), format!("{:?}", i.why).to_lowercase(), what.chars().take(40).collect::<String>(), k(i.after));
+        if let Some(r) = &i.reason {
+            println!("          {}", r.chars().take(100).collect::<String>());
+        }
     }
     if items.len() > 12 {
         println!("  … and {} more", items.len() - 12);
@@ -787,6 +842,13 @@ fn trim(session: Option<&str>, json: bool) -> Result<()> {
     let pays = more.is_none_or(|m| trim::cold_compact_pays(plan.ctx, &plan.model, plan.cache_1h, m, &prefs));
     println!("{}: {}", if warm { "when the cache goes cold" } else { "now (cold)" },
              if pays { plan.compact_cmd(false) } else { "compacting won't pay back over the forecast; a new topic? /clear".into() });
+    if plan.stale >= 10_000.0 {
+        println!("  or, word for word without the stale outputs: tokenhog trim --fork {}", &sid[..8.min(sid.len())]);
+    }
+    let (n, usd) = smarttrim::spent(now - 30 * 86_400);
+    if n > 0 || prefs.bool("smarttrim.enabled") {
+        println!("\nsmart trim: {} · {n} picks in 30 days, ${usd:.3}", if prefs.bool("smarttrim.enabled") { "on" } else { "off" });
+    }
     Ok(())
 }
 
@@ -858,7 +920,7 @@ fn main() {
         Cmd::Alerts { state } => alerts(state.as_deref()),
         Cmd::Track { which, days } => actions::track(&which, days),
         Cmd::Trend { weeks } => actions::trend(weeks),
-        Cmd::Trim { session, json } => trim(session.as_deref(), json),
+        Cmd::Trim { session, json, smart, fork } => trim(session.as_deref(), json, smart, fork),
         Cmd::Config { key, value, reset, json } => config_cmd(key.as_deref(), value.as_deref(), reset, json),
         Cmd::Hide { id, show } => tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, !show)
             .map(|_| println!("{} {id}", if show { "showing" } else { "hiding" })),

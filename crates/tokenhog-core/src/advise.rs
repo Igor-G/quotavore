@@ -180,7 +180,8 @@ impl Context {
     }
     /// An env var set in settings (either file) or in the environment Claude Code inherits.
     pub(crate) fn env(&self, key: &str) -> Option<Value> {
-        self.setting(&["env", key]).cloned().or_else(|| std::env::var(key).ok().map(Value::String))
+        // tests see only the settings they're given, not the environment they run in
+        self.setting(&["env", key]).cloned().or_else(|| if cfg!(test) { None } else { std::env::var(key).ok().map(Value::String) })
     }
     /// Any `modelSettings.<model>.<key>` in either file.
     fn per_model(&self, key: &str) -> bool {
@@ -496,8 +497,8 @@ impl LowerFirst for String {
 }
 
 fn subagent_model(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<Finding>) -> anyhow::Result<()> {
-    if ctx.env("CLAUDE_CODE_SUBAGENT_MODEL").is_some() {
-        return Ok(());
+    if ctx.env("CLAUDE_CODE_SUBAGENT_MODEL").is_some() || crate::route::by_task_installed(ctx) {
+        return Ok(()); // already set, or the task-routing hook picks per launch
     }
     let mut q = conn.prepare(
         "SELECT COALESCE(a.agent_type,'general-purpose'), r.model, SUM(r.cost), COUNT(DISTINCT r.agent_id)
@@ -1817,7 +1818,7 @@ mod tests {
             req(&c, &format!("a{i}"), "s", Some("ag1"), &format!("2026-01-01T00:{:02}:00Z", i), 1000, 1.0);
         }
         req(&c, "f1", "s", Some("fk"), "2026-01-01T01:00:00Z", 1000, 100.0);
-        c.execute("INSERT INTO agents VALUES ('s','fk','fork',NULL,1,NULL,NULL)", []).unwrap();
+        c.execute("INSERT INTO agents (session_id, agent_id, agent_type, spawn_depth) VALUES ('s','fk','fork',1)", []).unwrap();
         let w = Window { from: "2026-01-01", to: "2026-01-02", days: 7.0 };
         let f = run(&c, &Context::default(), &w).unwrap();
         let s = f.iter().find(|f| f.id == "subagent-model").expect("finding");

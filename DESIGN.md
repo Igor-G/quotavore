@@ -538,12 +538,50 @@ A fix is measured per local day: the metric's share of that day's spend, `track.
 
 ## Model routing (`route.rs`)
 
-No hook picks a model per request, and switching the main conversation's model rebuilds its cache, so routing happens where a fresh context starts anyway:
+No hook picks the main conversation's model, and switching it rebuilds its cache, so routing happens where a fresh context starts anyway: subagents, skills that start their own session, and headless runs.
 - **`route:researcher`** writes `~/.claude/agents/researcher.md`: read-only tools, `model: <cheaper>`. It is offered when research and code reading by subagents on the top model are worth `route.min_usd_week`.
 - **`route:skill:<name>`**, for the user's own skills whose tool calls are mostly reads (`route.read_only_share`) and that mostly start their own session, adds `model:` to SKILL.md's front matter. Skills used mid-conversation get advice to use `context: fork` instead.
 - **`route:headless`** is advice to pass `--model` to `claude -p` and scheduled jobs.
 
 File writes are a new change type (`Target::File` + `Op::Write { content, expect }`). A write is refused if the file changed since the recommendation was computed. Undo restores or removes the file, and only if nobody edited it since.
+
+### Picking each subagent's model from its task (`taskmodel.rs`, built 2026-12-03)
+
+A fixed model for every subagent (`CLAUDE_CODE_SUBAGENT_MODEL`, an agent file's `model:`) is too blunt. In a month of real general-purpose launches, about one in eight was a lookup or research task. The rest was building, fixing and reviewing, or unclear.
+
+Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe on a cheaper model". What the task asks for does.
+
+- **The lever:** the Agent tool's `model` input outranks the agent file and the env var. A PreToolUse hook on `Agent|Task` can set it with `updatedInput`.
+  - Checked on 2.1.335: it works without `permissionDecision`, so the hook never touches permissions.
+  - A subagent starts a fresh context, so its model costs no cache.
+- **Classifier (`classify`):** uses the description plus the first 300 characters of the prompt, because later text is context and mentions words like "review" or "security" in passing.
+  - review (review, audit, debug, diagnose, design…) wins over build (edit, fix, implement, write, synthesise, run tests…), which wins over gather (research, search, look up, find, collect, summarise…).
+  - Words after a negation don't count ("do not edit anything").
+  - Gather also needs no edit asked for anywhere in the prompt.
+  - Anything else is unclear.
+  - Tested by classifying several hundred real launch prompts from transcripts, compared with what each agent then did (its tool mix). Nothing that edited code was sent to the cheaper model.
+- **Decision (`decide`):**
+  - gather goes to `advise.cheaper_model`, never above the main conversation's model;
+  - build and review go to the main conversation's model, even when `CLAUDE_CODE_SUBAGENT_MODEL` would move them down (`route.keep_work_on_main`);
+  - unclear tasks are left alone.
+- **Never touched:** a launch that names a model, forks, built-in and plugin agents, and agents whose file sets `model:`.
+- **The main conversation's model:** read from the message that launches the agent, found by `tool_use_id` in the transcript. Claude Code can write that message a moment after the hook starts, so the hook waits up to 0.5 s for it.
+- **Settings:**
+  - `route.by_task`: on | dry-run | off. Dry-run only records what it would do.
+  - `route.by_task_notice` puts a one-line `systemMessage` in Claude Code when it changes a model.
+- **Records:**
+  - Each decision goes to `taskmodel.jsonl` (no prompt text). The agent copies it into `hook_events` (kind `taskmodel`), and tracking counts it.
+  - At ingest every subagent gets `agents.task_kind` from its first prompt (schema v7 re-reads subagent transcripts once). That's the basis for the `route:by-task` recommendation and its metric (`TopTierShare gather_subagents`).
+- **The recommendation (`route:by-task`):**
+  - Without the env var, it's a saving: lookups and research on the top model, repriced.
+  - With the env var set to a cheaper model, it's a quality fix with no saving shown. It says what keeping building and reviewing on the main model costs over the env var alone.
+  - When the hook is installed, `subagent-model` (the env var) isn't offered.
+- **Checked end to end:** `claude -p --model opus` in a scratch project with the hook.
+  - A lookup with no env var ran on Sonnet.
+  - A bug fix with `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` ran on Opus.
+- **Found on the way:** Claude Code re-reads settings.json in open sessions. A session opened before `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` was applied ran its next subagent on Sonnet, and its shell had the variable.
+  - Tracking therefore counts use in any session as a change working.
+  - "Not working" is judged only on sessions opened after the change, since not every setting may apply mid-session.
 
 ## Context filtering (`filter.rs`)
 

@@ -26,6 +26,7 @@ pub mod remote;
 pub mod route;
 pub mod service;
 pub mod smarttrim;
+pub mod taskmodel;
 pub mod subagents;
 pub mod summary;
 pub mod tips;

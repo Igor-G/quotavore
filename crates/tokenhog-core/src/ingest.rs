@@ -75,9 +75,15 @@ impl Ingestor {
         let Ok(bytes) = fs::read(&meta) else { return };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return };
         let g = |k: &str| v.get(k).and_then(Value::as_str);
+        // what it was asked to do (not the prompt itself, which isn't kept)
+        let kind = (g("agentType") != Some("fork"))
+            .then(|| crate::taskmodel::first_prompt(jsonl))
+            .flatten()
+            .and_then(|p| crate::taskmodel::classify(g("description").unwrap_or(""), &p))
+            .map(|k| k.as_str());
         let _ = db::upsert_agent(
             &self.conn, session, agent, g("agentType"), g("description"),
-            v.get("spawnDepth").and_then(Value::as_i64), g("requestShape"), g("pickedEffortModel"),
+            v.get("spawnDepth").and_then(Value::as_i64), g("requestShape"), g("pickedEffortModel"), kind,
         );
     }
 

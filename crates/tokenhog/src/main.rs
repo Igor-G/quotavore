@@ -16,6 +16,7 @@
 //!   tokenhog track <n>    measure a habit recommendation; `trend` shows per-prompt numbers by week
 //!   tokenhog config       every setting, its value and default; `config <key> <value>` changes one
 //!   tokenhog filter       the output filter hook (Claude Code runs it after each shell command)
+//!   tokenhog trim [id]    when and where to trim a session, and what is stale in it
 //!   tokenhog coldcache    the cold-cache hook (runs on each prompt; suggests trimming an expired big context)
 
 mod actions;
@@ -187,6 +188,12 @@ enum Cmd {
     Filter {
         #[arg(long)]
         preview: Option<PathBuf>,
+    },
+    /// When and where to trim a session's context, and what in it is stale (default: the latest session).
+    Trim {
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
     /// (see `tokenhog config coldtrim`).
@@ -717,6 +724,72 @@ fn fmt_num(x: f64) -> String {
 }
 
 /// Hot path (every shell command): never fails, never blocks Claude Code. No output = no change.
+fn trim(session: Option<&str>, json: bool) -> Result<()> {
+    use tokenhog_core::trim;
+    let conn = tokenhog_core::db::open_ro(&paths::db_path())?;
+    let sid: String = match session {
+        Some(s) => conn.query_row(
+            "SELECT session_id FROM requests WHERE session_id LIKE ?1 || '%' AND sidechain = 0 ORDER BY ts DESC LIMIT 1", [s], |r| r.get(0))?,
+        None => conn.query_row("SELECT session_id FROM requests WHERE sidechain = 0 ORDER BY ts DESC LIMIT 1", [], |r| r.get(0))?,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let prefs = tokenhog_core::prefs::Prefs::load();
+    let live = tokenhog_core::tips::Live::from_db(&conn, &sid, now);
+    let warm = live.cache_warm == Some(true);
+    let Some(plan) = trim::plan(&conn, &sid, warm, now, &prefs) else {
+        anyhow::bail!("no main-thread requests for {sid}");
+    };
+    let last: Option<String> = conn
+        .query_row("SELECT MAX(ts) FROM requests WHERE session_id = ?1 AND sidechain = 0", [&sid], |r| r.get(0))
+        .ok();
+    let idle = last.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| now - t.timestamp()).unwrap_or(0);
+    let ttl = if plan.cache_1h { 3600 } else { 300 };
+    let back = warm.then(|| trim::comeback(&conn, idle, (ttl - idle).max(0), now)).flatten();
+    if json {
+        let mut v = serde_json::to_value(&plan)?;
+        v["cache_warm"] = warm.into();
+        v["idle_s"] = idle.into();
+        v["comeback"] = back.map(|(late, never)| serde_json::json!({"late": late, "never": never})).unwrap_or(Value::Null);
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let k = |t: f64| format!("{:.0}k", t / 1000.0);
+    println!("session {}  ·  {}  ·  context {}  ·  cache {} ({} TTL, idle {}m)", &sid[..8.min(sid.len())], plan.model, k(plan.ctx),
+             if warm { "warm" } else { "cold" }, if plan.cache_1h { "1h" } else { "5m" }, idle / 60);
+    match plan.forecast.more_requests {
+        Some(m) if plan.forecast.from_history => println!("forecast: {} requests so far; sessions that got this far made ~{m:.0} more (median of {}; savings counted over at most {:.0})",
+                            plan.forecast.requests, plan.forecast.sessions, prefs.num("coldtrim.horizon_requests")),
+        Some(_) => println!("forecast: {} requests so far, longer than almost all past sessions; assuming it keeps going", plan.forecast.requests),
+        None => println!("forecast: {} requests so far; too few past sessions this long to say how many more", plan.forecast.requests),
+    }
+    if let Some((late, never)) = back {
+        println!("comeback: after a break like this, {:.0}% come back after the cache expired, {:.0}% don't come back", late * 100.0, never * 100.0);
+    }
+    println!("\nstale: {} of {} ({:.0}%)", k(plan.stale), k(plan.ctx), plan.stale / plan.ctx.max(1.0) * 100.0);
+    let mut items = plan.items.clone();
+    items.sort_by(|a, b| b.tokens.total_cmp(&a.tokens));
+    for i in items.iter().take(12) {
+        let what = format!("{} {}", i.tool, i.target.as_deref().map(|t| t.rsplit('/').next().unwrap_or(t)).unwrap_or(""));
+        println!("  {:>6}  {:<11} {:<40} {} after it", k(i.tokens), format!("{:?}", i.why).to_lowercase(), what.chars().take(40).collect::<String>(), k(i.after));
+    }
+    if items.len() > 12 {
+        println!("  … and {} more", items.len() - 12);
+    }
+    println!();
+    if let Some(t) = &plan.tail {
+        println!("now (warm): /rewind › {} message(s) back › Summarize from here", t.back);
+        println!("  the last {} hold {} ({} stale); ≈${:.2} now, pays back after ~{:.0} requests, saves ≈${:.2} over the forecast",
+                 t.back, k(t.tokens), k(t.stale), t.cost_usd, t.breakeven, t.saving_usd);
+    } else if warm {
+        println!("now (warm): nothing near the end worth cutting; stale outputs earlier on cost more to remove than they save while the cache is warm");
+    }
+    let more = plan.forecast.more_requests.map(|m| m.min(prefs.num("coldtrim.horizon_requests")));
+    let pays = more.is_none_or(|m| trim::cold_compact_pays(plan.ctx, &plan.model, plan.cache_1h, m, &prefs));
+    println!("{}: {}", if warm { "when the cache goes cold" } else { "now (cold)" },
+             if pays { plan.compact_cmd(false) } else { "compacting won't pay back over the forecast; a new topic? /clear".into() });
+    Ok(())
+}
+
 fn filter_hook() {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -785,6 +858,7 @@ fn main() {
         Cmd::Alerts { state } => alerts(state.as_deref()),
         Cmd::Track { which, days } => actions::track(&which, days),
         Cmd::Trend { weeks } => actions::trend(weeks),
+        Cmd::Trim { session, json } => trim(session.as_deref(), json),
         Cmd::Config { key, value, reset, json } => config_cmd(key.as_deref(), value.as_deref(), reset, json),
         Cmd::Hide { id, show } => tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, !show)
             .map(|_| println!("{} {id}", if show { "showing" } else { "hiding" })),

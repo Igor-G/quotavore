@@ -614,6 +614,29 @@ The test wrote a copy of the session transcript under a new id with chosen tool 
   - It dropped 52k of 57k tool-output tokens and flagged a dead-end stretch where these rules found nothing.
   - Too slow for the prompt hook. Run it ahead of time (idle near expiry, or cold), cache the answer, and keep these rules as the floor.
 
+### Smart trim (`smarttrim.rs`, built 2026-12-03)
+
+Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced in the app.
+- **Digest:** the transcript after the last `compact_boundary`, main thread only. It has one line per prompt, per remark of Claude's (90 characters) and per tool output.
+  - Candidates are numbered. A candidate is a fetchable tool's output (Read, Grep, Glob, Bash, Web*, MCP) of at least 400 tokens, from before the last two prompts. It carries a `superseded` flag (same file re-read or edited later, same command re-run).
+  - Other big outputs are listed as "kept".
+- **Picker:** `claude -p --model haiku --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json`, with the digest on stdin. Running with no settings means no hooks fire. It times out after 3 minutes.
+  - The reply is parsed for `drop[n, why]`, `dead_ends`, `compact` and `compact_short`. Only numbered candidates can be dropped, each once.
+  - The picks are saved to `smarttrim/<id>.json` and stay valid until the session sends another request. Each call is logged to `smarttrim.jsonl` (cost, tokens, ms, picks).
+- **When:**
+  - The agent's minute sweep makes one call at a time, for the biggest conversation of at least `smarttrim.min_tokens` (100k) whose cache expires within 10 minutes or has expired (last request within 2 days), with no compaction since and no current picks.
+  - At most `smarttrim.max_per_day` (30) calls in 24 hours. A failed call waits 6 hours.
+  - `tokenhog trim --smart` asks on demand, whether the setting is on or off.
+- **Use:**
+  - Picked outputs join the plan as `picked` (with Haiku's reason). Its `compact` and `compact_short` replace the rule-based `/compact` wording.
+  - The gate adds "or keep the conversation word for word without N stale tool outputs: `! tokenhog trim --fork`, then /resume" when 10k+ tokens are picked.
+- **Fork (`tokenhog trim --fork`):** writes a copy next to the original under a new id, using the smart picks, or else the rule-based stale outputs. Each is re-checked against the candidates.
+  - The copy drops `NOT_COPIED` lines: titles, the remote bridge, frame links, artifact monitors, the cost total, and `api-request*` records.
+  - It rewrites `sessionId` and every uuid field (the chain stays intact) and replaces each picked `tool_result` with a stub. The stub names the output, its size and why, plus the stash path `trimmed/<new>/<tool_use_id>.json`.
+  - Its `toolUseResult` is replaced, and it gets a "✂ <title>" `custom-title`. `file-history/<id>` is copied, and the file is written via a temp file and rename.
+- **Checked end to end (2.1.335):** a three-turn Haiku session was picked ($0.0003), forked and resumed. Claude said the output was gone and re-ran the command; the resume read 38k from the cache and wrote 9k.
+- **On one real 350k session:** 17 picks with reasons, 2 dead ends and a specific `/compact` line, for $0.0026 in 11 s. It picked only 14k, because most of that context was conversation and system prompt rather than tool output.
+
 ## Install and releases (built, 2026-12-02)
 
 - **Release workflow** (`.github/workflows/release.yml`, on a `v*` tag; run by hand to build without

@@ -93,6 +93,14 @@ pub const ALL: &[Pref] = &[
            help: "How big a compaction summary is, for the estimates.", def: n(20_000.0, 2_000.0, 100_000.0, "tokens") },
     Pref { key: "coldtrim.horizon_requests", section: "Cold cache", label: "Count savings over the next",
            help: "Later requests the smaller context is counted for (fewer is more conservative).", def: n(50.0, 5.0, 1_000.0, "requests") },
+    // ---- smart trim
+    Pref { key: "smarttrim.enabled", section: "Smart trim", label: "Let Haiku pick what to trim",
+           help: "When a big conversation's cache is about to expire (or has), Claude Haiku reads a short digest of it (your prompts, Claude's remarks, each big tool output's command or file and first line) through your own Claude Code, and picks the outputs safe to drop. About $0.002 a time. The picks word the /compact suggestion and drive tokenhog trim --fork.",
+           def: Def::Bool(false) },
+    Pref { key: "smarttrim.min_tokens", section: "Smart trim", label: "Pick for conversations from",
+           help: "Context size from which a conversation gets a smart trim pick.", def: n(100_000.0, 30_000.0, 1_000_000.0, "tokens") },
+    Pref { key: "smarttrim.max_per_day", section: "Smart trim", label: "At most",
+           help: "Picker calls in any 24 hours.", def: n(30.0, 1.0, 500.0, "calls a day") },
     // ---- status line tips
     Pref { key: "tips.enabled", section: "Status line tips", label: "Show tips in the status line",
            help: "One tip under the meter when something in the session is worth acting on.", def: Def::Bool(true) },

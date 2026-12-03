@@ -61,10 +61,13 @@ pub enum Why {
     Log,
     Failed,
     Image,
+    /// picked by smart trim (Haiku), with its reason
+    Picked,
 }
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Item {
+    pub id: String,
     pub ts: String,
     pub tool: String,
     pub target: Option<String>,
@@ -72,6 +75,7 @@ pub struct Item {
     pub why: Why,
     /// context that came after it (tokens): what a cut here re-writes while the cache is warm
     pub after: f64,
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -115,6 +119,8 @@ pub struct Plan {
     /// the same in a few words, for the status line
     pub hint_short: Option<String>,
     pub forecast: Forecast,
+    /// smart trim's picks, when current
+    pub smart: Option<crate::smarttrim::Picks>,
 }
 
 impl Plan {
@@ -151,19 +157,19 @@ fn segment(conn: &Connection, sid: &str) -> rusqlite::Result<(Vec<Req>, String)>
     Ok((reqs, since))
 }
 
-/// Stale outputs still in context, oldest first.
-pub fn items(conn: &Connection, sid: &str) -> rusqlite::Result<(Vec<Item>, Vec<(String, f64)>)> {
+/// Stale outputs still in context, oldest first. `picked`: tool_use id → reason, from smart trim.
+pub fn items(conn: &Connection, sid: &str, picked: &HashMap<String, String>) -> rusqlite::Result<(Vec<Item>, Vec<(String, f64)>)> {
     let (reqs, since) = segment(conn, sid)?;
     let Some(now_ctx) = reqs.last().map(|r| r.ctx) else { return Ok((Vec::new(), Vec::new())) };
     let mut q = conn.prepare(
-        "SELECT o.ts, c.tool, c.target,
+        "SELECT o.ts, c.tool, c.target, o.tool_use_id,
                 CASE WHEN f.after IS NOT NULL AND f.after < o.bytes THEN f.after ELSE o.bytes END,
                 COALESCE(o.images, 0), COALESCE(o.is_error, 0), CASE WHEN f.after IS NULL THEN COALESCE(o.trim, 0) ELSE 0 END
          FROM tool_outputs o JOIN tool_calls c USING (tool_use_id) LEFT JOIN filter_events f USING (tool_use_id)
          WHERE c.session_id = ?1 AND c.agent_id IS NULL AND o.ts > ?2 ORDER BY o.ts")?;
-    type Row = (String, String, Option<String>, i64, i64, i64, i64);
+    type Row = (String, String, Option<String>, String, i64, i64, i64, i64);
     let rows: Vec<Row> = q
-        .query_map([sid, since.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .query_map([sid, since.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
         .collect::<Result<_, _>>()?;
 
     // the newest read/write of each file and run of each command
@@ -184,7 +190,7 @@ pub fn items(conn: &Connection, sid: &str) -> rusqlite::Result<(Vec<Item>, Vec<(
     // the last request (its prompt) holds everything produced before it
     let last_ts = reqs.last().map(|r| r.ts.as_str()).unwrap_or("");
     let mut out = Vec::new();
-    for (i, (ts, tool, target, bytes, images, err, trim)) in rows.iter().enumerate() {
+    for (i, (ts, tool, target, id, bytes, images, err, trim)) in rows.iter().enumerate() {
         // context up to and including this output: the first request after it
         let Some(p) = reqs.iter().find(|r| r.ts.as_str() > ts.as_str()) else { continue };
         let t = target.as_deref();
@@ -194,7 +200,9 @@ pub fn items(conn: &Connection, sid: &str) -> rusqlite::Result<(Vec<Item>, Vec<(
             "Bash" => t.and_then(|t| last_cmd.get(t)).is_some_and(|&j| j > i),
             _ => false,
         };
-        let (why, tokens) = if replaced {
+        let (why, tokens) = if picked.contains_key(id) {
+            (Why::Picked, full)
+        } else if replaced {
             (Why::Superseded, full)
         } else if *images > 0 && p.ts.as_str() < last_ts {
             (Why::Image, full)
@@ -206,7 +214,10 @@ pub fn items(conn: &Connection, sid: &str) -> rusqlite::Result<(Vec<Item>, Vec<(
             continue;
         };
         if tokens >= MIN_ITEM_TOKENS {
-            out.push(Item { ts: ts.clone(), tool: tool.clone(), target: target.clone(), tokens, why, after: (now_ctx - p.ctx).max(0.0) });
+            out.push(Item {
+                id: id.clone(), ts: ts.clone(), tool: tool.clone(), target: target.clone(), tokens, why,
+                after: (now_ctx - p.ctx).max(0.0), reason: picked.get(id).cloned(),
+            });
         }
     }
     Ok((out, reqs.into_iter().map(|r| (r.ts, r.ctx)).collect()))
@@ -305,6 +316,7 @@ fn hints(items: &[Item]) -> (Option<String>, Option<String>) {
             }
             (Why::Failed, _) => *kinds.entry("failed attempts").or_default() += i.tokens,
             (Why::Image, _) => *kinds.entry("old screenshots").or_default() += i.tokens,
+            (Why::Picked, _) => *kinds.entry("finished work").or_default() += i.tokens,
             _ => {}
         }
     }
@@ -385,14 +397,21 @@ pub fn plan(conn: &Connection, sid: &str, warm: bool, now: i64, p: &Prefs) -> Op
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()?;
-    let (items, reqs) = items(conn, sid).ok()?;
+    let smart = crate::smarttrim::load(conn, sid);
+    let picked: HashMap<String, String> = smart.iter().flat_map(|p| p.drop.iter().map(|d| (d.id.clone(), d.why.clone()))).collect();
+    let (items, reqs) = items(conn, sid, &picked).ok()?;
     let ctx = reqs.last().map(|r| r.1)?;
     let stale: f64 = items.iter().map(|i| i.tokens).sum::<f64>().max(0.0);
     let forecast = forecast(conn, sid, now);
     let more = forecast.more_requests.map(|m| m.min(p.num("coldtrim.horizon_requests")));
     let tail = more.filter(|_| warm).and_then(|m| tail(conn, sid, &items, &reqs, &model, cache_1h, m, p));
-    let (hint, hint_short) = if stale >= 20_000.0 || stale >= 0.1 * ctx { hints(&items) } else { (None, None) };
-    Some(Plan { session_id: sid.to_owned(), model, ctx, cache_1h, stale, items, tail, hint, hint_short, forecast })
+    let (mut hint, mut hint_short) = if stale >= 20_000.0 || stale >= 0.1 * ctx { hints(&items) } else { (None, None) };
+    // smart trim read the conversation itself: its words win
+    if let Some(sm) = smart.as_ref().filter(|s| !s.drop.is_empty()) {
+        hint = sm.compact.clone().or(hint);
+        hint_short = sm.compact_short.clone().or(hint_short);
+    }
+    Some(Plan { session_id: sid.to_owned(), model, ctx, cache_1h, stale, items, tail, hint, hint_short, forecast, smart })
 }
 
 /// Does compacting on an expired cache pay, over `more` later requests? Sending as is re-writes
@@ -477,7 +496,7 @@ mod tests {
     fn stale_outputs_and_where_they_sit() {
         let c = db();
         session(&c);
-        let (items, reqs) = items(&c, "s").unwrap();
+        let (items, reqs) = items(&c, "s", &HashMap::new()).unwrap();
         assert_eq!(reqs.last().unwrap().1, 151_000.0);
         let sup: Vec<_> = items.iter().filter(|i| i.why == Why::Superseded).collect();
         // the first read of app.rs and the first three cargo test runs were replaced
@@ -498,7 +517,7 @@ mod tests {
         session(&c);
         // Claude Code cleared old tool results: context fell from 151k to 60k
         req(&c, "s", "z", "2026-12-01T10:20:00.000Z", 60_000);
-        let (items, reqs) = items(&c, "s").unwrap();
+        let (items, reqs) = items(&c, "s", &HashMap::new()).unwrap();
         assert!(items.is_empty() && reqs.len() == 1);
     }
 
@@ -507,7 +526,7 @@ mod tests {
         let c = db();
         session(&c);
         let p = Prefs::default();
-        let (items, reqs) = items(&c, "s").unwrap();
+        let (items, reqs) = items(&c, "s", &HashMap::new()).unwrap();
         // the debugging loop started at your 1st message back; 101k after it, 90k+ stale
         let t = tail(&c, "s", &items, &reqs, "claude-opus-5-5", true, 50.0, &p).expect("worth it over 50 requests");
         assert_eq!(t.back, 1);

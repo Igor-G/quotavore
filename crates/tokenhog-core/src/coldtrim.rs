@@ -208,7 +208,14 @@ pub fn hook(input: &str, p: &Prefs, conn: Option<&Connection>, home: &Path, now:
     }
     let hint = plan.as_ref().and_then(|pl| Some((pl.hint.as_deref()?, pl.hint_short.as_deref()?)));
     let pct = crate::guard::point_price().filter(|x| *x > 0.0).map(|x| 1.0 / x);
-    let (short, long) = message(&c, p, pct, hint);
+    let (short, mut long) = message(&c, p, pct, hint);
+    // smart trim's picks: a copy without the stale outputs keeps everything else word for word
+    if let Some(sm) = plan.as_ref().and_then(|pl| pl.smart.as_ref()).filter(|sm| sm.tokens() >= 10_000.0) {
+        long.push_str(&format!(
+            "\n\nOr keep the conversation word for word without {} stale tool outputs (≈{:.0}k tokens fewer, no summary): \
+             run `! tokenhog trim --fork`, then /resume and pick the ✂ copy.",
+            sm.drop.len(), sm.tokens() / 1000.0));
+    }
     let pr = price_for(&c.model);
     let rewrite = c.ctx * pr.input * if c.ttl_1h { pricing::CACHE_WRITE_1H } else { pricing::CACHE_WRITE_5M } / 1e6;
     let ev = |action: &str| Event { ts: iso(now), session_id: sid.to_owned(), action: action.into(), ctx: c.ctx, rewrite_usd: rewrite };

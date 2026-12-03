@@ -435,7 +435,7 @@ function renderFixes(s) {
 }
 
 // ---- tracking ---------------------------------------------------------------------
-const ADOPT = { in_effect: ["In effect", "good"], not_working: ["Not in effect", "crit"], waiting: ["Waiting", "warn"], habit: ["Tracking", ""] };
+const ADOPT = { in_effect: ["In effect", "good"], not_working: ["Not in effect", "crit"], waiting: ["Not used yet", "dim"], habit: ["Tracking", ""] };
 
 // One bar per day: the metric's share of that day's spend; after the change in accent.
 function spark(points) {
@@ -475,11 +475,21 @@ function trackedRow(a) {
   if (ad.state === "not_working" || ad.state === "waiting") { state_ = alabel; cls = acls; }
   const guards = (t.guardrails || []).filter((g) => Math.abs(g.change) >= 0.1);
   const g = guards.length ? `<ul class="guards">${guards.map((x) => `<li class="${x.worse ? "warn" : ""}">${esc(x.label)} ${x.change > 0 ? "+" : ""}${Math.round(x.change * 100)}%</li>`).join("")}</ul>` : "";
-  const meta = `since ${esc(new Date(a.applied_at).toLocaleDateString([], { day: "numeric", month: "short" }))}${a.auto ? " · applied by itself" : ""}`;
+  // why a change in place isn't showing yet, on the row itself rather than only when opened
+  let why = "";
+  if (ad.state === "waiting") {
+    const ns = ad.new_session_share;
+    why = ns == null ? " · no Claude Code use since"
+      : ns < 0.5 ? " · open sessions keep the old settings; new ones use it"
+      : " · " + (ad.detail || "").split(";")[0];
+  }
+  // the open-sessions part is already on the row
+  const adetail = (ad.detail || "").split("; ").filter((x) => !(why && /sessions opened before the change/.test(x)) && !(why && why.endsWith(x))).join("; ");
+  const meta = `since ${esc(new Date(a.applied_at).toLocaleDateString([], { day: "numeric", month: "short" }))}${a.auto ? " · applied by itself" : ""}${esc(why)}`;
   return `<div class="use ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
     <div class="head"><span class="title">${esc(plainTitle(a.title))}</span><span class="state status ${cls}">${esc(state_)}</span></div>
     <div class="meta">${meta}</div>
-    <div class="detail">${ad.detail ? `<p>${esc(ad.detail)}</p>` : ""}${spark(t.series || [])}${res}${g}
+    <div class="detail">${adetail ? `<p>${esc(adetail)}</p>` : ""}${spark(t.series || [])}${res}${g}
       <div class="acts"><button class="btn" data-undo="${esc(a.id)}">${habit ? "Stop tracking" : "Undo"}</button></div></div></div>`;
 }
 
@@ -521,7 +531,7 @@ function renderSettings() {
     else if (p.kind === "num") ctl = `<span class="numin"><input type="number" data-prefnum="${esc(p.key)}" value="${p.value}" min="${p.min}" max="${p.max}" step="any" aria-label="${esc(p.label)}"><small>${esc(p.unit)}</small></span>`;
     else if (p.kind === "choice") ctl = `<select data-prefchoice="${esc(p.key)}" aria-label="${esc(p.label)}">${p.options.map((o) => `<option ${o === p.value ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
     else ctl = (p.value || []).length ? `<span class="chips">${p.value.map((v) => `<button class="chip x" data-unhide="${esc(v)}" title="Show again">${esc(v)} ×</button>`).join("")}</span>` : `<span class="note">none</span>`;
-    h += `<div class="toggle pref"><div class="txt">${esc(p.label)} ${reset}<small>${esc(p.help)}</small></div>${ctl}</div>`;
+    h += `<div class="pref"><div class="txt">${esc(p.label)} ${reset}</div>${ctl}<small>${esc(p.help)}</small></div>`;
   }
   return h + `</div>`;
 }
@@ -857,7 +867,7 @@ document.addEventListener("click", async (e) => {
   if (d.apply) {
     return act(async () => {
       const r = await invoke("apply", { id: d.apply });
-      toast(r.action ? "Applied. New Claude Code sessions use it." : "Already in place.");
+      toast(r.action ? "Applied. Sessions already open keep the old settings; new ones use it. It's under Applied." : "Already in place.");
     });
   }
   if (d.undo) {

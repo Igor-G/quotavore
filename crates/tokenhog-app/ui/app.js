@@ -17,7 +17,8 @@ const ORIGINS = [
   ["headless", "Headless (-p / SDK)", "--s6"],
 ];
 
-const state = { tab: "now", focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
+// tab: now | limit | fixes, or a page under Settings: settings | machines | advanced
+const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
   pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, known: [], joined: null, busy: false, log: [], result: null, error: null } };
 
@@ -68,51 +69,73 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
 }
 
+// A reset or other moment, short: the time today, the weekday within the week, else the date.
+function short(epoch, now) {
+  const d = new Date(epoch * 1000);
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === new Date(now * 1000).toDateString()) return t;
+  if (Math.abs(epoch - now) < 6.5 * 86400) return d.toLocaleDateString([], { weekday: "short" }) + " " + t;
+  return d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + t;
+}
+
+// Remembered per viewer: a closed warning stays closed until a different one comes.
+const store = {
+  get(k) { try { return localStorage.getItem("tokenhog." + k); } catch (e) { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem("tokenhog." + k) : localStorage.setItem("tokenhog." + k, v); } catch (e) { /* private mode */ } },
+};
+
 // ---- meters -----------------------------------------------------------------------
+// Each limit says one thing in words: when it runs out, or where it lands, and when it resets.
+// The finer numbers (what 1% is worth, the share from outside Claude Code) live in Usage.
 function renderMeters(s) {
-  const names = { "5h": "5-hour window", week: "Week" };
+  const names = { "5h": "5-hour limit", week: "Weekly limit" };
   const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
+  const stale = s.meter_age_s != null && s.meter_age_s > 1800 ? ` · reading from ${ago(s.meter_age_s)}` : "";
   $("#meters").innerHTML = ["5h", "week"].map((k) => {
     const m = by[k];
     if (!m) {
-      return `<div class="meter"><div class="row"><span class="name">${names[k]}</span><span class="pct">–</span></div>
-        <div class="bar"></div><div class="sub">No reading yet. Send any message in Claude Code.</div></div>`;
+      return `<div class="meter"><span class="name">${names[k]}</span><span class="pct">–</span>
+        <div class="bar"></div><span class="line">No reading yet</span><span class="sub">Send a message in Claude Code</span></div>`;
     }
-    const lvl = m.pct >= 85 ? "crit" : m.pct >= 60 ? "warn" : "";
-    let pace = "";
-    if (m.limit_at) {
-      pace = `<span class="status crit">▲ Hits the limit ~${clock(m.limit_at)} at this pace</span>`;
-    } else if (m.projected_pct != null) {
-      const p = Math.min(m.projected_pct, 999);
-      const cls = p >= 90 ? "warn" : "good";
-      pace = `<span class="status ${cls}" title="Where this window ends if you keep going at today's mix of your recent and overall pace">${p >= 90 ? "▲" : "●"} On pace for ~${Math.round(p)}%</span>`;
-    }
-    const tip = m.calibrated ? "List-price value of 1%, learned from your past windows." : "Tracked list-price spend in this window ÷ meter. A lower bound: chat and unpaired machines also move the meter.";
-    const outside = m.untracked_pct >= 1 ? `<span class="sep">·</span><span title="claude.ai chat, the desktop and mobile apps, machines not paired">≈${Math.round(m.untracked_pct)}% outside Claude Code</span>` : "";
-    const worth = m.usd_per_pct ? `<span class="sep">·</span><span title="${tip}">1% ≈ ${money(m.usd_per_pct)}</span>${outside}` : "";
-    const proj = m.projected_pct != null && !m.limit_at ? `<div class="proj" style="left:calc(${Math.min(m.projected_pct, 100)}% - 1px)" title="Projected at reset"></div>` : "";
-    return `<div class="meter">
-      <div class="row"><span class="name">${names[k]}</span><span class="resets">resets ${when(m.resets_at, s.now)} · in ${dur(m.resets_at - s.now)}</span>
-        <span class="pct">${Math.round(m.pct)}%</span></div>
+    const p = m.projected_pct != null ? Math.min(m.projected_pct, 999) : null;
+    // the bar's colour agrees with its words: where it is heading, not only where it is
+    const lvl = m.limit_at || m.pct >= 85 ? "crit" : m.pct >= 60 || (p != null && p >= 90) ? "warn" : "";
+    let line = "";
+    if (m.limit_at) line = `<span class="status crit">Runs out ~${clock(m.limit_at)}</span>`;
+    else if (p != null && p >= 90) line = `<span class="status warn">On pace for ${Math.round(p)}%</span>`;
+    else if (p != null) line = `On pace for ${Math.round(p)}%`;
+    const resets = `resets ${short(m.resets_at, s.now)}`;
+    const detail = [`resets in ${dur(m.resets_at - s.now)}`, m.usd_per_pct ? `1% ≈ ${money(m.usd_per_pct)} at list price` : "",
+      m.untracked_pct >= 1 ? `≈${Math.round(m.untracked_pct)}% from outside Claude Code` : ""].filter(Boolean).join(" · ");
+    const proj = p != null && !m.limit_at ? `<div class="proj" style="left:calc(${Math.min(p, 100)}% - 1px)"></div>` : "";
+    return `<div class="meter" title="${esc(detail)}">
+      <span class="name">${names[k]}</span><span class="pct">${Math.round(m.pct)}<small>%</small></span>
       <div class="bar" role="meter" aria-valuenow="${m.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${names[k]}"><div class="fill ${lvl}" style="width:${Math.min(m.pct, 100)}%"></div>${proj}</div>
-      <div class="sub">${pace}${pace ? worth : worth.replace(/^<span class="sep">·<\/span>/, "")}</div></div>`;
+      <span class="line">${line}</span><span class="sub">${resets}${stale}</span></div>`;
   }).join("");
 }
 
 function renderBanner(s) {
   let b = "";
   if (!s.agent_running) {
-    b = `<div class="banner"><b>Not collecting.</b> The tokenhog agent isn't running. It reads Claude Code's local files and starts at login.
-      <div class="acts"><button class="btn primary" data-setup="agent">Start the agent</button></div></div>`;
+    b = `<div class="banner"><div class="txt"><b>Not collecting.</b> The background agent isn't running. It reads Claude Code's files and starts at login.</div>
+      <button class="btn primary" data-setup="agent">Start</button></div>`;
   } else if (!s.statusline_installed && !(s.meter || []).length) {
-    b = `<div class="banner"><b>No plan meter yet.</b> Tokenhog reads your limits from Claude Code's status line. Your settings file is backed up first, and a status line you already have keeps working.
-      <div class="acts"><button class="btn primary" data-setup="statusline">Set up</button></div></div>`;
-  } else if (s.alert) {
-    // the limit guard: what runs out, when, what is burning it, and what to do
+    b = `<div class="banner"><div class="txt"><b>No plan meter yet.</b> Tokenhog reads your limits from Claude Code's status line. Your settings are backed up first.</div>
+      <button class="btn primary" data-setup="statusline">Set up</button></div>`;
+  } else if (s.alert && store.get("alert.closed") !== s.alert.id) {
+    // The meter already says when it runs out. The warning adds who is using it and what to
+    // do, folded to one line until opened, and it can be closed.
     const a = s.alert, c = (a.culprits || [])[0];
     const live = c && s.live.some((l) => l.session_id === c.session_id);
-    b = `<div class="banner guard ${a.level === "pace" ? "warn" : "crit"}" role="alert"><b>▲ ${esc(a.title)}</b><span>${esc(a.body)}</span>
-      <div class="acts">${live ? `<button class="btn" data-showsess="${esc(c.session_id)}">Show ${esc(c.label)}</button>` : ""}${a.fix ? `<button class="btn" data-gofix="${esc(a.fix)}">See the fix</button>` : ""}<button class="btn" data-win-show="${esc(a.window)}">Who used it</button></div></div>`;
+    const head = c && c.share >= 0.4 ? `<b>${esc(c.label)}</b> is using most of it` : `<b>${esc(a.title)}</b>`;
+    const open = state.alertOpen;
+    b = `<div class="banner guard ${a.level === "pace" ? "warn" : "crit"}${open ? " open" : ""}" role="alert">
+      <div class="head"><span class="pip"></span><button class="txt" data-alertfold aria-expanded="${open}">${head}</button>
+        <button class="icon-btn" data-alertfold aria-label="${open ? "Fold" : "More"}"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="${open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="icon-btn" data-alertclose aria-label="Close"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>
+      ${open ? `<div class="body">${esc(a.title)}. ${esc(a.body)}</div>
+      <div class="acts">${live ? `<button class="btn" data-showsess="${esc(c.session_id)}">Show ${esc(c.label)}</button>` : ""}${a.fix ? `<button class="btn" data-gofix="${esc(a.fix)}">See the fix</button>` : ""}<button class="btn" data-win-show="${esc(a.window)}">Who used it</button></div>` : ""}</div>`;
   }
   $("#banner").innerHTML = b;
 }
@@ -154,10 +177,12 @@ function tipsBlock(tips) {
   }).join("");
 }
 
-function sessionDetail(sid, i, project, machine, now, extra = "") {
+function sessionDetail(sid, i, project, machine, now, extra = "", label = "") {
   const facts = [i.started ? "started " + since(i.started, now) : "", i.prompts ? i.prompts + (i.prompts === 1 ? " prompt" : " prompts") : "",
     i.subagents ? i.subagents + (i.subagents === 1 ? " subagent" : " subagents") + " working" : ""].filter(Boolean).join(" · ");
+  const about = subtitle(label, i);
   return `<div class="detail">${extra}${tipsBlock(i.tips)}
+    ${about ? `<div class="label">About</div><div class="prompt">${kindBadge(i)}${esc(about)}</div>` : ""}
     ${i.context ? `<div class="label">Working on</div><div class="prompt">${esc(i.context)}</div>` : ""}
     ${i.prompt ? `<div class="label">Last prompt</div><div class="prompt">${esc(i.prompt)}</div>` : ""}
     ${i.recent && i.recent.length ? `<div class="label">Recent steps</div><div class="steps">${i.recent.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : ""}
@@ -167,33 +192,38 @@ function sessionDetail(sid, i, project, machine, now, extra = "") {
   </div>`;
 }
 
+// A session's own soft colour, the same everywhere it shows: hues that don't read as a state.
+const HUES = [212, 262, 330, 190, 290, 28, 168, 236];
+function hue(name) {
+  let h = 0;
+  for (const ch of String(name || "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return HUES[h % HUES.length];
+}
+const initial = (name) => (String(name || "?").match(/[\p{L}\p{N}]/u) || ["?"])[0];
+
+// Two lines per session: its name and cost, then what it is doing. The rest opens in place.
 function liveItem(l, s) {
   const i = l.info || {};
   const elsewhere = s.machines.length > 1 || !s.machines.some((m) => m.this && m.name === l.machine);
-  const f = folder(l.project);
-  // the time first: it's what tells these apart, and the end of the line is what gets cut
-  const meta = [l.status === "busy" ? "working" : ago(l.last_activity_s), model(l.model), f && f !== l.label ? f : "",
-    i.branch && !["main", "master"].includes(i.branch) ? i.branch : "", elsewhere ? l.machine : "",
-    l.entrypoint && l.entrypoint !== "cli" ? l.entrypoint : ""].filter(Boolean).join(" · ");
-  // busy: the step it is on; otherwise what it was last asked
-  const doing = l.status === "busy" && i.recent && i.recent.length
-    ? `<span class="doing">→ ${esc(i.recent[0])}${i.subagents ? ` · ${i.subagents} subagent${i.subagents > 1 ? "s" : ""}` : ""}</span>`
-    : i.context || i.prompt ? `<span class="doing q">${esc(i.context || i.prompt)}</span>` : "";
-  const right = l.burn_usd_h >= 0.01
-    ? `${money(l.burn_usd_h)}/h<small>${l.pts_5h != null ? pts(l.pts_5h) + " pts" : money(l.usd_5h)} this window</small>`
-    : l.usd_5h > 0 ? `${l.pts_5h != null ? pts(l.pts_5h) + " pts" : money(l.usd_5h)}<small>this window</small>` : "";
+  const busy = l.status === "busy";
+  const doing = busy && i.recent && i.recent.length ? i.recent[0] + (i.subagents ? ` · ${i.subagents} subagent${i.subagents > 1 ? "s" : ""}` : "")
+    : busy ? "working" : ago(l.last_activity_s);
+  const meta = [doing, model(l.model), elsewhere ? l.machine : ""].filter(Boolean).join(" · ");
+  const badge = i.kind && i.kind !== "terminal" ? kindBadge(i) : "";
+  const right = l.burn_usd_h >= 0.01 ? `${money(l.burn_usd_h)}<small>/h</small>` : l.usd_5h > 0 ? (l.pts_5h != null ? pts(l.pts_5h) + "%" : money(l.usd_5h)) : "";
   const key = "live:" + l.session_id;
-  const top = (l.tips || [])[0];
-  // a session untouched for a day has no cache to lose and nothing running: no nudges
-  const stale = (l.last_activity_s ?? 0) >= 86400 && l.status !== "busy";
-  const tipLine = top && top.usd >= 5 && !stale ? `<span class="tipline">▸ ${esc(top.text)}</span>` : "";
-  const sub = subtitle(l.label, i);
+  // a session untouched for a day has no cache to lose and nothing running: no nudges.
+  // The limit tip is the warning above, so it isn't repeated under every session.
+  const stale = (l.last_activity_s ?? 0) >= 86400 && !busy;
+  const tips = stale ? [] : (l.tips || []).filter((t) => t.id !== "limit");
+  const top = tips[0];
+  const tipLine = top && top.usd >= 5 ? `<div class="tipline">${esc(top.text)}</div>` : "";
+  const spent = l.usd_5h > 0 ? `<div class="facts">${l.pts_5h != null ? pts(l.pts_5h) + "% of the 5-hour limit · " : ""}${money(l.usd_5h)} this window</div>` : "";
   return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
-    <div class="row"><span class="dot ${esc(l.status)}"></span>
-      <div class="body"><div class="title">${esc(l.label)}</div>
-        ${sub ? `<div class="sub" title="${esc(sub)}">${kindBadge(i)}${esc(sub)}</div><div class="meta">${esc(meta)}</div>` : `<div class="meta">${kindBadge(i)}${esc(meta)}</div>`}${doing}${tipLine}</div>
+    <div class="row"><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
+      <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${badge}${esc(meta)}</div>${tipLine}</div>
       <div class="right">${right}</div></div>
-    ${sessionDetail(l.session_id, { ...i, tips: stale ? [] : l.tips }, l.project, elsewhere ? l.machine : "", s.now)}</div>`;
+    ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent, l.label)}</div>`;
 }
 
 function renderNow(s) {
@@ -204,45 +234,34 @@ function renderNow(s) {
   let h = savingsLine() + `<h3>Working now</h3>`;
   h += working.length ? `<div class="list">${working.map((l) => liveItem(l, s)).join("")}</div>`
     : `<div class="list"><div class="empty">Nothing running right now.</div></div>`;
-  if (idle.length) {
-    h += `<details class="more" data-k="idle"><summary>Open but idle (${idle.length})</summary><div class="list">${idle.map((l) => liveItem(l, s)).join("")}</div></details>`;
+  if (rest.length) {
+    h += `<details class="more" data-k="idle"><summary>${rest.length} more open, idle</summary>
+      ${idle.length ? `<div class="list">${idle.map((l) => liveItem(l, s)).join("")}</div>` : ""}
+      ${old.length ? `<h3>Untouched for a day or more</h3><p class="note pad">They cost nothing while they sit there.</p>
+      <div class="list">${old.map((l) => liveItem(l, s)).join("")}</div>` : ""}</details>`;
   }
-  if (old.length) {
-    h += `<details class="more" data-k="old"><summary>Open, untouched for a day or more (${old.length})</summary>
-      <p class="note pad">They cost nothing while they sit there. Close the ones you're done with to keep this list short.</p>
-      <div class="list">${old.map((l) => liveItem(l, s)).join("")}</div></details>`;
-  }
-  // spend by plan window, the unit the limits count in; rolling days only without a meter
-  const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
-  const last = ((s.history || {}).week || [])[0];
-  const row = (title, sub, usd, attrs = "") => `<div class="item${attrs ? " click" : ""}" ${attrs}><span></span><span class="title">${title}</span><span class="right">${money(usd)}</span>${sub ? `<span class="meta">${sub}</span>` : ""}</div>`;
-  let rows = "";
-  if (by["5h"]) rows += row("This 5-hour window", `since ${clock(by["5h"].starts_at)}`, by["5h"].tracked_usd, `data-goperiod="5h:now"`);
-  if (by.week) rows += row("This plan week", `since ${when(by.week.starts_at, s.now)}`, by.week.tracked_usd, `data-goperiod="week:now"`);
-  if (last) rows += row("Last plan week", `${last.pct != null ? Math.round(last.pct) + "% of the limit · " : ""}${when(last.start, s.now)} – ${when(last.end, s.now)}`, last.usd, `data-goperiod="week:${last.end}"`);
-  if (!rows) rows = row("Today", "", s.today_usd) + row("Last 7 days", "", s.week_usd);
-  h += `<h3>Spend <span class="aside">list price, not a bill</span></h3><div class="list">${rows}</div>`;
-  h += `<div class="list"><div class="toggle"><div class="txt">Warn before a limit runs out<small>A notification and a line in Claude Code's status bar, saying what is using it</small></div>
-    <button class="switch" role="switch" aria-checked="${!!s.alerts_on}" data-alerts aria-label="Warn before a limit runs out"></button></div></div>`;
   return h;
 }
 
-// One line on Now: what applied fixes give back (measured), else what open ones could save.
-function savingsLine() {
+// What there is to save: a figure and two lines, for the tile on Now and the top of Savings.
+function saveSummary() {
   const R = state.recs;
-  if (!R) return "";
-  const pct = (g) => g.pct_week != null ? `${g.pct_week < 1 ? "<1" : "≈" + Math.round(g.pct_week)}% of your weekly limit` : `≈${money(g.usd_week)}/wk`;
-  const fx = (n) => `${n} fix${n === 1 ? "" : "es"}`;
+  if (!R) return null;
   const g = R.given_back, p = R.potential;
-  let title, meta;
+  const fig = (x) => x.pct_week != null ? `${x.pct_week < 1 ? "<1" : Math.round(x.pct_week)}%` : `≈${money(x.usd_week)}`;
+  const of = (x, what) => x.pct_week != null ? `of your weekly limit ${what}` : `a week ${what}`;
   if (g && g.usd_week > 0) {
-    title = `Your fixes give back ${pct(g)}`;
-    meta = `${money(g.usd_week)}/wk, measured · ${fx(g.fixes)}` + (p ? ` · up to ${p.pct_week != null ? "≈" + Math.round(p.pct_week) + "%" : money(p.usd_week) + "/wk"} more to save` : "");
-  } else if (p) {
-    title = `Up to ${pct(p)} to save`;
-    meta = `${money(p.usd_week)}/wk at list price · estimated from ${p.fixes === 1 ? "1 fix" : p.fixes + " fixes"}, overlaps counted once`;
-  } else return "";
-  return `<div class="list"><div class="item click savings" data-tab="fixes" role="button" tabindex="0"><span></span><span class="title">${title}</span><span class="right go">Fixes ›</span><span class="meta">${meta}</span></div></div>`;
+    return { fig: fig(g), label: of(g, "given back"), meta: `${money(g.usd_week)}/wk, measured since each change` + (p ? ` · up to ${fig(p)} more to save` : "") };
+  }
+  if (p) return { fig: fig(p), label: of(p, "to save"), meta: `${p.fixes} change${p.fixes === 1 ? "" : "s"} · ≈${money(p.usd_week)}/wk at list price` };
+  return null;
+}
+
+function savingsLine() {
+  const S = saveSummary();
+  if (!S) return "";
+  return `<div class="promo" data-tab="fixes" role="button" tabindex="0"><span class="fig">${S.fig}</span>
+    <span class="txt"><b>${S.label}</b><small>${S.meta}</small></span><span class="chev">›</span></div>`;
 }
 
 // A window that already reset: "Mon 12:00 – 17:00" or "24 Nov – 1 Dec".
@@ -271,25 +290,27 @@ function limitView(s) {
 
 function renderLimit(s) {
   const w = state.window, V = limitView(s), rows = V.rows || [], m = V.m;
-  const unit = (r) => (r.pts != null ? pts(r.pts) + " pts" : Math.round(r.share * 100) + "%");
-  let h = `<h3>${V.current && m && m.pct != null ? `${Math.round(m.pct)}% used · by session` : "By session"}
-    <span class="seg"><button data-win="5h" class="${w === "5h" ? "on" : ""}">5 hours</button><button data-win="week" class="${w === "week" ? "on" : ""}">Week</button></span></h3>`;
+  // a session's share of the limit when 1% has a price, else its share of tracked spend
+  const unit = (r) => (r.pts != null ? pts(r.pts) + "%" : money(r.usd));
   // step back through windows that already reset
   const when = V.current
-    ? (m ? `This window · since ${clock(m.starts_at)}` : "Last " + (w === "5h" ? "5 hours" : "7 days"))
+    ? (m ? `Since ${short(m.starts_at, s.now)}` : "Last " + (w === "5h" ? "5 hours" : "7 days"))
     : periodLabel(w, V.start, V.end);
-  const total = V.current ? (m ? m.tracked_usd : null) : V.p.usd;
-  const pctTxt = V.current ? "" : V.p.pct != null ? `${Math.round(V.p.pct)}% · ` : "no reading · ";
-  h += `<div class="winnav">
+  const pctTxt = V.current ? "" : V.p.pct != null ? `${Math.round(V.p.pct)}%` : "no reading";
+  let h = `<div class="winnav">
     <button class="icon-btn" data-period="${V.older ? V.older.end : ""}" ${V.older ? "" : "disabled"} aria-label="Earlier window" title="Earlier window">‹</button>
-    <span class="when">${esc(when)}</span><span class="tot">${pctTxt}${total != null ? money(total) : ""}</span>
-    <button class="icon-btn" data-period="${V.newer === "now" ? "now" : V.newer ? V.newer.end : ""}" ${V.newer ? "" : "disabled"} aria-label="Later window" title="Later window">›</button></div>`;
+    <span class="when">${esc(when)}${pctTxt ? ` <span class="tot">· ${pctTxt}</span>` : ""}</span>
+    <button class="icon-btn" data-period="${V.newer === "now" ? "now" : V.newer ? V.newer.end : ""}" ${V.newer ? "" : "disabled"} aria-label="Later window" title="Later window">›</button>
+    <span class="seg"><button data-win="5h" class="${w === "5h" ? "on" : ""}">5h</button><button data-win="week" class="${w === "week" ? "on" : ""}">Week</button></span></div>`;
   if (V.rows == null) return h + `<div class="list"><div class="empty">Loading…</div></div>`;
-  h += `<div class="legend">${ORIGINS.filter(([k]) => rows.some((r) => r.origins[k] > 0)).map(([, n, c]) => `<span style="--c:var(${c})">${n}</span>`).join("")}</div>`;
+  const kinds = ORIGINS.filter(([k]) => rows.some((r) => r.origins[k] > 0));
+  if (kinds.length > 1) h += `<div class="legend">${kinds.map(([, n, c]) => `<span style="--c:var(${c})">${n}</span>`).join("")}</div>`;
   // meter points the tracked sessions don't explain: claude.ai chat, the apps, unpaired machines
   const out = m && m.untracked_pct != null && m.usd_per_pct ? m.untracked_pct : null;
   const outUsd = out != null ? out * m.usd_per_pct : 0;
   const showOut = out != null && out >= 1;
+  const total = V.current ? (m ? m.tracked_usd : null) : V.p.usd;
+  const spendLine = total != null ? `<p class="note pad">${money(total)} in this window at list price${V.current ? ` · ${money(s.today_usd)} today` : ""}. Not a bill: your plan is a flat price.</p>` : "";
   if (!rows.length && !showOut) {
     const prev = V.current && V.past[0];
     const msg = prev
@@ -303,33 +324,31 @@ function renderLimit(s) {
     const width = (r.usd / max) * 100;
     const segs = ORIGINS.filter(([k]) => r.origins[k] > 0.0001)
       .map(([k, n, c]) => `<i style="flex:${r.origins[k]};background:var(${c})" title="${n}: ${money(r.origins[k])}"></i>`).join("");
-    const detail = ORIGINS.filter(([k]) => r.origins[k] > 0.005)
+    const parts = ORIGINS.filter(([k]) => r.origins[k] > 0.005);
+    const detail = parts
       .map(([k, n, c]) => `<tr><td><span class="sw" style="--c:var(${c})"></span>${n}</td><td>${money(r.origins[k])} · ${Math.round((r.origins[k] / r.usd) * 100)}%</td></tr>`).join("");
     const open = state.open.has(r.session_id) ? "open" : "";
     const i = r.info || {};
-    const sub = subtitle(r.label, i);
-    const where = [r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
+    const where = [money(r.usd) + " at list price", r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
     return `<div class="use ${open}" data-sid="${esc(r.session_id)}">
-      <div class="head"><span class="title">${esc(r.label)}</span><span class="pts">${unit(r)}</span><span class="usd">${money(r.usd)}</span></div>
-      <div class="sub" title="${esc(sub || home(r.project))}">${kindBadge(i)}${esc(sub || folder(r.project))}</div>
+      <div class="head"><span class="title">${esc(r.label)}</span><span class="pts">${unit(r)}</span></div>
       <div class="stack" style="width:${Math.max(width, 2)}%">${segs}</div>
-      ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<table>${detail}</table><div class="facts">${esc(where)}</div>`)}</div>`;
+      ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<div class="facts">${esc(where)}</div>${parts.length > 1 ? `<table>${detail}</table>` : ""}`, r.label)}</div>`;
   }).join("");
   if (showOut) {
     h += `<div class="use out ${state.open.has("out") ? "open" : ""}" data-sid="out">
-      <div class="head"><span class="title">Outside Claude Code</span><span class="pts">≈${pts(out)} pts</span><span class="usd">≈${money(outUsd)}</span></div>
-      <div class="sub">claude.ai chat, desktop & mobile apps, machines not paired</div>
+      <div class="head"><span class="title">Outside Claude Code</span><span class="pts">≈${pts(out)}%</span></div>
       <div class="stack" style="width:${Math.max((outUsd / max) * 100, 2)}%"><i class="untracked"></i></div>
-      <div class="detail">Nothing on this Mac records that use, so it's estimated: the meter shows ${Math.round(m.pct)}%,
-        and the sessions above explain ${pts(m.pct - out)} pts of it at ${money(m.usd_per_pct)} per point. The rest happened elsewhere.
-        Pair other machines (Machines tab) to move their share into the list.</div></div>`;
+      <div class="detail">claude.ai chat, the desktop and mobile apps, and machines that aren't paired. Nothing on this Mac records that use,
+        so it's estimated: the meter shows ${Math.round(m.pct)}%, and the sessions above explain ${pts(m.pct - out)}% of it at ${money(m.usd_per_pct)} per 1%.
+        Pair other machines (Settings › Machines) to move their share into the list.</div></div>`;
   }
-  h += `</div>`;
-  h += m && m.calibrated
-    ? `<p class="note">1 pt ≈ ${money(m.usd_per_pct)} at list price, learned from your past windows.${m.pct == null ? " No meter reading for this week: points are estimated from spend." : !showOut ? " Nothing noticeable came from outside Claude Code (claude.ai chat, the apps, unpaired machines) in this window." : ""}</p>`
-    : m && m.pct == null ? `<p class="note">No plan reading for this week (it's from before Tokenhog read your limits), so sessions show their share of tracked spend.</p>`
-    : `<p class="note">Points are an upper bound: tracked spend ÷ what 1% is worth here. Chat on claude.ai and machines that aren't paired also use the limit; that share shows up here once a few windows have been seen.</p>`;
-  return h + subagentBlock() + calibrationBlock(s, w);
+  h += `</div>` + spendLine;
+  const how = m && m.calibrated
+    ? `<p class="note">1% of the limit ≈ ${money(m.usd_per_pct)} at list price, learned from your past windows.${m.pct == null ? " No meter reading for this week: shares are estimated from spend." : !showOut ? " Nothing noticeable came from outside Claude Code (claude.ai chat, the apps, unpaired machines) in this window." : ""}</p>`
+    : m && m.pct == null ? `<p class="note">No plan reading for this week (it's from before Tokenhog read your limits), so sessions show what they spent.</p>`
+    : `<p class="note">Shares are an upper bound: tracked spend ÷ what 1% is worth here. Chat on claude.ai and machines that aren't paired also use the limit; that share shows up here once a few windows have been seen.</p>`;
+  return h + `<details class="more" data-k="how"><summary>How this is counted</summary><div class="list calib">${how}${calibrationTable(s, w)}</div></details>` + subagentBlock();
 }
 
 // What subagents did and cost over the recommendations' period (computed with them).
@@ -348,7 +367,7 @@ function subagentBlock() {
 
 // What a point costs for each kind of work: the plan meter doesn't charge a headless
 // (claude -p) dollar like a typed one, so each is priced on its own once the data shows it.
-function calibrationBlock(s, w) {
+function calibrationTable(s, w) {
   const c = s.calibration;
   if (!c || !c.segs.length) return "";
   const per = (g) => (w === "week" ? g.week_usd_per_pct : g.usd_per_pct);
@@ -356,41 +375,46 @@ function calibrationBlock(s, w) {
   const rows = shown.map((g) => `<tr><td>${esc(g.label)}</td><td class="num">${per(g) != null ? money(per(g)) : "–"}</td>
     <td>${g.learned ? `learned · ${g.stretches} stretches` : "shared price"}</td></tr>`).join("");
   const others = c.segs.length - shown.length;
-  return `<details class="more" data-k="calib"><summary>How points are priced</summary>
-    <div class="list calib"><table><tr><th>Kind of work</th><th>1 pt</th><th></th></tr>${rows}</table>
-    <p class="note">Learned from stretches of 5+ points where one kind of work was most of the spend. The rest use the shared price, ${money(w === "week" ? c.week : c.five)}${others ? `, as do ${others} kinds under 1% of your spend` : ""}.</p></div></details>`;
+  return `<table><tr><th>Kind of work</th><th class="num">1%</th><th></th></tr>${rows}</table>
+    <p class="note">The plan doesn't count every dollar alike (a script's run costs it less than a typed one), so each kind of work gets its own price once stretches of 5%+ show it. The rest use the shared price, ${money(w === "week" ? c.week : c.five)}${others ? `, as do ${others} kinds under 1% of your spend` : ""}.</p>`;
 }
 
-function recCard(r, R) {
-  // a saving and the spend a finding involves are different numbers: say which is which
-  const saves = r.saving_usd_week != null ? `Saves ≈${money(r.saving_usd_week)}/wk` : r.impact_usd_week ? `${money(r.impact_usd_week)}/wk involved` : "";
-  const line = r.saving_usd_week != null
-    ? [r.impact_usd_week ? `of ${money(r.impact_usd_week)}/wk it touches` : "", r.basis === "measured" ? "measured on your requests" : "estimated",
-       r.saving_pts != null ? `up to ${r.saving_pts < 0.1 ? "<0.1" : r.saving_pts.toFixed(1)}% of your weekly limit` : ""].filter(Boolean).join(" · ")
-    : "saving not estimated: it depends on how you work";
+// Titles carry their amount ("…: $360/week"); the row shows it in its own column.
+const plainTitle = (t) => String(t || "").replace(/:\s*≈?\$[\d,.]+.*$/, "");
+const WHAT = { auto: "safe change", review: "changes a setting", advice: "a habit to change" };
+
+// One row per suggestion: what it is and what it saves; why and the buttons open in place.
+function recRow(r) {
+  const key = "rec:" + r.id;
   const habit = !(r.changes && r.changes.length);
-  const chip = r.applied ? `<span class="chip applied">${habit ? "Tracking" : "Applied"}</span>` : `<span class="chip ${r.tier_label}">${r.tier_label === "advice" ? "Tip" : r.tier_label === "auto" ? "Safe" : "Review"}</span>`;
-  const hide = `<button class="link quiet" data-hide="${esc(r.id)}" title="Don't show this again (Settings brings it back)">Hide</button>`;
-  let acts = "";
+  const saves = r.saving_usd_week != null;
+  const big = saves ? (r.saving_pts != null ? pts(r.saving_pts) + "%" : `≈${money(r.saving_usd_week)}/wk`) : r.impact_usd_week ? `${money(r.impact_usd_week)}/wk` : "";
+  const what = r.applied ? `<span class="status good">${habit ? "Tracking" : "Applied"}</span>` : esc(WHAT[r.tier_label] || "");
+  const meta = saves ? `≈${money(r.saving_usd_week)}/wk · ${what}` : r.applied ? what : "where the money goes";
+  const basis = saves
+    ? [r.basis === "measured" ? "Measured on your requests" : "Estimated", r.impact_usd_week ? `from ${money(r.impact_usd_week)}/wk it touches` : "",
+       r.saving_pts != null ? `up to ${pts(r.saving_pts)}% of your weekly limit` : ""].filter(Boolean).join(", ") + "."
+    : "No saving estimated: it depends on how you work.";
+  const hide = `<button class="link quiet" data-hide="${esc(r.id)}" title="Don't show this again (Settings › Advanced brings it back)">Hide</button>`;
+  let acts;
   if (r.applied) {
     acts = `<div class="acts"><button class="btn" data-undo="${esc(r.applied)}">${habit ? "Stop tracking" : "Undo"}</button><span class="note">${habit ? "Measured day by day under Applied." : "Takes effect in new sessions."}</span></div>`;
   } else if (!habit) {
-    if (state.confirm === r.id) {
-      acts = `<div class="preview">${r.preview.map((p) => `<p>${esc(home(p.replace(/^would (set|create|edit) /, "$1 ")))}</p>`).join("")}<p class="note">A backup is made first. Undo restores it exactly.</p></div>
-        <div class="acts"><button class="btn primary" data-apply="${esc(r.id)}">Apply</button><button class="btn" data-cancel>Cancel</button></div>`;
-    } else {
-      acts = `<div class="acts"><button class="btn" data-confirm="${esc(r.id)}">Apply…</button>${hide}</div>`;
-    }
+    acts = state.confirm === r.id
+      ? `<div class="preview">${r.preview.map((p) => `<p>${esc(home(p.replace(/^would (set|create|edit) /, "$1 ")))}</p>`).join("")}<p class="note">A backup is made first. Undo restores it exactly.</p></div>
+        <div class="acts"><button class="btn primary" data-apply="${esc(r.id)}">Apply</button><button class="btn" data-cancel>Cancel</button></div>`
+      : `<div class="acts"><button class="btn primary" data-confirm="${esc(r.id)}">Apply…</button>${hide}</div>`;
   } else if (r.metric && r.metric.kind !== "none") {
-    acts = `<div class="acts"><button class="btn" data-track="${esc(r.id)}" title="Measure it day by day while you change how you work">Track</button>${hide}</div>`;
+    acts = `<div class="acts"><button class="btn" data-track="${esc(r.id)}" title="Measure it day by day while you change how you work">Track it</button>${hide}</div>`;
   } else {
     acts = `<div class="acts">${hide}</div>`;
   }
-  return `<div class="card${state.focus === r.id ? " focus" : ""}" id="fix-${esc(r.id)}">
-    <div class="top">${chip}<span class="save">${saves}</span></div>
-    <div class="ctitle">${esc(r.title)}</div><div class="cline">${esc(line)}</div>
-    <details data-k="why-${esc(r.id)}"><summary>Why, and what to do</summary><ul>${r.evidence.map((e) => `<li>${esc(home(e))}</li>`).join("")}</ul><p class="fix">${esc(home(r.fix))}</p></details>
-    ${acts}</div>`;
+  return `<div class="use rec ${state.open.has(key) ? "open" : ""}${state.focus === r.id ? " focus" : ""}" data-sid="${esc(key)}" id="fix-${esc(r.id)}">
+    <div class="head"><span class="title">${esc(plainTitle(r.title))}</span><span class="pts">${big}</span></div>
+    <div class="meta">${meta}</div>
+    <div class="detail"><p class="note">${esc(basis)}</p>${acts}
+      <div class="label">What to do</div><p class="fix">${esc(home(r.fix))}</p>
+      <div class="label">What it's based on</div><ul>${r.evidence.map((e) => `<li>${esc(home(e))}</li>`).join("")}</ul></div></div>`;
 }
 
 function renderFixes(s) {
@@ -398,25 +422,16 @@ function renderFixes(s) {
   if (!R) return `<div class="empty">Looking for savings…</div>`;
   const fixes = R.recs.filter((r) => r.saving_usd_week != null);
   const know = R.recs.filter((r) => r.saving_usd_week == null);
-  const big = know.filter((r) => r.impact_usd_week >= 25), small = know.filter((r) => r.impact_usd_week < 25);
-  let h = "";
-  const g = R.given_back;
-  if (g && g.usd_week > 0) {
-    h += `<div class="list"><div class="item"><span></span><span class="title">Your fixes give back ${g.pct_week != null ? `≈${g.pct_week.toFixed(1)}% of your weekly limit` : `≈${money(g.usd_week)}/wk`}</span>
-      <span class="meta">${money(g.usd_week)}/wk at list price, measured on your requests since each was applied · ${g.fixes} fix${g.fixes === 1 ? "" : "es"}</span></div></div>`;
-  }
-  h += `<h3>Savings <span class="aside">last ${R.days} days · ${money(R.total_usd)} spent</span></h3>`;
-  h += fixes.length ? fixes.map((r) => recCard(r, R)).join("") : `<div class="list"><div class="empty">Nothing worth changing right now.</div></div>`;
-  if (big.length) h += `<h3>Worth knowing <span class="aside">where the money goes</span></h3>` + big.map((r) => recCard(r, R)).join("");
-  if (small.length) h += `<details class="more" data-k="small"><summary>Smaller findings (${small.length})</summary>${small.map((r) => recCard(r, R)).join("")}</details>`;
+  const S = saveSummary();
+  let h = S ? `<div class="hero"><span class="fig">${S.fig}</span><span class="txt"><b>${S.label}</b><small>${S.meta}</small></span></div>` : "";
+  h += fixes.length ? `<div class="list">${fixes.map(recRow).join("")}</div>` : `<div class="list"><div class="empty">Nothing worth changing right now.</div></div>`;
+  if (know.length) h += `<details class="more" data-k="know"><summary>Where the rest goes (${know.length})</summary><div class="list">${know.map(recRow).join("")}</div></details>`;
   const live = R.applied.filter((a) => !a.undone_at), past = R.applied.filter((a) => a.undone_at);
-  if (live.length) h += `<h3>Applied and tracked <span class="aside">each change against the days before it</span></h3>` + live.map(trackedCard).join("");
+  if (live.length) h += `<h3>Applied</h3><div class="list">${live.map(trackedRow).join("")}</div>`;
   if (past.length) h += `<details class="more" data-k="past"><summary>Undone (${past.length})</summary><div class="list">` + past.map((a) =>
-    `<div class="item"><span class="dot"></span><span class="title">${esc(a.title)}</span><span class="right" style="grid-row:span 2"></span>
+    `<div class="item"><span></span><span class="title">${esc(plainTitle(a.title))}</span>
       <span class="meta">${esc(new Date(a.applied_at).toLocaleDateString())} to ${esc(new Date(a.undone_at).toLocaleDateString())}${a.reverted ? " · undone automatically: " + esc(a.reverted) : ""}</span></div>`).join("") + `</div></details>`;
-  h += `<div class="list"><div class="toggle"><div class="txt">Apply safe fixes automatically<small>Only changes that affect cost and nothing else, and that can be measured. Each is logged and measured; one that saves nothing is undone by itself (see Settings).</small></div>
-    <button class="switch" role="switch" aria-checked="${s.auto_apply}" data-auto aria-label="Auto-apply safe fixes"></button></div></div>`;
-  return h + `<p class="note">Estimates use list prices and the last ${R.days} days. Limit percentages are upper bounds.</p>`;
+  return h + `<p class="note pad">From your last ${R.days} days at list prices (${money(R.total_usd)}). Shares of the limit are upper bounds.</p>`;
 }
 
 // ---- tracking ---------------------------------------------------------------------
@@ -439,28 +454,33 @@ function spark(points) {
   return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Share of spend per day, before and after">${bars}${m}</svg>`;
 }
 
-function trackedCard(a) {
+// An applied change: how it is doing in one row; the day-by-day chart and Undo open in place.
+const VERDICT = { worked: "Worked", partial: "Partly worked", "no effect": "No effect", "costs more": "Costs more", unclear: "Too early to tell", "cheaper, more rework": "Cheaper, more rework" };
+function trackedRow(a) {
   const o = a.outcome, t = a.tracking || {}, ad = t.adoption || {};
   const habit = !a.changes.length;
-  const [label, cls] = ADOPT[ad.state] || ["", ""];
-  let res = "";
+  const key = "applied:" + a.id;
+  let state_ = "", cls = "", res = "";
   if (o.state === "measured") {
+    state_ = (VERDICT[o.verdict] || o.verdict) + (o.confident || o.verdict === "unclear" ? "" : " (early)");
+    cls = o.verdict === "worked" || o.verdict === "partial" ? "good" : o.verdict === "unclear" ? "" : "warn";
     const pct = o.saving_pct_week != null ? ` · ${Math.abs(o.saving_pct_week).toFixed(1)}% of your week` : "";
-    const word = { worked: "Worked", partial: "Partly worked", "no effect": "No effect", "costs more": "Costs more", unclear: "Too early to tell", "cheaper, more rework": "Cheaper, but more rework" }[o.verdict] || o.verdict;
-    res = `<div class="verdict ${o.verdict === "worked" || o.verdict === "partial" ? "good" : o.verdict === "unclear" ? "" : "warn"}">${esc(word)}${o.confident ? "" : o.verdict === "unclear" ? "" : " (early)"}</div>
-      <div class="cline">${o.saving_usd_week >= 0 ? "Saving" : "Costing"} ≈${money(Math.abs(o.saving_usd_week))}/wk${pct} · range ${smoney(o.low_usd_week)} to ${smoney(o.high_usd_week)}${a.estimated_saving_usd_week ? ` · expected ≈${money(a.estimated_saving_usd_week)}` : ""}</div>
-      <div class="cline">${esc(a.measures)}: ${(o.before * 100).toFixed(1)}% of spend before, ${(o.after * 100).toFixed(1)}% after · ${o.days.toFixed(1)} days</div>`;
+    res = `<p>${o.saving_usd_week >= 0 ? "Saving" : "Costing"} ≈${money(Math.abs(o.saving_usd_week))}/wk${pct} (range ${smoney(o.low_usd_week)} to ${smoney(o.high_usd_week)})${a.estimated_saving_usd_week ? `; expected ≈${money(a.estimated_saving_usd_week)}` : ""}.</p>
+      <p>${esc(a.measures)}: ${(o.before * 100).toFixed(1)}% of spend before, ${(o.after * 100).toFixed(1)}% after, over ${o.days.toFixed(1)} days.</p>`;
   } else if (o.state === "measuring") {
-    res = `<div class="cline">Measuring: ${esc(a.measures)} was ${(o.before * 100).toFixed(1)}% of spend before. A first result after a day of use.</div>`;
+    state_ = "Measuring";
+    res = `<p>${esc(a.measures)} was ${(o.before * 100).toFixed(1)}% of spend before. A first result after a day of use.</p>`;
   }
+  const [alabel, acls] = ADOPT[ad.state] || ["", ""];
+  if (ad.state === "not_working" || ad.state === "waiting") { state_ = alabel; cls = acls; }
   const guards = (t.guardrails || []).filter((g) => Math.abs(g.change) >= 0.1);
   const g = guards.length ? `<ul class="guards">${guards.map((x) => `<li class="${x.worse ? "warn" : ""}">${esc(x.label)} ${x.change > 0 ? "+" : ""}${Math.round(x.change * 100)}%</li>`).join("")}</ul>` : "";
-  return `<div class="card tracked">
-    <div class="top">${label ? `<span class="chip ${cls}">${label}</span>` : ""}<span class="save">${esc(new Date(a.applied_at).toLocaleDateString())}${a.auto ? " · auto" : ""}</span></div>
-    <div class="ctitle">${esc(a.title)}</div>
-    ${ad.detail && ad.state !== "in_effect" ? `<div class="cline adopt">${esc(ad.detail)}</div>` : ad.detail ? `<div class="cline">${esc(ad.detail)}</div>` : ""}
-    ${spark(t.series || [])}${res}${g}
-    <div class="acts"><button class="btn" data-undo="${esc(a.id)}">${habit ? "Stop tracking" : "Undo"}</button></div></div>`;
+  const meta = `since ${esc(new Date(a.applied_at).toLocaleDateString([], { day: "numeric", month: "short" }))}${a.auto ? " · applied by itself" : ""}`;
+  return `<div class="use ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
+    <div class="head"><span class="title">${esc(plainTitle(a.title))}</span><span class="state status ${cls}">${esc(state_)}</span></div>
+    <div class="meta">${meta}</div>
+    <div class="detail">${ad.detail ? `<p>${esc(ad.detail)}</p>` : ""}${spark(t.series || [])}${res}${g}
+      <div class="acts"><button class="btn" data-undo="${esc(a.id)}">${habit ? "Stop tracking" : "Undo"}</button></div></div></div>`;
 }
 
 // ---- settings ---------------------------------------------------------------------
@@ -470,10 +490,24 @@ function prefValue(p) {
   return String(p.value);
 }
 
+// Settings: the two switches people look for, then pages for the rest.
+function renderSettingsHome(s) {
+  const n = s.machines.length;
+  const hidden = ((state.prefs || []).find((p) => p.key === "advise.hidden") || {}).value || [];
+  const sw = (label, help, on, attr) => `<div class="toggle"><div class="txt">${label}<small>${help}</small></div>
+    <button class="switch" role="switch" aria-checked="${!!on}" ${attr} aria-label="${label}"></button></div>`;
+  const go = (label, help, sub) => `<button class="nav-row" data-sub="${sub}"><span class="txt">${label}<small>${help}</small></span><span class="chev">›</span></button>`;
+  return `<div class="list">${sw("Warn me before a limit runs out", "A notification, and a line in Claude Code's status bar saying what is using it", s.alerts_on, "data-alerts")}
+      ${sw("Apply safe changes by itself", "Only changes that affect cost and nothing else. Each is measured, and undone by itself if it saves nothing.", s.auto_apply, "data-auto")}</div>
+    <div class="list">${go("Machines", n > 1 ? `${n} machines report here` : s.hub_port ? "Only this Mac so far · ready for others" : "Only this Mac · add another to see its usage here", "machines")}
+      ${go("Advanced", `Thresholds, tips and measuring${hidden.length ? ` · ${hidden.length} hidden suggestion${hidden.length > 1 ? "s" : ""}` : ""}`, "advanced")}</div>
+    <div class="foot"><span id="updated"></span><button class="link" data-refresh>Refresh</button><button class="link" data-quit>Quit Tokenhog</button></div>`;
+}
+
 function renderSettings() {
   const P = state.prefs;
   if (!P) return `<div class="empty">Loading settings…</div>`;
-  let h = `<p class="note pad"><button class="link" data-back>‹ Back</button> · The same settings as <code>tokenhog config</code>.</p>`;
+  let h = `<p class="note pad">The same settings as <code>tokenhog config</code> in a terminal.</p>`;
   let section = "";
   for (const p of P) {
     if (p.section !== section) {
@@ -619,9 +653,12 @@ function renderMachines(s) {
 function render() {
   const s = state.snap;
   if (!s) return;
-  renderBanner(s);
-  renderMeters(s);
-  $("#spend").textContent = money(s.today_usd) + " today";
+  // Settings and its pages take the whole popover: no meters, warning or tabs behind them
+  const PAGES = { settings: "Settings", machines: "Machines", advanced: "Advanced" };
+  const page = PAGES[state.tab];
+  $("#shell").classList.toggle("sub", !!page);
+  $("#page-title").textContent = page || "";
+  if (!page) { renderBanner(s); renderMeters(s); }
   const n = state.recs ? state.recs.recs.filter((r) => r.changes.length && !r.applied).length : 0;
   $("#fix-count").textContent = n ? String(n) : "";
   const panel = $("#panel");
@@ -630,7 +667,7 @@ function render() {
   const top = panel.scrollTop;
   // the 5 s refresh rebuilds the panel: keep whatever the user expanded
   const opened = new Set([...panel.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
-  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, settings: renderSettings }[state.tab](s);
+  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
   panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
   panel.scrollTop = top;
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
@@ -638,9 +675,10 @@ function render() {
 }
 
 function updated() {
-  if (!state.snap) return;
+  const el = $("#updated");
+  if (!state.snap || !el) return;
   const age = state.snap.meter_age_s;
-  $("#updated").textContent = "Updated " + ago((Date.now() - state.at) / 1000) + (age != null ? " · meter " + ago(age) : "");
+  el.textContent = "Updated " + ago((Date.now() - state.at) / 1000) + (age != null && age > 120 ? " · limits read " + ago(age) : "");
 }
 
 // ---- data -------------------------------------------------------------------------
@@ -696,13 +734,12 @@ async function showPeriod(w, end) {
 
 // From a session tip to its card in Fixes, opened and outlined.
 function goFix(id) {
-  state.tab = "fixes"; state.confirm = null; state.focus = id;
+  state.tab = "fixes"; state.confirm = null; state.focus = id; state.open.add("rec:" + id);
   render();
   const el = document.getElementById("fix-" + id);
   if (el) {
     const det = el.closest("details");
     if (det) det.open = true;
-    el.querySelector("details") && (el.querySelector("details").open = true);
     el.scrollIntoView({ block: "start" });
   } else toast("That fix is no longer suggested.");
   setTimeout(() => { state.focus = null; const e = document.getElementById("fix-" + id); if (e) e.classList.remove("focus"); }, 2500);
@@ -714,7 +751,12 @@ document.addEventListener("click", async (e) => {
   if (!t) return;
   if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
   const d = t.dataset;
-  if (d.tab) { state.tab = d.tab; state.confirm = null; $("#panel").scrollTop = 0; render(); if (d.tab === "machines") loadDoctor(); return; }
+  if (d.tab) { state.tab = d.tab; state.confirm = null; $("#panel").scrollTop = 0; render(); return; }
+  if (d.sub) { state.tab = d.sub; $("#panel").scrollTop = 0; if (d.sub === "machines") { render(); loadDoctor(); } else loadPrefs(); return; }
+  if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
+  if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
+  if ("quit" in d) { invoke("quit"); return; }
+  if ("refresh" in d) { await load(true); toast("Up to date"); return; }
   if (d.pmode) { state.pair.mode = d.pmode; state.pair.error = null; render(); return; }
   if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
   if ("hub" in d) {
@@ -801,7 +843,7 @@ document.addEventListener("click", async (e) => {
     return act(async () => { await invoke("track", { id: d.track }); toast("Tracking it. Results appear under Applied after a day."); });
   }
   if (d.hide) {
-    return act(async () => { await invoke("hide_rec", { id: d.hide, hidden: true }); toast("Hidden. Settings › Hidden recommendations brings it back."); });
+    return act(async () => { await invoke("hide_rec", { id: d.hide, hidden: true }); toast("Hidden. Settings › Advanced brings it back."); });
   }
   if (d.unhide) {
     await invoke("hide_rec", { id: d.unhide, hidden: false }).catch((e) => toast(String(e)));
@@ -812,7 +854,6 @@ document.addEventListener("click", async (e) => {
     return setPref(p.key, String(!p.value));
   }
   if (d.prefreset) return setPref(d.prefreset, null);
-  if ("back" in d) { state.tab = state.back || "now"; render(); return; }
   if (d.apply) {
     return act(async () => {
       const r = await invoke("apply", { id: d.apply });
@@ -860,12 +901,10 @@ document.addEventListener("change", (e) => {
 });
 T.event.listen("pair-log", (e) => { state.pair.log.push(e.payload); if (document.activeElement) document.activeElement.blur(); render(); });
 
-$("#refresh").addEventListener("click", async () => {
-  $("#refresh").classList.add("spin");
-  await load(true);
-  setTimeout(() => $("#refresh").classList.remove("spin"), 300);
+$("#back").addEventListener("click", () => {
+  state.tab = state.tab === "settings" ? state.back || "now" : "settings";
+  $("#panel").scrollTop = 0; render();
 });
-$("#quit").addEventListener("click", () => invoke("quit"));
 $("#settings").addEventListener("click", () => {
   if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
   state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs();

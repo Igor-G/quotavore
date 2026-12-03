@@ -243,14 +243,15 @@ never need a webview toolkit.
     of the window's tracked spend, scaled to meter points and extrapolated to the reset. Both
     sides are tracked spend, so the untracked-use bias cancels out. It warns "hits the limit ~HH:MM"
     when that comes before the reset, and needs at least 15 min of window first.
-  - Tabs:
+  - Tabs (renamed in the 2026-12-03 redesign, below):
     - **Now**: sessions working now (registry status plus traffic in the last 15 min, so
       other machines show too) with $/h burn; idle open sessions are collapsed.
-    - **Who used it**: per-session points in the current 5h or week window, as a stacked bar by
-      turn origin, with a copyable `claude --resume <id>`.
-    - **Fixes**: recommendations with a two-step Apply (preview of the exact setting, then
-      confirm), Undo, applied history with measured outcome, and the auto-apply switch.
-    - **Machines**: paired machines and the pairing steps (one-click pairing comes in M5).
+    - **Usage** (was Who used it): each session's share of the current 5h or week window, as a
+      stacked bar by turn origin, with a copyable `claude --resume <id>`.
+    - **Savings** (was Fixes): recommendations with a two-step Apply (preview of the exact
+      setting, then confirm), Undo, and applied history with measured outcome.
+    - Settings (the gear): the warning and auto-apply switches, **Machines** (paired machines and
+      pairing, was a tab), and Advanced (every `tokenhog config` key).
   - Banners appear when the agent isn't running (detected by whether `agent.lock` is held) or
     the status line isn't set up.
 - **Bundle.** `cargo tauri build --bundles app` (in `crates/tokenhog-app`) makes `Tokenhog.app`, 6.6 MB. Bundle id `dev.tokenhog.menubar`.
@@ -593,3 +594,44 @@ Both use the `cold_resume` part metric, which measures what re-writing an expire
   `~/.local/bin`, then `~/.cargo/bin`, then PATH (a GUI app's PATH is minimal).
 - **App:** the "not collecting" and "no plan meter" banners run `agent install` / `setup` through
   that CLI with one click, so the status line and the login service point at the CLI, not the app.
+
+## Popover redesign (built, 2026-12-03)
+
+The popover had grown one fact at a time until it said the same thing in several places. The
+redesign keeps every number and moves most of them one tap deeper. Mockups, before and after:
+the "Tokenhog popover redesign" Design canvas.
+
+- **Each fact once.** The meter says when a limit runs out ("▲ Runs out ~14:00 · resets 17:10").
+  The warning under it adds only who is using it and what to do, folded to one line. It can be
+  opened, and closed with ×; a closed warning stays closed until one with another id comes (kept
+  in the webview's localStorage). The session tip with id `limit` is no longer repeated under
+  every session.
+- **Meters:** name, percentage, bar and one line of words. The bar's colour follows the status
+  (red when it runs out before the reset, amber when on pace for 90%+), so it can't be green
+  while the line says it runs out. What 1% is worth and the share from outside Claude Code are in
+  the meter's tooltip and on Usage. An old reading says so ("reading from 2h ago").
+- **Rows are two lines.** A session: name and $/h, then its current step (or how long ago) and
+  model. Its kind badge shows only when it isn't a terminal. Tips other than the limit one show
+  as one blue line. Everything else (about, last prompt, steps, path, resume command) opens in
+  place. A suggestion: its title without the amount, its share of the weekly limit, then "≈$X/wk ·
+  changes a setting / safe change / a habit to change". Opening it shows the buttons first, then
+  what to do and the evidence.
+- **Three tabs**, named for the question each answers: Now, Usage, Savings. The switches and
+  Machines moved to Settings, a full page with Back that hides the meters and tabs. The header
+  is the mark, the name and the gear. The footer is gone: "Updated", Refresh and Quit are at the
+  bottom of Settings.
+- **Usage:** `‹ window ›` and the 5h/Week switch on one line; shares shown as % of the limit
+  ("1.0%", was "1.0 pts"); a legend only when more than one kind of turn is present; the window's
+  list-price spend and today's in one note; the pricing notes and the per-kind price table under
+  "How this is counted".
+- **Savings:** one headline ("Save up to 17% of your weekly limit"), one list of savings,
+  findings without a saving folded under "Where the rest goes", applied changes as rows with their
+  verdict.
+- **Look: "Glass"** (picked from three directions on the canvas: Glass, Rings, Mono). Rounded
+  groups (16 px) without borders on the window's own vibrancy, separated by space and a soft fill
+  instead of hairlines; pill tabs, buttons and toasts; the two limits as side-by-side tiles with a
+  34 px figure and an 8 px capsule bar. A limit with nothing wrong is plain ink, not green: colour
+  appears only for amber (on pace for 90%+) and red (runs out before the reset). Sessions carry a
+  rounded initial in a soft colour of their own (a fixed set of hues that don't read as a state,
+  picked by a hash of the name) with the status dot on its corner. What there is to save is the
+  one pink moment (`brand-tint` behind a `pink-ink` figure). Section heads are sentence case.

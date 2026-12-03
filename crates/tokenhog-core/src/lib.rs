@@ -30,6 +30,7 @@ pub mod summary;
 pub mod tips;
 pub mod track;
 pub mod transcript;
+pub mod trim;
 pub mod wire;
 
 pub use rusqlite;

@@ -575,6 +575,45 @@ Claude Code already does part of this: `idleCompaction` (on by default, v2.1.290
 
 Both use the `cold_resume` part metric, which measures what re-writing an expired cache costs, so tracking shows the effect.
 
+## When and where to trim (`trim.rs`, 2026-12-03)
+
+One engine decides the moment, the cut point and what to drop. It feeds the status-line tips, the cold-cache gate and `tokenhog trim [session] [--json]`.
+
+- **Cost model** (r = cache read, w = cache write, o = output):
+  - Cold: the next message re-writes everything anyway, so a dropped token saves w once and r on every later request. Only quality is at stake.
+  - Warm: a cut that removes R and leaves T after it re-writes T. It pays back after about `(w − r)/r · T/R` requests (k ≈ 11–24 on the 5-minute cache, 19–39 on the one-hour one). Cuts near the end are cheap while warm; cuts near the start wait for cold.
+- **Stale outputs** (main thread, since the last compaction or the last drop of 5k+ context, which means Claude Code cleared tool results itself):
+  - a Read whose file was later re-read or rewritten;
+  - a build, test or status command (`RERUNS`) that was later re-run;
+  - the part of shell output the output filter would cut;
+  - failed calls and images from before the last request.
+
+  Each one records the context after it, which is what removing it re-writes while warm.
+- **Forecasts from the user's own history (30 days):**
+  - Further requests: the median among past sessions that got this far. A session longer than almost all past ones gets a quarter of its requests so far. Capped by `coldtrim.horizon_requests`.
+  - Comeback: after this long away, around this hour, the share of breaks that ended after the cache expired, and the share of sessions that were never resumed.
+- **Decisions:**
+  - Warm, stale stretch at the end: the `trim-tail` tip, "/rewind › N messages back › Summarize from here". It shows only when the end is mostly stale, 30k+, pays back within half the forecast and saves at least $0.25.
+  - Warm, near expiry: `cache-expiring` shows only when you're likely back late (`late × cold compaction > 1.5 × warm compaction`). Coming back in time, or not at all, makes compacting now a waste.
+  - Cold: the gate and the `cold-cache` tip name what to drop: `/compact drop the old output of cargo test, earlier reads of app.rs; keep decisions…`. The gate stays quiet when compacting won't pay back over the forecast.
+- **Limits found on real sessions:** these rules find 0–1% stale. Most reading happens through `grep`/`sed`/`cat`, whose target is only the command name, and the "referenced later" test marks almost everything referenced. Content-aware picking needs the transcript (see the spike below).
+
+### Spike: a trimmed copy of the session (2026-12-03, Claude Code 2.1.335)
+
+The test wrote a copy of the session transcript under a new id with chosen tool outputs replaced by a stub, then resumed it.
+- **Results:**
+  - Resuming worked with and without signed thinking blocks, with no "bound to a different conversation" error. An edited history starts a new server thread (`thread: create`).
+  - Claude read the stub and re-read the file when it needed it.
+  - Warm: the resume read the untouched prefix from the original's cache and wrote only what came after the first stub.
+  - Cold: the copy re-writes the smaller size.
+- **Rules:**
+  - Leave the original untouched. Rewrite `sessionId`, give the copy its own `custom-title`, and copy `~/.claude/file-history/<id>/`.
+  - Edit only `tool_result` content and its `toolUseResult` copy for tools whose results can be fetched again. Never edit `tool_use`, Claude's text or thinking, prompts, compact summaries, Edit/Write inputs, or the last two turns.
+  - Refuse unknown line types or newer Claude Code versions.
+- **Haiku as the picker:** `claude -p --model haiku` with no tools or settings reads a ~1.6k-token digest: prompts, Claude's remarks, and each big output with its target, size and first line. It cost about $0.002 and took about 10 s.
+  - It dropped 52k of 57k tool-output tokens and flagged a dead-end stretch where these rules found nothing.
+  - Too slow for the prompt hook. Run it ahead of time (idle near expiry, or cold), cache the answer, and keep these rules as the floor.
+
 ## Install and releases (built, 2026-12-02)
 
 - **Release workflow** (`.github/workflows/release.yml`, on a `v*` tag; run by hand to build without

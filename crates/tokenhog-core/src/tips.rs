@@ -155,7 +155,13 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
 
     // in plan terms too, from the price the agent last learned (no queries on this path)
     let plan = |usd: f64| crate::guard::point_price().map(|p| format!(", {:.1}% of your 5h limit", usd / p)).unwrap_or_default();
-    if let Some(ctx) = live.recache_tokens.filter(|t| *t > 0).or(live.ctx_tokens) {
+    let ctx_now = live.recache_tokens.filter(|t| *t > 0).or(live.ctx_tokens);
+    // what's stale in the context, where it sits and how long the session will likely go on
+    let trimplan = conn
+        .filter(|_| ctx_now.is_some_and(|c| c >= 80_000))
+        .and_then(|conn| crate::trim::plan(conn, &live.session_id, live.cache_warm != Some(false), now, prefs));
+    let more = trimplan.as_ref().and_then(|p| p.forecast.more_requests).map(|m| m.min(prefs.num("coldtrim.horizon_requests")));
+    if let Some(ctx) = ctx_now {
         let c = ctx as f64;
         let rebuy = c * price.input * if live.cache_1h { 2.0 } else { 1.25 } / 1e6;
         // /compact reads the whole conversation and writes a summary: from the cache while it's
@@ -163,7 +169,8 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
         let summary = prefs.num("coldtrim.summary_tokens");
         let compact_warm = c * price.cache_read / 1e6 + summary * price.output / 1e6;
         let compact_cold = c * price.input / 1e6 + summary * price.output / 1e6;
-        let worth_compacting = c >= (summary * 3.0).max(80_000.0);
+        let worth_compacting = c >= (summary * 3.0).max(80_000.0)
+            && more.is_none_or(|m| crate::trim::cold_compact_pays(c, model, live.cache_1h, m, prefs));
         let left = live.cache_expires_at.map(|t| t - now);
         if live.cache_warm == Some(false) && ctx >= 80_000 {
             out.push(Tip {
@@ -171,7 +178,10 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
                 usd: rebuy * 3.0,
                 text: format!("cache expired: sending re-caches {} (≈{}{})", k(ctx), money(rebuy), plan(rebuy)),
                 action: Some(if worth_compacting {
-                    format!("/compact ≈{} · new topic? /clear (free)", money(compact_cold))
+                    match trimplan.as_ref().and_then(|p| p.hint_short.as_deref()) {
+                        Some(h) => format!("/compact {h} ≈{}", money(compact_cold)),
+                        None => format!("/compact ≈{} · new topic? /clear (free)", money(compact_cold)),
+                    }
                 } else {
                     "new topic? /clear (free)".into()
                 }),
@@ -181,23 +191,44 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
         {
             let l = left.unwrap_or(0);
             let when = if l >= 60 { format!("{}m", l / 60) } else { format!("{l}s") };
+            // from your own breaks at this hour: back in time (or not at all) means no tip
+            let ttl = if live.cache_1h { 3600 } else { 300 };
+            let back = conn.and_then(|conn| crate::trim::comeback(conn, (ttl - l).max(0), l, now));
+            let compact = match trimplan.as_ref() {
+                Some(p) if p.hint_short.is_some() => p.compact_cmd(true),
+                _ => "/compact".into(),
+            };
+            let text = match back {
+                Some((late, _)) if worth_compacting && crate::trim::compact_before_expiry(c, model, late, prefs) => Some(format!(
+                    "cache expires in {when}; at this hour you're usually back later ({:.0}%): {compact} now ≈{} (≈{} after)",
+                    late * 100.0, money(compact_warm), money(compact_cold))),
+                Some(_) => None,
+                None if worth_compacting => Some(format!("cache expires in {when}: away longer? {compact} now ≈{} (≈{} after)", money(compact_warm), money(compact_cold))),
+                None => Some(format!("cache expires in {when}: after that the next message re-sends {} (≈{})", k(ctx), money(rebuy))),
+            };
+            if let Some(text) = text {
+                out.push(Tip { id: "cache-expiring", usd: rebuy * 3.0, text, action: None });
+            }
+        } else if let Some(t) = trimplan.as_ref().and_then(|p| p.tail.as_ref()).filter(|_| live.cache_warm == Some(true)) {
+            // a stale stretch at the end: summarizing it keeps the start cached
+            let msgs = if t.back == 1 { "your last message".to_owned() } else { format!("your last {} messages", t.back) };
+            let pick = if t.back == 1 { "your last message".to_owned() } else { format!("{} messages back", t.back) };
             out.push(Tip {
-                id: "cache-expiring",
-                usd: rebuy * 3.0,
-                text: if worth_compacting {
-                    format!("cache expires in {when}: away longer? /compact now ≈{} (≈{} after)", money(compact_warm), money(compact_cold))
-                } else {
-                    format!("cache expires in {when}: after that the next message re-sends {} (≈{})", k(ctx), money(rebuy))
-                },
-                action: None,
+                id: "trim-tail",
+                usd: t.saving_usd,
+                text: format!("{msgs} added {}, {:.0}% stale: summarizing ≈{} saves ≈{} over ~{:.0} requests",
+                              k(t.tokens as u64), t.stale / t.tokens * 100.0, money(t.cost_usd), money(t.saving_usd), more.unwrap_or(0.0)),
+                action: Some(format!("/rewind › {pick} › Summarize from here")),
             });
         } else if ctx >= 200_000 {
             let per_msg = c * price.cache_read / 1e6;
+            let stale = trimplan.as_ref().map(|p| p.stale).filter(|s| *s >= 0.1 * c)
+                .map(|s| format!(", {} of it stale", k(s as u64))).unwrap_or_default();
             out.push(Tip {
                 id: "big-context",
                 usd: per_msg * 20.0,
-                text: format!("context {}: each message re-reads it (≈{})", k(ctx), money(per_msg)),
-                action: Some("/compact at a checkpoint".into()),
+                text: format!("context {}{stale}: each message re-reads it (≈{})", k(ctx), money(per_msg)),
+                action: Some(if stale.is_empty() { "/compact at a checkpoint".into() } else { "trim it when the cache goes cold".into() }),
             });
         }
     }

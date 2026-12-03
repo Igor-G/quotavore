@@ -140,7 +140,8 @@ fn ago(s: i64) -> String {
 }
 
 /// What to say about a cold session: (one line for the notice, the full reason for the gate).
-pub fn message(c: &Cold, p: &Prefs, pct_per_usd: Option<f64>) -> (String, String) {
+/// `hint`: what to tell /compact to drop (long, short), from the stale outputs (`trim::plan`).
+pub fn message(c: &Cold, p: &Prefs, pct_per_usd: Option<f64>, hint: Option<(&str, &str)>) -> (String, String) {
     let pr = price_for(&c.model);
     let w = if c.ttl_1h { pricing::CACHE_WRITE_1H } else { pricing::CACHE_WRITE_5M };
     let rewrite = c.ctx * pr.input * w / 1e6;
@@ -150,12 +151,20 @@ pub fn message(c: &Cold, p: &Prefs, pct_per_usd: Option<f64>) -> (String, String
     let compact = c.ctx * pr.input / 1e6 + summary * pr.output / 1e6;
     let plan = pct_per_usd.map(|r| format!(", ≈{:.1}% of your 5-hour limit", rewrite * r)).unwrap_or_default();
     let k = (c.ctx / 1000.0).round();
-    let short = format!("Cache expired {} ago: this message re-writes {k}k tokens ({}{plan}). /compact first (≈{}) and every later message re-reads ≈{}k instead.",
+    let first = match hint {
+        Some((_, short)) => format!("`/compact {short}` first"),
+        None => "/compact first".into(),
+    };
+    let short = format!("Cache expired {} ago: this message re-writes {k}k tokens ({}{plan}). {first} (≈{}) and every later message re-reads ≈{}k instead.",
                         ago(c.idle_s), money(rewrite), money(compact), (summary / 1000.0).round());
+    let how = match hint {
+        Some((long, _)) => format!("`/compact {long}`"),
+        None => "/compact (add what to keep, e.g. `/compact keep the API decisions`)".into(),
+    };
     let long = format!(
         "The cache for this conversation expired {} ago, so this message would re-write all {k}k tokens of it ({}{plan}), and every \
          later message would re-read them (≈{} each).\n\n\
-         Trim it first: /compact (add what to keep, e.g. `/compact keep the API decisions`) re-reads the conversation once (≈{}) \
+         Trim it first: {how} re-reads the conversation once (≈{}) \
          and leaves a ≈{}k summary, or /rewind and pick a message › \"Summarize up to here\" to keep the recent turns word for word. \
          For a new topic, /clear costs nothing.\n\n\
          To continue without trimming, send the same message again within {} minutes.",
@@ -191,8 +200,15 @@ pub fn hook(input: &str, p: &Prefs, conn: Option<&Connection>, home: &Path, now:
     if c.ctx < p.num("coldtrim.min_tokens") {
         return None;
     }
+    // what's stale, and whether compacting pays over the requests this session will likely make
+    let plan = conn.and_then(|conn| crate::trim::plan(conn, sid, false, now, p));
+    let more = plan.as_ref().and_then(|pl| pl.forecast.more_requests);
+    if more.is_some_and(|m| !crate::trim::cold_compact_pays(c.ctx, &c.model, c.ttl_1h, m.min(p.num("coldtrim.horizon_requests")), p)) {
+        return None;
+    }
+    let hint = plan.as_ref().and_then(|pl| Some((pl.hint.as_deref()?, pl.hint_short.as_deref()?)));
     let pct = crate::guard::point_price().filter(|x| *x > 0.0).map(|x| 1.0 / x);
-    let (short, long) = message(&c, p, pct);
+    let (short, long) = message(&c, p, pct, hint);
     let pr = price_for(&c.model);
     let rewrite = c.ctx * pr.input * if c.ttl_1h { pricing::CACHE_WRITE_1H } else { pricing::CACHE_WRITE_5M } / 1e6;
     let ev = |action: &str| Event { ts: iso(now), session_id: sid.to_owned(), action: action.into(), ctx: c.ctx, rewrite_usd: rewrite };

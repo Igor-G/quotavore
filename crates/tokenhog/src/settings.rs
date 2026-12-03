@@ -37,7 +37,9 @@ pub fn setup(dry_run: bool) -> Result<()> {
             chain_note = Some(c.clone());
         }
     }
-    let new_value = json!({ "type": "command", "command": cmd, "padding": 0 });
+    // refreshInterval: re-run every minute while idle too, so "cache expires in…" stays current
+    // (without it the status line only updates on events)
+    let new_value = json!({ "type": "command", "command": cmd, "padding": 0, "refreshInterval": 60 });
 
     println!("settings : {}", sp.display());
     println!("before   : statusLine = {}", existing.as_ref().map_or("(none)".into(), |v| v.to_string()));

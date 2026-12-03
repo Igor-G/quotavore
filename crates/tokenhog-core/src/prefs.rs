@@ -97,7 +97,7 @@ pub const ALL: &[Pref] = &[
     Pref { key: "tips.enabled", section: "Status line tips", label: "Show tips in the status line",
            help: "One tip under the meter when something in the session is worth acting on.", def: Def::Bool(true) },
     Pref { key: "tips.cache_expiring_secs", section: "Status line tips", label: "Warn before the cache expires",
-           help: "Seconds before a warm cache expires to say so.", def: n(180.0, 0.0, 900.0, "seconds") },
+           help: "Seconds before a warm cache expires to say so, with what /compact costs now and after.", def: n(600.0, 0.0, 1800.0, "seconds") },
     Pref { key: "tips.dead_end", section: "Status line tips", label: "Suggest /rewind after a failed attempt",
            help: "When the last turn mostly failed and its output is big, suggest rewinding past it.", def: Def::Bool(true) },
     Pref { key: "tips.dead_end_min_tokens", section: "Status line tips", label: "Dead end worth rewinding from",

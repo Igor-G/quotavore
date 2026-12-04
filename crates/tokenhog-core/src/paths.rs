@@ -18,6 +18,72 @@ pub fn projects_dir() -> PathBuf {
     claude_dir().join("projects")
 }
 
+/// Where a container or VM can leave its transcripts for us: mount `<this>/<name>` over the
+/// container's `~/.claude/projects`. Only transcripts cross over; the container's login stays inside it.
+pub fn containers_dir() -> PathBuf {
+    home().join(".tokenhog").join("containers")
+}
+
+/// Every folder of Claude Code transcripts on this machine: the main one, ClaudeBox's
+/// per-project slots, folders shared out of containers, and any `claude_dirs` in config.json.
+/// Requests carry their own ids, so a session seen in two of these is still counted once.
+pub fn transcript_roots() -> Vec<PathBuf> {
+    let extra: Vec<PathBuf> = crate::config::load()
+        .get("claude_dirs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str()).map(PathBuf::from).collect())
+        .unwrap_or_default();
+    roots_from(&projects_dir(), &home(), &containers_dir(), &extra)
+}
+
+fn subdirs(d: &std::path::Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(d)
+        .map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn roots_from(main: &std::path::Path, home: &std::path::Path, containers: &std::path::Path, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![main.to_path_buf()];
+    // ClaudeBox: ~/.claudebox/projects/<project>/<slot>/.claude/projects
+    for project in subdirs(&home.join(".claudebox").join("projects")) {
+        out.extend(subdirs(&project).into_iter().map(|slot| slot.join(".claude").join("projects")));
+    }
+    out.extend(subdirs(containers));
+    // a configured Claude config dir, or its projects folder directly
+    out.extend(extra.iter().map(|d| if d.join("projects").is_dir() { d.join("projects") } else { d.clone() }));
+    // the main folder stays first even before Claude Code has created it; the rest only if they exist
+    let key = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut seen = std::collections::HashSet::from([key(main)]);
+    let rest = out.split_off(1);
+    out.extend(rest.into_iter().filter(|p| p.is_dir() && seen.insert(key(p))));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_claudebox_container_and_configured_folders_once() {
+        let t = std::env::temp_dir().join(format!("th-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let main = t.join("home/.claude/projects");
+        let cb = t.join("home/.claudebox/projects/app-1a2b/1/.claude/projects");
+        let cont = t.join("home/.tokenhog/containers");
+        let extra = t.join("other/.claude");
+        for d in [&main, &cb, &cont.join("web"), &extra.join("projects")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // a ClaudeBox slot that never ran has no projects folder yet: skipped
+        std::fs::create_dir_all(t.join("home/.claudebox/projects/app-1a2b/2")).unwrap();
+        let got = roots_from(&main, &t.join("home"), &cont, &[extra.clone(), main.clone(), t.join("missing")]);
+        assert_eq!(got, vec![main.clone(), cb, cont.join("web"), extra.join("projects")]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+}
+
 pub fn live_sessions_dir() -> PathBuf {
     claude_dir().join("sessions")
 }

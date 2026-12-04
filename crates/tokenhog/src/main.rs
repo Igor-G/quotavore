@@ -21,6 +21,7 @@
 
 mod actions;
 mod hub;
+mod relay;
 mod report;
 mod settings;
 mod ship;
@@ -61,6 +62,12 @@ enum Cmd {
         #[command(subcommand)]
         action: HubAction,
     },
+    /// Main machine: let machines on other networks send through a relay (no ports to open).
+    /// No argument: show how this machine uses one.
+    Relay {
+        #[command(subcommand)]
+        action: Option<RelayAction>,
+    },
     /// Other machine: pair with a hub using the line `tokenhog hub pair` printed.
     Join {
         /// The code the main machine shows (like K7QM-4TZP, same network), or its `tokenhog://host:port/CODE` line.
@@ -71,6 +78,9 @@ enum Cmd {
         /// With a short code: the main machine's address, if it can't be found on this network.
         #[arg(long)]
         host: Option<String>,
+        /// With a code like 42-K7QM-4TZP: the relay the main machine uses, if not the usual one.
+        #[arg(long)]
+        relay: Option<String>,
         /// Also install the agent service if it isn't yet (so shipping starts now and at every login).
         #[arg(long)]
         install_agent: bool,
@@ -241,6 +251,18 @@ enum TunnelAction {
 }
 
 #[derive(Subcommand)]
+enum RelayAction {
+    /// Create a box on the relay. Machines learn about it the next time they send.
+    Enable {
+        /// The relay to use (default: https://relay.tokenhog.dev; or your own, see github.com/Igor-G/tokenhog-relay).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Delete the box; machines send directly again.
+    Disable,
+}
+
+#[derive(Subcommand)]
 enum HubAction {
     /// Start accepting other machines on this one.
     Enable {
@@ -407,9 +429,15 @@ fn agent(once: bool) -> Result<()> {
         Some(port) => Some(hub::spawn(&hub_addr(&ing.conn), port, machine.clone())?),
         None => None,
     };
+    // the relay: collect what machines on other networks sent, answer codes with a nameplate
+    relay::spawn(&cfg, machine.clone());
     let mut last_hub_check = Instant::now();
     if let Some(h) = ship::Hub::from_config(&cfg) {
-        eprintln!("tokenhog agent: shipping to hub {}", h.url);
+        match tokenhog_core::relay::Sender::from_config(&cfg) {
+            Some(r) if h.url.is_empty() => eprintln!("tokenhog agent: sending to the hub through the relay at {}", r.url),
+            Some(r) => eprintln!("tokenhog agent: sending to the hub through the relay at {}, or directly to {}", r.url, h.url),
+            None => eprintln!("tokenhog agent: shipping to hub {}", h.url),
+        }
     }
     let mut tunnels = tunnel::Supervisor::from_config(&cfg);
     if tunnels.is_none() {
@@ -929,7 +957,12 @@ fn main() {
             HubAction::Expose { tool, off } => hub::expose(tool, off),
             HubAction::Machines => hub::machines(),
         },
-        Cmd::Join { url, name, host, install_agent } => ship::join(&url, name, host, install_agent),
+        Cmd::Join { url, name, host, relay, install_agent } => ship::join(&url, name, host, relay, install_agent),
+        Cmd::Relay { action } => match action {
+            None => relay::status(),
+            Some(RelayAction::Enable { url }) => relay::enable(url),
+            Some(RelayAction::Disable) => relay::disable(),
+        },
         Cmd::Doctor { json } => doctor(json),
         Cmd::Tunnel { action } => match action {
             TunnelAction::List => tunnels(),

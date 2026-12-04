@@ -1,0 +1,439 @@
+//! The hub's side of the relay, inside `tokenhog agent`, and `tokenhog relay`.
+//!
+//! One thread:
+//! - holds the relay's WebSocket open; the relay says when something arrives, and the socket
+//!   costs nothing while it waits. Without the socket it checks every 15 minutes;
+//! - collects waiting batches, imports them like direct ones, and leaves each machine a sealed
+//!   receipt naming the batches it imported (the machine moves its watermarks only then);
+//! - registers each paired machine's send key in the box (a hash of it, derived from the
+//!   machine's own key);
+//! - answers pairing codes with a nameplate (`42-K7QM-4TZP`), the same SPAKE2 exchange as on
+//!   a network, with the relay passing the messages.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokenhog_core::relay::{self, b64, plate_get, plate_post, unb64, Owner};
+use tokenhog_core::rusqlite::{params, Connection, OptionalExtension};
+use tokenhog_core::wire::{aad, hex, key_from_hex, open_json, open_json_relayed, seal_json, unhex};
+use tokenhog_core::{code, db, paths};
+
+const POLL: Duration = Duration::from_secs(15 * 60);
+const PING: Duration = Duration::from_secs(50);
+const TICK: Duration = Duration::from_secs(2);
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Start the hub's relay thread, if this machine has a relay box. It runs as long as the agent.
+pub fn spawn(cfg: &Value, local: String) {
+    let Some(owner) = Owner::from_config(cfg) else { return };
+    eprintln!("tokenhog relay: collecting from {} (box {}…)", owner.url, &owner.box_id[..8]);
+    let _ = std::thread::Builder::new().name("tokenhog-relay".into()).spawn(move || {
+        if let Err(e) = run(owner, local) {
+            eprintln!("tokenhog relay: stopped: {e:#}");
+        }
+    });
+}
+
+fn run(owner: Owner, local: String) -> Result<()> {
+    let mut conn = db::open(&paths::db_path())?;
+    let mut ws: Option<Socket> = None;
+    let (mut next_ws, mut ws_wait) = (Instant::now(), Duration::from_secs(30));
+    let mut next_collect = Instant::now();
+    let mut next_register = Instant::now();
+    let mut last_ping = Instant::now();
+    let mut last_err: Option<String> = None;
+    let mut serving: Option<(String, std::thread::JoinHandle<()>)> = None;
+    loop {
+        if Instant::now() >= next_register {
+            next_register = Instant::now() + match register_machines(&conn, &owner) {
+                Ok(()) => TICK,
+                Err(e) => {
+                    eprintln!("tokenhog relay: {e:#}");
+                    Duration::from_secs(60)
+                }
+            };
+        }
+        // a pairing code with a nameplate: answer it through the relay
+        if serving.as_ref().is_none_or(|(_, t)| t.is_finished()) {
+            serving = None;
+            if let Some((pid, code, n, expires)) = code::open_plate(&conn, now()) {
+                let (o, l, p) = (owner.clone(), local.clone(), pid.clone());
+                if let Ok(t) = std::thread::Builder::new().name("tokenhog-plate".into())
+                    .spawn(move || serve_plate(&o, &p, &code, n, expires, &l)) {
+                    serving = Some((pid, t));
+                }
+            }
+        }
+        if ws.is_none() && Instant::now() >= next_ws {
+            match Socket::connect(&owner) {
+                Ok(s) => {
+                    ws = Some(s);
+                    ws_wait = Duration::from_secs(30);
+                    next_collect = Instant::now();
+                    last_ping = Instant::now();
+                }
+                Err(e) => {
+                    // the relay is down or blocks WebSockets: check on a timer meanwhile
+                    let msg = format!("{e:#}");
+                    if last_err.as_deref() != Some(&msg) {
+                        eprintln!("tokenhog relay: no live connection ({msg}); checking every 15 minutes");
+                        last_err = Some(msg);
+                    }
+                    next_ws = Instant::now() + ws_wait;
+                    ws_wait = (ws_wait * 2).min(POLL);
+                }
+            }
+        }
+        match ws.as_mut() {
+            Some(s) => match s.next() {
+                Ok(Some(n)) if n > 0 => next_collect = Instant::now(),
+                Ok(_) => {
+                    if last_ping.elapsed() >= PING {
+                        last_ping = Instant::now();
+                        if s.ping().is_err() {
+                            ws = None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("tokenhog relay: connection closed ({e:#}); reconnecting");
+                    ws = None;
+                    next_ws = Instant::now() + Duration::from_secs(5);
+                }
+            },
+            None => std::thread::sleep(TICK),
+        }
+        if Instant::now() >= next_collect {
+            next_collect = Instant::now() + POLL;
+            match collect(&mut conn, &owner) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("tokenhog relay: imported {n} rows"),
+                Err(e) => {
+                    eprintln!("tokenhog relay: collecting failed ({e:#}); trying again in a minute");
+                    next_collect = Instant::now() + Duration::from_secs(60);
+                }
+            }
+            if last_err.take().is_some() && ws.is_some() {
+                eprintln!("tokenhog relay: connected");
+            }
+        }
+    }
+}
+
+/// Every paired machine may send into the box: its send key's hash, once per box.
+fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
+    let todo: Vec<(String, String)> = conn
+        .prepare("SELECT machine_id, key_hex FROM machines WHERE relay_box IS NULL OR relay_box != ?1")?
+        .query_map([&owner.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (mid, key_hex) in todo {
+        let key = key_from_hex(&key_hex).context("bad machine key")?;
+        owner.register(&mid, &key)?;
+        conn.execute("UPDATE machines SET relay_box = ?1 WHERE machine_id = ?2", params![owner.box_id, mid])?;
+    }
+    Ok(())
+}
+
+/// Collect everything waiting, import it, confirm it. Returns rows imported.
+pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
+    let (mut total, mut after) = (0, 0);
+    loop {
+        let (items, more) = owner.fetch(after)?;
+        if items.is_empty() {
+            return Ok(total);
+        }
+        // machine -> (its key, the batches it gets a receipt for)
+        let mut got: BTreeMap<String, ([u8; 32], Vec<i64>)> = BTreeMap::new();
+        let mut upto = after;
+        let mut failed = None;
+        for (seq, mid, data) in items {
+            let row: Option<(String, String, i64)> = conn
+                .query_row("SELECT key_hex, name, relay_batch FROM machines WHERE machine_id = ?1", [&mid],
+                           |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((key, name, last)) = row.and_then(|(k, n, l)| Some((key_from_hex(&k)?, n, l))) else {
+                upto = seq; // a machine this hub no longer knows: drop it
+                continue;
+            };
+            let Some((_, body)) = open_json_relayed(&key, &aad("ingest", &mid), &data) else {
+                eprintln!("tokenhog relay: a batch from {name} failed authentication; dropped");
+                upto = seq;
+                continue;
+            };
+            let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
+            // a batch that isn't newer was imported before (sent twice): just confirm it again
+            if batch > last {
+                match crate::hub::import_batch(conn, &mid, &name, &body, None) {
+                    Ok(n) => total += n,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                conn.execute("UPDATE machines SET relay_batch = ?1 WHERE machine_id = ?2", params![batch, mid])?;
+            }
+            got.entry(mid).or_insert((key, Vec::new())).1.push(batch);
+            upto = seq;
+        }
+        let receipts: Vec<(String, Vec<u8>)> = got.into_iter().map(|(mid, (key, batches))| {
+            let r = seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(json!({ "ok": true, "batches": batches })), now());
+            (mid, r)
+        }).collect();
+        if upto > after {
+            owner.done(upto, &receipts)?;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        after = upto;
+        if !more {
+            return Ok(total);
+        }
+    }
+}
+
+/// The hub's half of pairing through a nameplate. Polls until the exchange ends, or the code is
+/// used, cancelled or expired; a nameplate nobody used is given back.
+fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64, local: &str) {
+    let Ok(conn) = db::open(&paths::db_path()) else { return };
+    let key = Some(owner.read_key.as_str());
+    let id = n.to_string();
+    let send = |msg: Value| {
+        if let Err(e) = plate_post(&owner.url, n, "hub", key, &msg) {
+            eprintln!("tokenhog relay: pairing {n}: {e:#}");
+        }
+    };
+    let (mut after, mut agreed): (i64, Option<[u8; 32]>) = (0, None);
+    while now() < expires && code::open_plate(&conn, now()).is_some_and(|(p, ..)| p == pairing_id) {
+        let msgs = match plate_get(&owner.url, n, "hub", key, after) {
+            Ok((404, _)) => break,
+            Ok((_, m)) => m,
+            Err(_) => Vec::new(),
+        };
+        for (i, m) in msgs {
+            after = i;
+            match (m.get("t").and_then(Value::as_str), agreed) {
+                (Some("pake"), None) => {
+                    let ours = m.get("msg").and_then(Value::as_str).and_then(unhex).and_then(|msg| code::hub_exchange(code, &msg));
+                    match ours {
+                        Some((ours, k)) => {
+                            agreed = Some(k);
+                            send(json!({ "t": "pake", "msg": hex(&ours) }));
+                        }
+                        None => send(json!({ "t": "fail" })),
+                    }
+                }
+                (Some("hello"), Some(k)) => {
+                    let sealed = m.get("sealed").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
+                    let Some(hello) = open_json(&k, &aad("pair", &id), &sealed, now()) else {
+                        // another code: a wrong guess
+                        code::failed(&conn, pairing_id, now());
+                        send(json!({ "t": "fail" }));
+                        return; // the joiner still has to read it: the nameplate expires on its own
+                    };
+                    match pair(&conn, owner, &hello, pairing_id, local) {
+                        Ok(reply) => send(json!({ "t": "reply", "sealed": b64(&seal_json(&k, &aad("pair-ok", &id), &reply, now())) })),
+                        Err(e) => {
+                            eprintln!("tokenhog relay: pairing failed: {e:#}");
+                            send(json!({ "t": "fail" }));
+                        }
+                    }
+                    return; // as above: left for the joiner to read
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+    owner.release(n);
+}
+
+/// Add the machine, and let it send into the box before it hears back.
+fn pair(conn: &Connection, owner: &Owner, hello: &Value, pairing_id: &str, local: &str) -> Result<Value> {
+    let name: Option<String> = conn.query_row("SELECT name FROM pairings WHERE pairing_id = ?1", [pairing_id], |r| r.get(0)).optional()?.flatten();
+    let reply = crate::hub::register(conn, None, hello, name, pairing_id, local)?;
+    if let (Some(mid), Some(key)) = (reply.get("machine_id").and_then(Value::as_str), reply.get("key").and_then(Value::as_str).and_then(key_from_hex)) {
+        if owner.register(mid, &key).is_ok() {
+            conn.execute("UPDATE machines SET relay_box = ?1 WHERE machine_id = ?2", params![owner.box_id, mid])?;
+        }
+    }
+    Ok(reply)
+}
+
+// ---- the WebSocket ---------------------------------------------------------------------------
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_ref(),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(b),
+            Stream::Tls(s) => s.read(b),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(b),
+            Stream::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+struct Socket(tungstenite::WebSocket<Stream>);
+
+impl Socket {
+    fn connect(owner: &Owner) -> Result<Self> {
+        use tungstenite::client::IntoClientRequest;
+        let (url, auth) = owner.ws();
+        let (tls, rest) = match url.split_once("://") {
+            Some(("wss", r)) => (true, r),
+            Some(("ws", r)) => (false, r),
+            _ => anyhow::bail!("bad relay address"),
+        };
+        let hostport = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse()?),
+            _ => (hostport, if tls { 443 } else { 80 }),
+        };
+        let addr = (host.trim_matches(['[', ']']), port).to_socket_addrs()?.next().context("relay address doesn't resolve")?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let stream = if tls {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from(host.to_owned())?;
+            Stream::Tls(Box::new(rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(cfg), name)?, tcp)))
+        } else {
+            Stream::Plain(tcp)
+        };
+        let mut req = url.as_str().into_client_request()?;
+        req.headers_mut().insert("Authorization", auth.parse()?);
+        let (ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("{e}"))?;
+        ws.get_ref().tcp().set_read_timeout(Some(TICK))?;
+        Ok(Self(ws))
+    }
+
+    /// The next notice: Some(items waiting), or None when nothing came within a tick.
+    fn next(&mut self) -> Result<Option<i64>> {
+        match self.0.read() {
+            Ok(tungstenite::Message::Text(t)) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
+                Ok(v.get("n").and_then(Value::as_i64))
+            }
+            Ok(tungstenite::Message::Close(_)) => anyhow::bail!("closed by the relay"),
+            Ok(_) => Ok(None),
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Keeps the connection open through proxies; the relay answers without waking up.
+    fn ping(&mut self) -> Result<()> {
+        self.0.send(tungstenite::Message::text("ping"))?;
+        Ok(())
+    }
+}
+
+// ---- commands ----------------------------------------------------------------------------------
+
+pub fn enable(url: Option<String>) -> Result<()> {
+    let mut cfg = crate::config();
+    if let Some(o) = Owner::from_config(&cfg) {
+        println!("already sending through {} (box {}…). `tokenhog relay disable` first to change it.", o.url, &o.box_id[..8]);
+        return Ok(());
+    }
+    let url = url.unwrap_or_else(|| relay::DEFAULT_URL.to_owned());
+    let owner = Owner::create(&url).with_context(|| format!("could not create a box on {url}"))?;
+    cfg["relay"] = owner.to_config();
+    crate::save_config(&cfg)?;
+    println!("relay on: {} (box {}…).", owner.url, &owner.box_id[..8]);
+    println!("Paired machines learn about it the next time they send, and send through it first from then on.");
+    println!("New pairing codes work across the internet: they get a number in front, like 42-K7QM-4TZP.");
+    restart_agent()
+}
+
+pub fn disable() -> Result<()> {
+    let mut cfg = crate::config();
+    let Some(owner) = Owner::from_config(&cfg) else {
+        println!("no relay configured.");
+        return Ok(());
+    };
+    if let Err(e) = owner.delete() {
+        eprintln!("the relay didn't delete the box ({e:#}); it expires on its own after 90 days unused.");
+    }
+    cfg.as_object_mut().map(|m| m.remove("relay"));
+    crate::save_config(&cfg)?;
+    let conn = db::open(&paths::db_path())?;
+    conn.execute("UPDATE machines SET relay_box = NULL", [])?;
+    println!("relay off. Machines send directly again (when they can reach this one).");
+    restart_agent()
+}
+
+pub fn status() -> Result<()> {
+    let cfg = crate::config();
+    if let Some(o) = Owner::from_config(&cfg) {
+        println!("this machine collects from {} (box {}…).", o.url, &o.box_id[..8]);
+        let conn = db::open(&paths::db_path())?;
+        let (all, reg): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN relay_box = ?1 THEN 1 END) FROM machines", [&o.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        println!("{reg} of {all} paired machines can send through it.");
+    }
+    match cfg.get("hub").and_then(|h| relay::from_value(h.get("relay"))) {
+        Some((url, bx)) => {
+            println!("this machine sends through {url} (box {}…), and directly when the relay can't take it.", &bx[..8]);
+            let conn = db::open(&paths::db_path())?;
+            let waiting: i64 = conn.query_row("SELECT COUNT(*) FROM relay_out", [], |r| r.get(0))?;
+            if waiting > 0 {
+                println!("{waiting} batch(es) wait for the main machine to collect them.");
+            }
+        }
+        None if cfg.get("relay").is_none() => {
+            println!("no relay. On the main machine: tokenhog relay enable   (machines on other networks can then send to it)");
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn restart_agent() -> Result<()> {
+    if tokenhog_core::service::installed() {
+        tokenhog_core::service::restart()?;
+        println!("agent restarted");
+    } else {
+        println!("start the agent to use it: tokenhog agent install (or run `tokenhog agent` in a terminal)");
+    }
+    Ok(())
+}

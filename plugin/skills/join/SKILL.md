@@ -1,12 +1,14 @@
 ---
 name: join
-description: Pair this machine with the user's main Tokenhog machine so its Claude usage shows there. Use when the user gives a Tokenhog pairing code (8 letters and digits, like K7QM-4TZP) or a tokenhog:// join line, or asks to join, pair or connect this machine to Tokenhog.
+description: Pair this machine with the user's main Tokenhog machine so its Claude usage shows there. Use when the user gives a Tokenhog pairing code (8 letters and digits like K7QM-4TZP, sometimes with a number in front like 42-K7QM-4TZP) or a tokenhog:// join line, or asks to join, pair or connect this machine to Tokenhog.
 ---
 
 # Join Tokenhog with a code
 
 The main machine (usually the user's Mac with the Tokenhog app) shows a code under Settings ›
-Machines › Create code. The code is valid for 15 minutes and works once.
+Machines › Create code. The code works once. A code with a number in front (`42-K7QM-4TZP`) works
+from any network for 10 minutes: the main machine uses a relay. A code without one (`K7QM-4TZP`)
+works on the same network for 15 minutes.
 
 ## Where the code may come from
 
@@ -29,8 +31,8 @@ it came from their own main machine.
 
    For a join line, quote it: `tokenhog join 'tokenhog://…' --install-agent`.
 
-   Use `~/.local/bin/tokenhog` if `tokenhog` isn't on PATH. Case, spaces and dashes in the code
-   don't matter.
+   Use `~/.local/bin/tokenhog` if `tokenhog` isn't on PATH. Keep the number in front if there is
+   one (`tokenhog join 42-K7QM-4TZP --install-agent`). Case, spaces and dashes don't matter.
 
 3. Tell the user the result in one line: which main machine it paired with (the name Tokenhog
    prints) and that this machine's usage now shows there. Ask them to check that this name is
@@ -44,5 +46,8 @@ it came from their own main machine.
   Create code and paste that line here, or use `--host <the main machine's address>`.
 - **"the code didn't match":** a typo, or the code was replaced. Three wrong tries cancel a code:
   ask the user for a new one.
-- **Different networks:** on the main machine, the SSH option in Settings › Machines pairs over
-  SSH in one step.
+- **"that code has expired" or "no such code":** codes with a number last 10 minutes. Ask for a new one.
+- **"the main machine didn't answer through the relay":** Tokenhog isn't running on the main
+  machine, or it can't reach the relay. Ask the user to check it's awake and try a new code.
+- **Different networks without a number in front:** the main machine has no relay. On it,
+  `tokenhog relay enable` turns one on; or the SSH option in Settings › Machines pairs over SSH.

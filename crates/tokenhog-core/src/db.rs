@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS session_meta (
 
 -- agent side: what has been shipped to the hub (rowid watermark per table)
 CREATE TABLE IF NOT EXISTS ship_state (tbl TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL);
+-- batches sent through the relay that the hub hasn't confirmed yet: where each one left every
+-- table's watermark. ship_state moves only when the hub's receipt arrives.
+CREATE TABLE IF NOT EXISTS relay_out (batch INTEGER PRIMARY KEY, marks TEXT NOT NULL, sent_at INTEGER NOT NULL);
 "#;
 
 /// Schema changes for databases created by older versions, gated by user_version.
@@ -181,6 +184,20 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch("ALTER TABLE pairings ADD COLUMN code TEXT; ALTER TABLE pairings ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;")?;
         }
         conn.execute_batch("PRAGMA user_version = 8;")?;
+    }
+    if v < 9 {
+        // the relay: which box a machine is registered in, the last relayed batch imported from
+        // it, and the nameplate of a code that works across the internet
+        let has = |t: &str, c: &str| -> Result<bool> {
+            Ok(conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{t}') WHERE name = '{c}'"))?.exists([])?)
+        };
+        if !has("machines", "relay_box")? {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN relay_box TEXT; ALTER TABLE machines ADD COLUMN relay_batch INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !has("pairings", "nameplate")? {
+            conn.execute_batch("ALTER TABLE pairings ADD COLUMN nameplate INTEGER;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 9;")?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)

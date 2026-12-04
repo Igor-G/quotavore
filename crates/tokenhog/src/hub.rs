@@ -88,7 +88,7 @@ fn handle_pair(conn: &Connection, req: &mut tiny_http::Request, body: &[u8], loc
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(hello) = open_json(&key, &aad("pair", &id), body, now()) else { return (403, b"bad pairing message".to_vec()) };
 
-    match register(conn, req, &hello, name, &id, local) {
+    match register(conn, req.remote_addr().map(|a| a.ip().to_string()), &hello, name, &id, local) {
         Ok(v) => (200, seal_json(&key, &aad("pair-ok", &id), &v, now())),
         Err(e) => (500, format!("{e}").into_bytes()),
     }
@@ -124,14 +124,14 @@ fn handle_pake_pair(conn: &Connection, req: &tiny_http::Request, body: &[u8], lo
         return (403, b"code used or expired".to_vec());
     }
     let name: Option<String> = conn.query_row("SELECT name FROM pairings WHERE pairing_id = ?1", [&pairing_id], |r| r.get(0)).optional().ok().flatten().flatten();
-    match register(conn, req, &hello, name, &pairing_id, local) {
+    match register(conn, req.remote_addr().map(|a| a.ip().to_string()), &hello, name, &pairing_id, local) {
         Ok(v) => (200, seal_json(&key, &aad("pair-ok", &session), &v, now())),
         Err(e) => (500, format!("{e}").into_bytes()),
     }
 }
 
 /// Add the machine that proved it holds a pairing code; marks the code used.
-fn register(conn: &Connection, req: &tiny_http::Request, hello: &Value, name: Option<String>, pairing_id: &str, local: &str) -> Result<Value> {
+pub(crate) fn register(conn: &Connection, ip: Option<String>, hello: &Value, name: Option<String>, pairing_id: &str, local: &str) -> Result<Value> {
     let id = pairing_id;
     let wanted = name.or_else(|| hello.get("name").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
     {
@@ -143,14 +143,14 @@ fn register(conn: &Connection, req: &tiny_http::Request, hello: &Value, name: Op
              VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
             params![machine_id, name, hex(&mkey),
                     hello.get("os").and_then(Value::as_str), hello.get("version").and_then(Value::as_str),
-                    now(), req.remote_addr().map(|a| a.ip().to_string())],
+                    now(), ip],
         )?;
         conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![now(), id])?;
         // a short code shown next to this join line has done its job too
         conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now()])?;
         eprintln!("tokenhog hub: paired machine '{name}' ({machine_id})");
-        Ok(json!({ "machine_id": machine_id, "key": hex(&mkey), "name": name, "hub": local,
-                   "urls": tokenhog_core::expose::advertised(&tokenhog_core::config::load()) }))
+        // with a relay, the agent registers the new machine's send key there within seconds
+        Ok(ack(json!({ "machine_id": machine_id, "key": hex(&mkey), "name": name, "hub": local })))
     }
 }
 
@@ -163,24 +163,44 @@ fn handle_ingest(conn: &mut Connection, req: &tiny_http::Request, body: &[u8]) -
     let Some((key_hex, name)) = row else { return (403, b"unknown machine (re-pair it)".to_vec()) };
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(batch) = open_json(&key, &aad("ingest", &mid), body, now()) else { return (403, b"bad or stale message".to_vec()) };
+    let ip = req.remote_addr().map(|a| a.ip().to_string());
+    match import_batch(conn, &mid, &name, &batch, ip) {
+        // the hub's current addresses: machines follow a changed tunnel address with these
+        Ok(n) => (200, seal_json(&key, &aad("ingest-ok", &mid), &ack(json!({ "ok": true, "imported": n })), now())),
+        Err(e) => (500, format!("{e}").into_bytes()),
+    }
+}
 
-    let res = (|| -> Result<usize> {
+/// What every confirmation tells a machine besides its own news: the hub's addresses, and
+/// its relay, so machines follow a changed tunnel address and learn about a new relay.
+pub(crate) fn ack(mut v: Value) -> Value {
+    let cfg = tokenhog_core::config::load();
+    v["urls"] = json!(tokenhog_core::expose::advertised(&cfg));
+    if let Some(r) = tokenhog_core::relay::Owner::from_config(&cfg) {
+        v["relay"] = r.public();
+    }
+    v
+}
+
+/// Import one machine's batch (from a direct send or from the relay), in one transaction.
+pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: &Value, ip: Option<String>) -> Result<usize> {
+    {
         let tx = conn.transaction()?;
         let mut n = 0;
         if let Some(tables) = batch.get("tables").and_then(Value::as_object) {
             for (t, rows) in tables {
                 if let Some(rows) = rows.as_array() {
-                    n += db::import_rows(&tx, t, rows, &name).unwrap_or(0);
+                    n += db::import_rows(&tx, t, rows, name).unwrap_or(0);
                 }
             }
         }
         if let Some(live) = batch.get("live").and_then(Value::as_array) {
             tx.execute("DELETE FROM live WHERE machine = ?1", [&name])?;
-            db::import_rows(&tx, "live", live, &name)?;
+            db::import_rows(&tx, "live", live, name)?;
         }
         tx.execute(
-            "UPDATE machines SET last_seen = ?1, version = COALESCE(?2, version), last_ip = ?3 WHERE machine_id = ?4",
-            params![now(), batch.get("version").and_then(Value::as_str), req.remote_addr().map(|a| a.ip().to_string()), mid],
+            "UPDATE machines SET last_seen = ?1, version = COALESCE(?2, version), last_ip = COALESCE(?3, last_ip) WHERE machine_id = ?4",
+            params![now(), batch.get("version").and_then(Value::as_str), ip, mid],
         )?;
         tx.commit()?;
 
@@ -199,12 +219,6 @@ fn handle_ingest(conn: &mut Connection, req: &tiny_http::Request, body: &[u8]) -
             }
         }
         Ok(n)
-    })();
-    match res {
-        // the hub's current addresses: machines follow a changed tunnel address with these
-        Ok(n) => (200, seal_json(&key, &aad("ingest-ok", &mid),
-                                 &json!({ "ok": true, "imported": n, "urls": tokenhog_core::expose::advertised(&tokenhog_core::config::load()) }), now())),
-        Err(e) => (500, format!("{e}").into_bytes()),
     }
 }
 
@@ -325,8 +339,18 @@ pub fn disable() -> Result<()> {
 
 pub fn pair(name: Option<String>, host: Option<String>, ttl_min: i64, public: bool) -> Result<()> {
     let cfg = crate::config();
-    let port = port_from(&cfg).context("the hub is not enabled: run `tokenhog hub enable` first")?;
+    let relay = tokenhog_core::relay::Owner::from_config(&cfg).is_some();
     let short = !public && host.is_none();
+    if port_from(&cfg).is_none() && relay && short {
+        // relay only: nothing listens here, the code is the only way in
+        let conn = db::open(&paths::db_path())?;
+        let code = tokenhog_core::code::create(&conn, name.as_deref(), ttl_min)?;
+        anyhow::ensure!(tokenhog_core::code::parse(&code).is_some_and(|(n, _)| n.is_some()),
+            "the relay can't be reached, and this machine doesn't accept direct connections: try again, or `tokenhog hub enable`");
+        print_code(&code, ttl_min);
+        return Ok(());
+    }
+    let port = port_from(&cfg).context("the hub is not enabled: run `tokenhog hub enable` (same network) or `tokenhog relay enable` (any network) first")?;
     let host = match host {
         Some(h) => h,
         None if public => tokenhog_core::expose::public_url(&cfg)
@@ -337,9 +361,7 @@ pub fn pair(name: Option<String>, host: Option<String>, ttl_min: i64, public: bo
     let url = net::create_pairing(&conn, name.as_deref(), &net::host_port(&host, port), ttl_min)?;
     if short {
         let code = tokenhog_core::code::create(&conn, name.as_deref(), ttl_min)?;
-        println!("Pairing code (same network, valid {ttl_min} min, one use):\n\n  {code}\n");
-        println!("On the other machine, tell Claude Code \"join Tokenhog with code {code}\"");
-        println!("(with the Tokenhog plugin), or run:  tokenhog join {code} --install-agent\n");
+        print_code(&code, ttl_min);
         println!("If it can't find this machine, use the full join line instead:\n");
     } else {
         println!("Run this on the other machine (valid {ttl_min} min, one use):\n");
@@ -349,6 +371,14 @@ pub fn pair(name: Option<String>, host: Option<String>, ttl_min: i64, public: bo
     println!("Different network? `tokenhog hub pair --ssh user@host` sets up a tunnel and pairs in one go;");
     println!("`tokenhog doctor` lists every option.");
     Ok(())
+}
+
+fn print_code(code: &str, ttl_min: i64) {
+    let anywhere = tokenhog_core::code::parse(code).is_some_and(|(n, _)| n.is_some());
+    let (where_, ttl) = if anywhere { ("any network", ttl_min.min(10)) } else { ("same network", ttl_min) };
+    println!("Pairing code ({where_}, valid {ttl} min, one use):\n\n  {code}\n");
+    println!("On the other machine, tell Claude Code \"join Tokenhog with code {code}\"");
+    println!("(with the Tokenhog plugin), or run:  tokenhog join {code} --install-agent\n");
 }
 
 pub fn expose(tool: Option<String>, off: bool) -> Result<()> {

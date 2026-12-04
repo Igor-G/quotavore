@@ -184,6 +184,32 @@ pub fn open_json(key: &[u8; 32], aad: &[u8], sealed: &[u8], now_s: i64) -> Optio
     env.get("body").cloned()
 }
 
+/// Largest plaintext a compressed message may expand to (a batch is far smaller).
+const MAX_PLAIN: u64 = 64 * 1024 * 1024;
+
+/// Like `seal_json`, but zstd-compressed first: for messages that wait in the relay, where
+/// size counts against a cap. Readers tell the two apart by the first byte (`{` is JSON).
+pub fn seal_json_z(key: &[u8; 32], aad: &[u8], body: &Value, now_s: i64) -> Vec<u8> {
+    let env = serde_json::to_vec(&json!({ "ts": now_s, "body": body })).expect("serializable");
+    seal(key, aad, &zstd::bulk::compress(&env, 3).expect("compression cannot fail"))
+}
+
+/// Open a message that may have waited in the relay for days: no freshness check (relayed
+/// batches carry their own counter instead). Takes compressed or plain JSON.
+/// Returns (the sender's timestamp, body).
+pub fn open_json_relayed(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<(i64, Value)> {
+    let plain = open(key, aad, sealed)?;
+    let env: Value = if plain.first() == Some(&b'{') {
+        serde_json::from_slice(&plain).ok()?
+    } else {
+        use std::io::Read;
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(&plain[..]).ok()?.take(MAX_PLAIN).read_to_end(&mut out).ok()?;
+        serde_json::from_slice(&out).ok()?
+    };
+    Some((env.get("ts")?.as_i64()?, env.get("body")?.clone()))
+}
+
 /// AAD labels: bind each message to its purpose and to who it is for.
 pub fn aad(kind: &str, id: &str) -> Vec<u8> {
     format!("{PROTOCOL}:{kind}:{id}").into_bytes()
@@ -192,6 +218,19 @@ pub fn aad(kind: &str, id: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relayed_messages_open_compressed_or_plain_at_any_age() {
+        let k = [7u8; 32];
+        let a = aad("ingest", "m1");
+        let body = json!({ "tables": { "requests": vec![json!({"x": "y".repeat(50)}); 200] }, "batch": 3 });
+        let z = seal_json_z(&k, &a, &body, 1_000);
+        let plain = seal_json(&k, &a, &body, 1_000);
+        assert!(z.len() * 5 < plain.len(), "compressed {} vs {}", z.len(), plain.len());
+        assert_eq!(open_json_relayed(&k, &a, &z), Some((1_000, body.clone())));
+        assert_eq!(open_json_relayed(&k, &a, &plain), Some((1_000, body)));
+        assert!(open_json_relayed(&k, &aad("ingest", "m2"), &z).is_none());
+    }
 
     #[test]
     fn base32_roundtrip() {

@@ -23,6 +23,7 @@ pub mod net;
 pub mod paths;
 pub mod prefs;
 pub mod pricing;
+pub mod relay;
 pub mod remote;
 pub mod route;
 pub mod service;

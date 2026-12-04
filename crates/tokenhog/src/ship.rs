@@ -48,7 +48,7 @@ impl Hub {
         let h = cfg.get("hub")?;
         Some(Self {
             url: h.get("url")?.as_str()?.trim_end_matches('/').to_owned(),
-            urls: h.get("urls").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
+            urls: tokenhog_core::wire::clean_urls(h.get("urls")),
             machine_id: h.get("machine_id")?.as_str()?.to_owned(),
             key: key_from_hex(h.get("key")?.as_str()?)?,
         })
@@ -115,7 +115,8 @@ impl Shipper {
 
     fn remember_urls(&mut self, ack: &Value) {
         let Some(urls) = ack.get("urls").and_then(Value::as_array) else { return };
-        let urls: Vec<String> = urls.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        let _ = urls;
+        let urls = tokenhog_core::wire::clean_urls(ack.get("urls"));
         if urls != self.hub.urls {
             self.hub.urls = urls.clone();
             let mut cfg = crate::config();
@@ -163,8 +164,17 @@ impl Shipper {
     }
 }
 
-/// `tokenhog join 'tokenhog://host:port/SECRET'` on a non-main machine.
-pub fn join(url: &str, name: Option<String>, install_agent: bool) -> Result<()> {
+/// `tokenhog join K7QM-4TZP` or `tokenhog join 'tokenhog://host:port/SECRET'` on a non-main machine.
+pub fn join(url: &str, name: Option<String>, host: Option<String>, install_agent: bool) -> Result<()> {
+    if tokenhog_core::code::looks_like_code(url) {
+        if host.is_none() {
+            println!("looking for the main machine on this network…");
+        }
+        let j = tokenhog_core::code::join(url, name, host.as_deref())?;
+        let shown = j.base.split_once("://").map_or(j.base.as_str(), |(_, h)| h);
+        println!("paired with hub '{}' at {shown} as '{}'.", j.hub, j.machine);
+        return start_shipping(install_agent);
+    }
     let (base, pairing) = Pairing::parse(url).context("that is not a tokenhog join line (expected tokenhog://host:port/CODE)")?;
     let host = base.split_once("://").map_or(base.as_str(), |(_, h)| h).to_owned();
     let name = name.unwrap_or_else(crate::machine_name);
@@ -184,15 +194,12 @@ pub fn join(url: &str, name: Option<String>, install_agent: bool) -> Result<()> 
     };
     let reply = open_json(&pairing.key(), &aad("pair-ok", &id), &resp, now())
         .context("the hub's reply failed authentication: not the machine that created this code")?;
-    let got = |k: &str| reply.get(k).and_then(Value::as_str).map(str::to_owned);
-    let (mid, key, my_name) = (got("machine_id").context("no id")?, got("key").context("no key")?, got("name").context("no name")?);
+    let (my_name, hub) = tokenhog_core::code::remember(&base, &reply)?;
+    println!("paired with hub '{hub}' at {host} as '{my_name}'.");
+    start_shipping(install_agent)
+}
 
-    let mut cfg = crate::config();
-    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": got("hub"),
-                         "urls": reply.get("urls").cloned().unwrap_or(json!([])) });
-    cfg["machine"] = Value::String(my_name.clone());
-    crate::save_config(&cfg)?;
-    println!("paired with hub '{}' at {host} as '{my_name}'.", got("hub").unwrap_or_default());
+fn start_shipping(install_agent: bool) -> Result<()> {
     if tokenhog_core::service::installed() {
         tokenhog_core::service::restart()?;
         println!("the agent is shipping this machine's usage now.");

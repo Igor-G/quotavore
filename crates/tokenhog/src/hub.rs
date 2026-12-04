@@ -2,6 +2,8 @@
 //!
 //!   GET  /v1/health   unauthenticated liveness probe (no data)
 //!   POST /v1/pair     sealed with the one-time pairing key  -> sealed machine key
+//!   POST /v1/pake     a short code's first step (SPAKE2)    -> the hub's SPAKE2 message
+//!   UDP  <port>       `tokenhog-v1 find` -> port and name, only while a short code is open
 //!   POST /v1/ingest   sealed with that machine's key        -> sealed ack
 //!
 //! Everything except /health is sealed (see tokenhog_core::wire). The hub binds all
@@ -13,8 +15,9 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokenhog_core::rusqlite::{params, Connection, OptionalExtension};
 use tokenhog_core::wire::{self, aad, hex, key_from_hex, open_json, seal_json};
@@ -23,9 +26,16 @@ use tokenhog_core::{db, meter, net, paths, remote};
 const MAX_BODY: u64 = 32 * 1024 * 1024;
 const MAX_PAIR_BODY: u64 = 64 * 1024;
 
+/// Short-code key exchanges between their two steps: session -> (key, pairing id, started).
+type Pending = HashMap<String, ([u8; 32], String, Instant)>;
+const PENDING_MAX: usize = 32;
+const PENDING_TTL: Duration = Duration::from_secs(60);
+
 /// Is this caller allowed to send a body at all? (Cheap indexed lookups.)
-fn admitted(conn: &Connection, req: &tiny_http::Request) -> bool {
+fn admitted(conn: &Connection, req: &tiny_http::Request, pending: &Pending) -> bool {
     match req.url() {
+        "/v1/pake" => tokenhog_core::code::open_code(conn, now()).is_some(),
+        "/v1/pair" if header(req, "X-Tokenhog-Pake").is_some() => header(req, "X-Tokenhog-Pake").is_some_and(|s| pending.contains_key(&s)),
         "/v1/pair" => header(req, "X-Tokenhog-Pairing").is_some_and(|id| {
             conn.query_row("SELECT 1 FROM pairings WHERE pairing_id = ?1 AND used_at IS NULL AND expires_at >= ?2",
                            params![id, now()], |_| Ok(())).optional().ok().flatten().is_some()
@@ -78,8 +88,53 @@ fn handle_pair(conn: &Connection, req: &mut tiny_http::Request, body: &[u8], loc
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(hello) = open_json(&key, &aad("pair", &id), body, now()) else { return (403, b"bad pairing message".to_vec()) };
 
+    match register(conn, req, &hello, name, &id, local) {
+        Ok(v) => (200, seal_json(&key, &aad("pair-ok", &id), &v, now())),
+        Err(e) => (500, format!("{e}").into_bytes()),
+    }
+}
+
+/// Short code, step 1: the joiner's SPAKE2 message in, ours out. The key is kept for step 2.
+fn handle_pake(conn: &Connection, body: &[u8], pending: &mut Pending) -> (u16, Vec<u8>) {
+    let Some((pairing_id, code)) = tokenhog_core::code::open_code(conn, now()) else { return (403, b"no open code".to_vec()) };
+    let msg = serde_json::from_slice::<Value>(body).ok()
+        .and_then(|v| v.get("msg").and_then(Value::as_str).and_then(wire::unhex));
+    let Some(msg) = msg else { return (400, b"bad request".to_vec()) };
+    let Some((ours, key)) = tokenhog_core::code::hub_exchange(&code, &msg) else { return (400, b"bad key message".to_vec()) };
+    pending.retain(|_, (_, _, at)| at.elapsed() < PENDING_TTL);
+    if pending.len() >= PENDING_MAX {
+        return (429, b"busy, try again".to_vec());
+    }
+    let session = hex(&wire::random_bytes::<12>());
+    pending.insert(session.clone(), (key, pairing_id, Instant::now()));
+    (200, json!({ "session": session, "msg": hex(&ours) }).to_string().into_bytes())
+}
+
+/// Short code, step 2: the hello sealed with the agreed key. If it doesn't open, the
+/// joiner had another code: that counts as a wrong guess.
+fn handle_pake_pair(conn: &Connection, req: &tiny_http::Request, body: &[u8], local: &str, pending: &mut Pending) -> (u16, Vec<u8>) {
+    let Some(session) = header(req, "X-Tokenhog-Pake") else { return (400, vec![]) };
+    let Some((key, pairing_id, _)) = pending.remove(&session) else { return (403, b"unknown session".to_vec()) };
+    let Some(hello) = open_json(&key, &aad("pair", &session), body, now()) else {
+        tokenhog_core::code::failed(conn, &pairing_id, now());
+        return (403, b"wrong code".to_vec());
+    };
+    // still open? (it may have been used, cancelled or replaced since step 1)
+    if tokenhog_core::code::open_code(conn, now()).is_none_or(|(id, _)| id != pairing_id) {
+        return (403, b"code used or expired".to_vec());
+    }
+    let name: Option<String> = conn.query_row("SELECT name FROM pairings WHERE pairing_id = ?1", [&pairing_id], |r| r.get(0)).optional().ok().flatten().flatten();
+    match register(conn, req, &hello, name, &pairing_id, local) {
+        Ok(v) => (200, seal_json(&key, &aad("pair-ok", &session), &v, now())),
+        Err(e) => (500, format!("{e}").into_bytes()),
+    }
+}
+
+/// Add the machine that proved it holds a pairing code; marks the code used.
+fn register(conn: &Connection, req: &tiny_http::Request, hello: &Value, name: Option<String>, pairing_id: &str, local: &str) -> Result<Value> {
+    let id = pairing_id;
     let wanted = name.or_else(|| hello.get("name").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
-    let res = (|| -> Result<Value> {
+    {
         let name = unique_name(conn, &wanted, local)?;
         let machine_id = hex(&wire::random_bytes::<8>());
         let mkey: [u8; 32] = wire::random_bytes();
@@ -91,13 +146,11 @@ fn handle_pair(conn: &Connection, req: &mut tiny_http::Request, body: &[u8], loc
                     now(), req.remote_addr().map(|a| a.ip().to_string())],
         )?;
         conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![now(), id])?;
+        // a short code shown next to this join line has done its job too
+        conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now()])?;
         eprintln!("tokenhog hub: paired machine '{name}' ({machine_id})");
         Ok(json!({ "machine_id": machine_id, "key": hex(&mkey), "name": name, "hub": local,
                    "urls": tokenhog_core::expose::advertised(&tokenhog_core::config::load()) }))
-    })();
-    match res {
-        Ok(v) => (200, seal_json(&key, &aad("pair-ok", &id), &v, now())),
-        Err(e) => (500, format!("{e}").into_bytes()),
     }
 }
 
@@ -176,12 +229,17 @@ pub struct Running {
     pub addr: String,
     server: std::sync::Arc<tiny_http::Server>,
     thread: Option<std::thread::JoinHandle<()>>,
+    finder: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 impl Running {
     pub fn stop(mut self) {
         self.server.unblock();
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some((stop, t)) = self.finder.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = t.join();
         }
     }
@@ -193,15 +251,30 @@ pub fn spawn(bind: &str, port: u16, local_name: String) -> Result<Running> {
         .map_err(|e| anyhow::anyhow!("hub could not listen on {bind}:{port}: {e}"))?);
     let mut conn = db::open(&paths::db_path())?;
     eprintln!("tokenhog hub: listening on {bind}:{port}");
+    // answer short-code broadcasts on the same port (UDP); nothing else is said over it
+    let finder = match std::net::UdpSocket::bind((bind, port)) {
+        Ok(sock) => {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (s, c, name) = (stop.clone(), db::open(&paths::db_path())?, local_name.clone());
+            let t = std::thread::Builder::new().name("tokenhog-find".into())
+                .spawn(move || tokenhog_core::code::responder(sock, c, port, name, s))?;
+            Some((stop, t))
+        }
+        Err(e) => {
+            eprintln!("tokenhog hub: short codes can't be found on this network (UDP {bind}:{port}: {e})");
+            None
+        }
+    };
     let srv = server.clone();
     let thread = std::thread::Builder::new().name("tokenhog-hub".into()).spawn(move || {
+        let mut pending: Pending = HashMap::new();
         for mut req in srv.incoming_requests() {
-            if req.method().as_str() == "POST" && !admitted(&conn, &req) {
-                let msg: &[u8] = if req.url() == "/v1/pair" { b"pairing code used or expired (or never issued)" } else { b"unknown machine (re-pair it)" };
+            if req.method().as_str() == "POST" && !admitted(&conn, &req, &pending) {
+                let msg: &[u8] = if req.url() == "/v1/pair" || req.url() == "/v1/pake" { b"pairing code used or expired (or never issued)" } else { b"unknown machine (re-pair it)" };
                 reply(req, 403, msg.to_vec());
                 continue;
             }
-            let limit = if req.url() == "/v1/pair" { MAX_PAIR_BODY } else { MAX_BODY };
+            let limit = if req.url() == "/v1/pair" || req.url() == "/v1/pake" { MAX_PAIR_BODY } else { MAX_BODY };
             let mut body = Vec::new();
             if req.as_reader().take(limit).read_to_end(&mut body).is_err() {
                 reply(req, 400, vec![]);
@@ -212,6 +285,8 @@ pub fn spawn(bind: &str, port: u16, local_name: String) -> Result<Running> {
             let (code, out) = match (method.as_str(), url.as_str()) {
                 ("GET", "/v1/health") => (200, json!({ "service": "tokenhog-hub", "protocol": wire::PROTOCOL,
                                                         "version": env!("CARGO_PKG_VERSION") }).to_string().into_bytes()),
+                ("POST", "/v1/pake") => handle_pake(&conn, &body, &mut pending),
+                ("POST", "/v1/pair") if header(&req, "X-Tokenhog-Pake").is_some() => handle_pake_pair(&conn, &req, &body, &local_name, &mut pending),
                 ("POST", "/v1/pair") => handle_pair(&conn, &mut req, &body, &local_name),
                 ("POST", "/v1/ingest") => handle_ingest(&mut conn, &req, &body),
                 ("POST", "/v1/ping") => handle_ping(&conn, &req, &body),
@@ -220,7 +295,7 @@ pub fn spawn(bind: &str, port: u16, local_name: String) -> Result<Running> {
             reply(req, code, out);
         }
     })?;
-    Ok(Running { addr: bind.to_owned(), server, thread: Some(thread) })
+    Ok(Running { addr: bind.to_owned(), server, thread: Some(thread), finder })
 }
 
 // ---- commands ----------------------------------------------------------------------
@@ -251,6 +326,7 @@ pub fn disable() -> Result<()> {
 pub fn pair(name: Option<String>, host: Option<String>, ttl_min: i64, public: bool) -> Result<()> {
     let cfg = crate::config();
     let port = port_from(&cfg).context("the hub is not enabled: run `tokenhog hub enable` first")?;
+    let short = !public && host.is_none();
     let host = match host {
         Some(h) => h,
         None if public => tokenhog_core::expose::public_url(&cfg)
@@ -259,7 +335,15 @@ pub fn pair(name: Option<String>, host: Option<String>, ttl_min: i64, public: bo
     };
     let conn = db::open(&paths::db_path())?;
     let url = net::create_pairing(&conn, name.as_deref(), &net::host_port(&host, port), ttl_min)?;
-    println!("Run this on the other machine (valid {ttl_min} min, one use):\n");
+    if short {
+        let code = tokenhog_core::code::create(&conn, name.as_deref(), ttl_min)?;
+        println!("Pairing code (same network, valid {ttl_min} min, one use):\n\n  {code}\n");
+        println!("On the other machine, tell Claude Code \"join Tokenhog with code {code}\"");
+        println!("(with the Tokenhog plugin), or run:  tokenhog join {code} --install-agent\n");
+        println!("If it can't find this machine, use the full join line instead:\n");
+    } else {
+        println!("Run this on the other machine (valid {ttl_min} min, one use):\n");
+    }
     println!("  tokenhog join '{url}' --install-agent\n");
     println!("Not installed there yet? Install tokenhog first, then run the line above.");
     println!("Different network? `tokenhog hub pair --ssh user@host` sets up a tunnel and pairs in one go;");
@@ -364,4 +448,56 @@ pub fn machines() -> Result<()> {
     }
     let _ = Duration::ZERO;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokenhog_core::code::{self, Attempt};
+
+    /// A real hub on loopback, in a home of its own: find it, guess wrong, pair, and the code is spent.
+    #[test]
+    fn short_code_pairing_end_to_end() {
+        let home = std::env::temp_dir().join(format!("tokenhog-hubtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: the only test in this binary that touches the environment
+        unsafe { std::env::set_var("TOKENHOG_HOME", &home) };
+        let conn = db::open(&paths::db_path()).unwrap();
+        let port = 47_900 + (std::process::id() % 90) as u16;
+        let run = spawn("127.0.0.1", port, "main-mac".into()).unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // nothing open: no answer to a broadcast, and step 1 is refused
+        assert!(code::discover(port, Duration::from_millis(600)).is_empty());
+        let c = code::create(&conn, Some("linux-box"), 15).unwrap();
+        let found = code::discover(port, Duration::from_millis(900));
+        assert_eq!(found.iter().map(|f| f.base.as_str()).collect::<Vec<_>>(), [base.as_str()], "{found:?}");
+        assert_eq!(found[0].name, "main-mac");
+
+        // a wrong code doesn't pair, and counts against the code
+        let hello = code::hello("joiner");
+        assert!(matches!(code::try_hub(&base, "AAAA-AAAA", &hello).unwrap(), Attempt::WrongCode));
+        let fails: i64 = conn.query_row("SELECT failures FROM pairings WHERE code = ?1", [&c], |r| r.get(0)).unwrap();
+        assert_eq!(fails, 1);
+
+        // the right one does, with the name chosen on the hub, and only once
+        let Attempt::Paired(reply) = code::try_hub(&base, &c.to_lowercase().replace('-', " "), &hello).unwrap() else { panic!("not paired") };
+        let mid = reply["machine_id"].as_str().unwrap().to_owned();
+        assert_eq!(reply["name"], "linux-box");
+        assert_eq!(reply["hub"], "main-mac");
+        let name: String = conn.query_row("SELECT name FROM machines WHERE machine_id = ?1", [&mid], |r| r.get(0)).unwrap();
+        assert_eq!(name, "linux-box");
+        assert!(matches!(code::try_hub(&base, &c, &hello).unwrap(), Attempt::WrongCode));
+        assert!(code::discover(port, Duration::from_millis(600)).is_empty());
+
+        // three wrong guesses cancel a code
+        let c2 = code::create(&conn, None, 15).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(code::try_hub(&base, "BBBB-BBBB", &hello).unwrap(), Attempt::WrongCode));
+        }
+        assert!(matches!(code::try_hub(&base, &c2, &hello).unwrap(), Attempt::WrongCode));
+        run.stop();
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

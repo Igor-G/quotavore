@@ -20,7 +20,7 @@ const ORIGINS = [
 // tab: now | limit | fixes, or a page under Settings: settings | machines | advanced
 const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
-  pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, known: [], joined: null, busy: false, log: [], result: null, error: null } };
+  pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null, busy: false, log: [], result: null, error: null } };
 
 // ---- formatting -------------------------------------------------------------------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -581,17 +581,28 @@ function renderPair(s, d) {
   if (P.mode === "net") {
     h += renderPublic(d);
   } else if (P.mode === "lan") {
-    if (!s.hub_port) {
-      h += `<p class="note">Turn on “Accept other machines” above first.</p>`;
-    } else {
-      h += `<label class="field"><span>Reach this Mac at</span><select id="pair-host">${addrs.map((a) => `<option value="${esc(a.ip)}" ${a.ip === P.host ? "selected" : ""}>${esc(a.ip)} · ${kind[a.kind]} (${esc(a.iface)})</option>`).join("")}<option value="__custom" ${P.custom ? "selected" : ""}>Other address or relay…</option></select></label>`;
+    h += `<div class="acts"><button class="btn primary" data-pairshort>${P.short ? "New code" : "Create code"}</button></div>`;
+    if (!s.hub_port && !P.short) h += `<p class="note">This also turns on “Accept other machines”, so machines on your network can reach this Mac.</p>`;
+    if (P.short) {
+      const say = `Join Tokenhog with code ${P.short.code}`;
+      const cmd = `tokenhog join ${P.short.code} --install-agent`;
+      h += `<div class="bigcode" aria-label="Pairing code">${esc(P.short.code)}</div>
+        <p class="note">On the other machine (same network, valid 15 min, one use), ask Claude Code:</p>
+        <div class="cmd"><code>${esc(say)}</code><button class="btn" data-copy="${esc(say)}">Copy</button></div>
+        <p class="note">That needs the Tokenhog plugin: <code>/plugin install tokenhog --marketplace Igor-G/tokenhog</code>. Or, with Tokenhog installed, in a terminal:</p>
+        <div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}">Copy</button></div>
+        <p class="note">${P.joined ? `<span class="status good">✓ ${esc(P.joined)} paired</span>` : "Waiting for it to connect…"}</p>`;
+    }
+    if (s.hub_port) {
+      h += `<details class="more" data-k="pairline"><summary>It can't find this Mac? Use a join line</summary>
+        <label class="field"><span>Reach this Mac at</span><select id="pair-host">${addrs.map((a) => `<option value="${esc(a.ip)}" ${a.ip === P.host ? "selected" : ""}>${esc(a.ip)} · ${kind[a.kind]} (${esc(a.iface)})</option>`).join("")}<option value="__custom" ${P.custom ? "selected" : ""}>Other address or relay…</option></select></label>`;
       if (P.custom) h += `<label class="field"><span>Address</span><input id="pair-custom" placeholder="host or host:port" value="${esc(P.customHost || "")}" spellcheck="false"></label>`;
-      h += `<div class="acts"><button class="btn primary" data-paircode>Create join code</button></div>`;
-      if (P.code) {
-        h += `<p class="note">On the other machine, with tokenhog installed, run (one use, valid 15 min):</p>
-          <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>
-          <p class="note">${P.joined ? `<span class="status good">✓ ${esc(P.joined)} paired</span>` : "Waiting for it to connect…"}</p>`;
+      h += `<div class="acts"><button class="btn" data-paircode>Create join line</button></div>`;
+      if (P.code && !P.code.public) {
+        h += `<p class="note">On the other machine, with Tokenhog installed, run (one use, valid 15 min):</p>
+          <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>`;
       }
+      h += `</details>`;
     }
   } else {
     h += `<label class="field"><span>SSH to</span><input id="pair-target" placeholder="user@host or ~/.ssh/config alias" value="${esc(P.target)}" spellcheck="false" autocapitalize="off"></label>
@@ -608,6 +619,17 @@ function renderPair(s, d) {
     if (P.error) h += `<p class="note"><span class="status crit">✕</span> ${esc(P.error)}</p>`;
   }
   return h + `</div></div>`;
+}
+
+// The other direction: this Mac sends its usage to another machine that shows a code.
+function renderJoin(s) {
+  const P = state.pair;
+  const others = s.machines.filter((m) => !m.this).length;
+  return `<details class="more" data-k="joinother" ${P.joinCode ? "open" : ""}><summary>Send this Mac's usage to another machine instead</summary><div class="list"><div class="steps">
+    <p class="note">On the main machine, open Tokenhog › Settings › Machines › Create code. Then type the code here (same network).${others ? " This Mac collects other machines' usage now: they'd need to pair with the new main machine." : ""}</p>
+    <label class="field"><span>Code</span><input id="join-code" placeholder="K7QM-4TZP" value="${esc(P.joinCode)}" spellcheck="false" autocapitalize="characters" autocomplete="off"></label>
+    <div class="acts"><button class="btn primary" data-joincode ${P.joining ? "disabled" : ""}>${P.joining ? "Looking for it…" : "Join"}</button></div>
+  </div></div></details>`;
 }
 
 // Internet: a public tunnel to this hub through a tool on this Mac, then join codes for that address.
@@ -664,6 +686,7 @@ function renderMachines(s) {
       <span class="meta">${esc(t.state)}${t.error ? " · " + esc(t.error) : ""}</span></div>`).join("") + `</div>`;
   }
   h += renderPair(s, d);
+  h += renderJoin(s);
   h += `<h3>Connection check <span class="aside"><button class="link" data-redoctor>Run again</button></span></h3>`;
   h += d ? renderChecks(d) : `<div class="list"><div class="empty">Checking…</div></div>`;
   return h;
@@ -711,7 +734,7 @@ async function load(fresh = false) {
   }
   if (state.tab === "machines" && (fresh || Date.now() - state.doctorAt > 15000)) loadDoctor();
   const P = state.pair;
-  if (P.code && !P.joined && state.snap) {
+  if ((P.code || P.short) && !P.joined && state.snap) {
     const added = state.snap.machines.find((m) => !m.this && !P.known.includes(m.name));
     if (added) { P.joined = added.name; toast(added.name + " paired"); render(); }
   }
@@ -807,6 +830,28 @@ document.addEventListener("click", async (e) => {
       P.joined = null;
       render();
     } catch (e) { toast(String(e)); }
+    return;
+  }
+  if ("pairshort" in d) {
+    const P = state.pair;
+    return act(async () => {
+      const r = await invoke("pair_short", { name: P.name });
+      P.short = r; P.known = state.snap.machines.map((m) => m.name); P.joined = null;
+      if (r.enabled != null) setTimeout(loadDoctor, 1500);
+      await load(true);
+    });
+  }
+  if ("joincode" in d) {
+    const P = state.pair;
+    if (!/^[\s-]*([0-9a-z][\s-]*){8}$/i.test(P.joinCode)) { toast("A code has 8 letters and digits, like K7QM-4TZP"); return; }
+    P.joining = true; render();
+    try {
+      const r = await invoke("join_code", { code: P.joinCode });
+      P.joinCode = "";
+      toast(`Paired with ${r.hub} as ${r.machine}: this Mac's usage goes there now.`);
+    } catch (e) { toast(String(e)); }
+    P.joining = false;
+    await load(true);
     return;
   }
   if ("pairssh" in d) {
@@ -913,6 +958,7 @@ document.addEventListener("input", (e) => {
   if (id === "pair-name") P.name = e.target.value;
   if (id === "pair-target") P.target = e.target.value;
   if (id === "pair-custom") P.customHost = e.target.value;
+  if (id === "join-code") P.joinCode = e.target.value;
   if (id === "pub-url") P.ownUrl = e.target.value;
 });
 document.addEventListener("change", (e) => {

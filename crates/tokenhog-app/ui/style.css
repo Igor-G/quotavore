@@ -273,6 +273,7 @@ html.vibrant .av .dot { box-shadow: none; }
 .foot { display: flex; align-items: center; gap: 4px; padding: 2px 4px 8px; color: var(--text-3); font-size: 12px; }
 .foot #updated { flex: 1; }
 .foot .link { margin-left: 0; font-size: 12px; }
+.bigcode { margin: 10px 0 6px; text-align: center; font: 600 26px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.12em; user-select: all; }
 .cmd { display: flex; align-items: center; gap: 6px; margin: 4px 0 8px; padding: 6px 6px 6px 10px; border-radius: 10px; background: var(--fill); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .cmd code { flex: 1; overflow-x: auto; white-space: nowrap; user-select: text; }
 .cmd .btn { font: 550 12px -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: var(--group); }

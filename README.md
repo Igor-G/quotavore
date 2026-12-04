@@ -33,7 +33,26 @@ account and sends nothing to anyone.
 
 ## Install
 
-**macOS and Linux**, one line:
+**From Claude Code** (easiest, any system): type
+
+```
+/plugin install tokenhog --marketplace Igor-G/tokenhog
+```
+
+then ask Claude to "install Tokenhog". It says what will change, asks, and runs the installer below.
+
+**Every machine you sign in on:** at claude.ai, go to Customize > Plugins > Add > Add marketplace,
+enter `Igor-G/tokenhog`, and turn on the Tokenhog plugin. Claude Code then picks it up on every computer
+where you sign in with that claude.ai account (Claude Code 2.1.273 or later; not when it signs in with an
+API key). On a machine that doesn't have Tokenhog yet, a new session says so once a day, and "install
+Tokenhog" does the rest. It never installs anything without a yes, and it stays quiet in Cowork and
+cloud sessions, which run in a VM rather than on your computer.
+
+**Organisations** (Team or Enterprise): an Owner can make the plugin available to members, or install
+it for them by default, under Organization settings > Plugins & skills. It can also be set through
+Claude Code's managed settings (`extraKnownMarketplaces` and `enabledPlugins`).
+
+**macOS and Linux**, one line in a terminal:
 
 ```sh
 curl -fsSL https://github.com/Igor-G/tokenhog/releases/latest/download/install.sh | sh
@@ -102,21 +121,25 @@ tokenhog alerts on            # warn before a plan limit runs out
 
 ### More than one machine
 
-On the main machine:
+On the main machine, open the app's Settings › Machines › **Create code** (or run `tokenhog hub pair`).
+It shows a short code like `K7QM-4TZP`, valid for 15 minutes and one use.
+
+On the other machine, on the same network, ask Claude Code (with the plugin above) to
+"join Tokenhog with code K7QM-4TZP". Or, with Tokenhog installed:
 
 ```sh
-tokenhog hub enable
-tokenhog hub pair --name laptop-2      # prints a one-time join line
+tokenhog join K7QM-4TZP --install-agent
 ```
 
-On the other machine, after installing:
+Another Mac can also type the code into its own app (Settings › Machines › Send this Mac's usage to
+another machine).
 
-```sh
-tokenhog join 'tokenhog://…' --install-agent
-```
-
-If the machines aren't on the same network, `tokenhog hub pair --ssh user@host` sets up an SSH tunnel
-and pairs in one step. `tokenhog doctor` checks connectivity and says what to fix.
+The other machine finds the main one with a local network broadcast. The code itself never crosses
+the network: both sides prove they know it (SPAKE2), so someone listening can't learn it, and three
+wrong guesses cancel it. If the broadcast doesn't get through (separate subnets, a firewall), use
+the full join line the main machine also shows: `tokenhog join 'tokenhog://…' --install-agent`.
+On different networks, `tokenhog hub pair --ssh user@host` sets up an SSH tunnel and pairs in one
+step. `tokenhog doctor` checks connectivity and says what to fix.
 
 ### Optional hooks
 

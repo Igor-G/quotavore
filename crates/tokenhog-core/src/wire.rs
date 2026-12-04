@@ -84,7 +84,7 @@ pub fn unb32(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn derive(label: &str, secret: &[u8]) -> [u8; 32] {
+pub fn derive(label: &str, secret: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PROTOCOL.as_bytes());
     h.update([0]);
@@ -92,6 +92,21 @@ fn derive(label: &str, secret: &[u8]) -> [u8; 32] {
     h.update([0]);
     h.update(secret);
     h.finalize().into()
+}
+
+/// Hub addresses from a sealed message, kept only if they are plain http(s) addresses:
+/// at most 8, no credentials, nothing but a host and port. Sealing already proves the hub
+/// sent them; this keeps a buggy or odd value from ever being dialled.
+pub fn clean_urls(v: Option<&Value>) -> Vec<String> {
+    let ok = |u: &str| {
+        let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"));
+        rest.is_some_and(|r| {
+            let r = r.trim_end_matches('/');
+            !r.is_empty() && u.len() <= 200
+                && r.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        })
+    };
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter(|u| ok(u)).take(8).map(str::to_owned).collect()).unwrap_or_default()
 }
 
 pub struct Pairing {
@@ -203,6 +218,9 @@ mod tests {
         assert_eq!(q.id(), p.id());
         assert!(Pairing::parse("http://x/y").is_none());
         assert!(Pairing::parse("tokenhog://host/TOOSHORT").is_none());
+        let urls = clean_urls(Some(&json!(["http://10.0.0.2:47800", "https://hub.example.com/", "file:///etc/passwd",
+                                           "http://user:pw@evil.example", "https://evil.example/path?x", "javascript:alert(1)", 7])));
+        assert_eq!(urls, ["http://10.0.0.2:47800", "https://hub.example.com/"]);
     }
 
     #[test]

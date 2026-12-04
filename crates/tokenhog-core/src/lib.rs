@@ -8,6 +8,7 @@ pub mod actions;
 pub mod brand;
 pub mod advise;
 pub mod calib;
+pub mod code;
 pub mod coldtrim;
 pub mod config;
 pub mod dash;

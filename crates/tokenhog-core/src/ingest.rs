@@ -91,9 +91,10 @@ impl Ingestor {
     pub fn ingest_transcript(&mut self, path: &Path) -> Result<Stats> {
         let mut st = Stats { files_seen: 1, ..Default::default() };
         let key = path.to_string_lossy().into_owned();
-        let len = match fs::metadata(path) {
-            Ok(m) => m.len(),
-            Err(_) => return Ok(st),
+        // never through a symlink: a container that shares its transcripts could point one anywhere
+        let len = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => return Ok(st),
         };
         let (mut offset, origin, mut turn) = db::file_state(&self.conn, &key)?;
         let mut origin = origin.unwrap_or_else(|| "human".into());
@@ -248,7 +249,9 @@ impl Ingestor {
     /// the meter spool, and the live-session registry.
     pub fn sweep(&mut self) -> Result<Stats> {
         let mut files = Vec::new();
-        walk_jsonl(&paths::projects_dir(), &mut files);
+        for root in paths::transcript_roots() {
+            walk_jsonl(&root, &mut files);
+        }
         let mut st = Stats::default();
         for f in &files {
             match self.ingest_transcript(f) {

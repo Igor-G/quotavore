@@ -141,6 +141,33 @@ the full join line the main machine also shows: `tokenhog join 'tokenhog://…' 
 On different networks, `tokenhog hub pair --ssh user@host` sets up an SSH tunnel and pairs in one
 step. `tokenhog doctor` checks connectivity and says what to fix.
 
+### Containers and sandboxes
+
+Sessions in Claude Code's own sandbox (`/sandbox`) or auto mode are already counted: they write to
+the usual `~/.claude`. So are [ClaudeBox](https://github.com/RchGrav/claudebox) sessions, which
+Tokenhog finds in `~/.claudebox` on its own.
+
+A dev container or Docker container keeps its transcripts inside, out of sight. To count them,
+share only the transcripts folder with the host by adding this to `devcontainer.json` (the user is
+`node` in Anthropic's reference container; change the target path for another user):
+
+```jsonc
+"initializeCommand": "mkdir -p \"${localEnv:HOME}${localEnv:USERPROFILE}/.tokenhog/containers/${localWorkspaceFolderBasename}\"",
+"mounts": [
+  "source=${localEnv:HOME}${localEnv:USERPROFILE}/.tokenhog/containers/${localWorkspaceFolderBasename},target=/home/node/.claude/projects,type=bind"
+]
+```
+
+For `docker run`, the same is `-v ~/.tokenhog/containers/NAME:/home/node/.claude/projects`.
+The container's login and settings stay inside it, and it can't see your other conversations.
+Tokenhog reads every folder under `~/.tokenhog/containers`, and doesn't follow symlinks there, so
+a container can't point it at other files. A session copied into `~/.claude` as well (for example
+by `devc sync`) is counted once. For any other folder of transcripts, list the Claude config
+folders in `claude_dirs` in Tokenhog's `config.json`.
+
+Machines off your network (cloud sandboxes, Codespaces, a server elsewhere) need a way to reach the
+main machine; today that's the SSH option above.
+
 ### Optional hooks
 
 Two recommendations install Claude Code hooks when they're worth it on your data. Both are opt-in

@@ -423,16 +423,26 @@ fn agent(once: bool) -> Result<()> {
     use notify::{RecursiveMode, Watcher};
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
-    let projects = paths::projects_dir();
+    let roots = paths::transcript_roots();
+    let projects = roots[0].clone();
     let spool = paths::spool_dir();
     let live = paths::live_sessions_dir();
     std::fs::create_dir_all(&spool)?;
     watcher.watch(&projects, RecursiveMode::Recursive)?;
+    // folders from containers and ClaudeBox; ones that appear later are picked up by the sweep
+    for r in &roots[1..] {
+        if let Err(e) = watcher.watch(r, RecursiveMode::Recursive) {
+            eprintln!("tokenhog agent: can't watch {}: {e}", r.display());
+        }
+    }
     watcher.watch(&spool, RecursiveMode::NonRecursive)?;
     if live.exists() {
         watcher.watch(&live, RecursiveMode::NonRecursive)?;
     }
     eprintln!("tokenhog agent: watching {} (event-driven; full sweep every 60s)", projects.display());
+    for r in &roots[1..] {
+        eprintln!("tokenhog agent: also watching {}", r.display());
+    }
 
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_auto = Instant::now() - Duration::from_secs(3000); // first check ~10 min after start

@@ -193,6 +193,13 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   only plain `http(s)://host[:port]` values (no credentials, paths or other schemes, at most 8).
   The plugin's skills use only codes the user typed into the conversation, and install only from
   the official release address.
+- **Transcripts from containers** (`paths::transcript_roots`): besides `~/.claude/projects`, the agent
+  reads ClaudeBox slots (`~/.claudebox/projects/*/*/.claude/projects`), every folder under
+  `~/.tokenhog/containers` (a container mounts one over its `~/.claude/projects`, so only transcripts
+  reach the host and its login stays inside), and `claude_dirs` from config.json. Requests are keyed
+  by (requestId, message.id), so a session found in two places counts once. These folders are
+  writable by the container, so the agent never reads a transcript through a symlink. Docker volumes
+  aren't read directly: on macOS they live inside Docker's VM.
 - **The plugin suggests, never installs.** Its SessionStart hook (`plugin/scripts/suggest-install.sh`)
   speaks only when Tokenhog is missing, at most once a day per machine, and never in Cowork or cloud
   sessions (`CLAUDE_CODE_ENTRYPOINT` local-agent/cowork/remote, or `CLAUDE_CODE_REMOTE`). When it

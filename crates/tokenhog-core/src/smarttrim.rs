@@ -123,7 +123,7 @@ fn target_of(name: &str, input: &Value) -> String {
 /// (tokens, first line) of a tool result's content.
 fn measure(c: &Value) -> (f64, String) {
     match c {
-        Value::String(s) => (s.len() as f64 / 4.0, s.lines().find(|l| !l.trim().is_empty()).map(|l| one_line(l, 60)).unwrap_or_default()),
+        Value::String(s) => (s.len() as f64 / crate::advise::BYTES_PER_TOKEN, s.lines().find(|l| !l.trim().is_empty()).map(|l| one_line(l, 60)).unwrap_or_default()),
         Value::Array(bs) => {
             let mut t = 0.0;
             let mut first = String::new();
@@ -132,7 +132,7 @@ fn measure(c: &Value) -> (f64, String) {
                     Some("image") => t += TOKENS_PER_IMAGE,
                     _ => {
                         let s = b.get("text").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| b.to_string());
-                        t += s.len() as f64 / 4.0;
+                        t += s.len() as f64 / crate::advise::BYTES_PER_TOKEN;
                         if first.is_empty() {
                             first = s.lines().find(|l| !l.trim().is_empty()).map(|l| one_line(l, 60)).unwrap_or_default();
                         }
@@ -141,7 +141,7 @@ fn measure(c: &Value) -> (f64, String) {
             }
             (t, first)
         }
-        v => (v.to_string().len() as f64 / 4.0, String::new()),
+        v => (v.to_string().len() as f64 / crate::advise::BYTES_PER_TOKEN, String::new()),
     }
 }
 
@@ -285,7 +285,7 @@ pub struct Picks {
 
 impl Picks {
     pub fn tokens(&self) -> f64 {
-        self.drop.iter().map(|p| p.tokens).sum()
+        self.drop.iter().map(|p| p.tokens).sum::<f64>() + 0.0
     }
 }
 
@@ -638,7 +638,7 @@ mod tests {
         let ids: Vec<_> = d.candidates.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, ["t1", "t3"]);
         assert!(d.candidates[0].superseded && !d.candidates[1].superseded);
-        assert!(d.text.contains("#0 Bash \"cargo test\" ~2003tok superseded | \"error[E0308]\""), "{}", d.text);
+        assert!(d.text.contains("#0 Bash \"cargo test\" ~3205tok superseded | \"error[E0308]\""), "{}", d.text);
         assert!(d.text.contains("T2 USER: now the docs"));
     }
 
@@ -662,7 +662,7 @@ mod tests {
         let (out, n, tokens) = fork_lines(&lines(), "old", "new", "✂ Fix the build", &drop, &stash).unwrap();
         // only t1: t2 is an edit, t4 is in the last two turns
         assert_eq!(n, 1);
-        assert!((tokens - 2003.0).abs() < 1.0);
+        assert!((tokens - 3204.8).abs() < 1.0);
         let types: Vec<_> = out.iter().map(|l| l["type"].as_str().unwrap()).collect();
         assert!(!types.contains(&"api-request") && types[0] == "user" && *types.last().unwrap() == "custom-title");
         assert_eq!(out.last().unwrap()["customTitle"], "✂ Fix the build");
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(r1["parentUuid"], a1["uuid"]);
         assert_eq!(r1["sourceToolAssistantUUID"], a1["uuid"]);
         let stub = r1["message"]["content"][0]["content"].as_str().unwrap();
-        assert!(stub.starts_with("[Output removed by Tokenhog to save context: Bash cargo test, ~2003 tokens (re-ran later)."), "{stub}");
+        assert!(stub.starts_with("[Output removed by Tokenhog to save context: Bash cargo test, ~3205 tokens (re-ran later)."), "{stub}");
         assert_eq!(r1["toolUseResult"]["trimmed_by"], "tokenhog");
         assert!(std::fs::read_to_string(stash.join("t1.json")).unwrap().contains("error[E0308]"));
         // thinking, the edit's result and the recent read are untouched

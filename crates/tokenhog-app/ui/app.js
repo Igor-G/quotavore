@@ -409,6 +409,9 @@ function recRow(r) {
   let acts;
   if (r.applied) {
     acts = `<div class="acts"><button class="btn" data-undo="${esc(r.applied)}">${habit ? "Stop tracking" : "Undo"}</button><span class="note">${habit ? "Measured day by day under Applied." : "Takes effect in new sessions."}</span></div>`;
+  } else if (!habit && r.elsewhere) {
+    const on = r.elsewhere.length ? r.elsewhere.map(esc).join(", ") : "the machines it comes from";
+    acts = `<div class="acts"><span class="note">Comes from sessions on ${on}. Apply it there: it changes files on that machine.</span>${hide}</div>`;
   } else if (!habit) {
     acts = state.confirm === r.id
       ? `<div class="preview">${r.preview.map((p) => `<p>${esc(home(p.replace(/^would (set|create|edit) /, "$1 ")))}</p>`).join("")}<p class="note">A backup is made first. Undo restores it exactly.</p></div>

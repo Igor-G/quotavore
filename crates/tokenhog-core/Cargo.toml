@@ -18,4 +18,5 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.2"
+spake2 = "0.4"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }

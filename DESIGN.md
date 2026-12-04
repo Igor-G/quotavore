@@ -179,6 +179,25 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   advance after the hub's sealed ack. Retries never double count (meter has a unique index).
 - Hub import validates column names against its schema and overwrites `machine` with the authenticated
   name (no SQL injection, no impersonation). Remote meter readings lift the hub's shared meter.
+- **Short codes** (`code.rs`): `K7QM-4TZP`, 8 Crockford base32 characters (40 bits), typed instead
+  of pasted. The joiner broadcasts `tokenhog-v1 find` (UDP, port 47800, plus each interface's
+  broadcast address and loopback); a hub answers with its port and name only while a code is open.
+  Then SPAKE2 (`/v1/pake`, the hub keeps the derived key for 60 s), and the usual sealed hello on
+  `/v1/pair` with the session in `X-Tokenhog-Pake`. A hello that doesn't open is a wrong guess: 3
+  cancel the code. One open code per hub, so the hub knows which password to use. Nothing in the
+  broadcast or the exchange lets a listener test guesses offline; a fake hub that answers the
+  broadcast gets one guess per joiner attempt and never sees usage, because the joiner saves a hub
+  only after the hub's reply opens with the agreed key.
+- **No unsealed source can set where a machine sends usage.** Hub addresses are saved from the
+  sealed pairing reply and updated only from sealed acknowledgements, and `wire::clean_urls` keeps
+  only plain `http(s)://host[:port]` values (no credentials, paths or other schemes, at most 8).
+  The plugin's skills use only codes the user typed into the conversation, and install only from
+  the official release address.
+- **The plugin suggests, never installs.** Its SessionStart hook (`plugin/scripts/suggest-install.sh`)
+  speaks only when Tokenhog is missing, at most once a day per machine, and never in Cowork or cloud
+  sessions (`CLAUDE_CODE_ENTRYPOINT` local-agent/cowork/remote, or `CLAUDE_CODE_REMOTE`). When it
+  says nothing it adds nothing to the conversation. The plugin reaches new machines through
+  claude.ai account sync or an organisation's settings, not through Tokenhog itself.
 - Verified by a 30-check two-machine simulation (`tests/e2e.sh`): pairing, one-time codes,
   owner-only config, wire capture shows no plaintext, dedup, subagent meta, limit hits, -p surface,
   forged/unknown/missing-header requests rejected, hub-down store-and-forward, single instance.

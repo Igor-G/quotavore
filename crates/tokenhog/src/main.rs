@@ -63,11 +63,14 @@ enum Cmd {
     },
     /// Other machine: pair with a hub using the line `tokenhog hub pair` printed.
     Join {
-        /// The `tokenhog://host:port/CODE` line.
+        /// The code the main machine shows (like K7QM-4TZP, same network), or its `tokenhog://host:port/CODE` line.
         url: String,
         /// Name to show for this machine (default: hostname).
         #[arg(long)]
         name: Option<String>,
+        /// With a short code: the main machine's address, if it can't be found on this network.
+        #[arg(long)]
+        host: Option<String>,
         /// Also install the agent service if it isn't yet (so shipping starts now and at every login).
         #[arg(long)]
         install_agent: bool,
@@ -916,7 +919,7 @@ fn main() {
             HubAction::Expose { tool, off } => hub::expose(tool, off),
             HubAction::Machines => hub::machines(),
         },
-        Cmd::Join { url, name, install_agent } => ship::join(&url, name, install_agent),
+        Cmd::Join { url, name, host, install_agent } => ship::join(&url, name, host, install_agent),
         Cmd::Doctor { json } => doctor(json),
         Cmd::Tunnel { action } => match action {
             TunnelAction::List => tunnels(),

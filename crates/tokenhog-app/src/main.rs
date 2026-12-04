@@ -275,6 +275,37 @@ async fn pair_code(name: String, host: String) -> Result<Value, String> {
     Ok(json!({ "command": format!("tokenhog join '{line}' --install-agent"), "since": chrono::Utc::now().timestamp() - 5 }))
 }
 
+/// A short code (K7QM-4TZP) for a machine on this network. Turns on "Accept other machines"
+/// first if it's off: clicking "Create code" is asking for exactly that.
+#[tauri::command]
+async fn pair_short(name: String) -> Result<Value, String> {
+    let mut restarted = None;
+    if net::hub_port(&config::load()).is_none() {
+        restarted = Some(net::enable_hub(wire::DEFAULT_PORT, "0.0.0.0").map_err(err)?);
+    }
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    let name = name.trim();
+    let code = tokenhog_core::code::create(&conn, (!name.is_empty()).then_some(name), 15).map_err(err)?;
+    Ok(json!({ "code": code, "since": chrono::Utc::now().timestamp() - 5, "enabled": restarted }))
+}
+
+/// Join another machine's Tokenhog with the code it shows, then start sending usage there.
+#[tauri::command]
+async fn join_code(code: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Value> {
+        let j = tokenhog_core::code::join(&code, None, None)?;
+        if tokenhog_core::service::installed() {
+            tokenhog_core::service::restart()?;
+        } else {
+            tokenhog_core::service::install()?;
+        }
+        Ok(json!({ "hub": j.hub, "machine": j.machine }))
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e| format!("{e:#}"))
+}
+
 /// Pair a machine on another network over SSH; progress lines arrive as `pair-log` events.
 #[tauri::command]
 async fn pair_ssh(app: AppHandle, target: String, name: String) -> Result<Value, String> {
@@ -431,7 +462,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_ssh, tunnel_remove, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_short, join_code, pair_ssh, tunnel_remove, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

@@ -1,0 +1,14 @@
+{
+  "name": "tokenhog",
+  "description": "Tokenhog: see where your Claude tokens go. Installs it and pairs machines from Claude Code.",
+  "owner": {
+    "name": "Igor-G"
+  },
+  "plugins": [
+    {
+      "name": "tokenhog",
+      "source": "./plugin",
+      "description": "Install Tokenhog (where your Claude tokens go) and pair this machine with your main one using a short code."
+    }
+  ]
+}

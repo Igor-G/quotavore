@@ -1,0 +1,309 @@
+//! Short pairing codes, like `K7QM-4TZP`: typed or read out, not pasted.
+//!
+//! A join line (`tokenhog://host:port/SECRET`) carries a 128-bit secret and the hub's
+//! address. A short code carries neither, so:
+//!
+//! - **Finding the hub:** the joining machine broadcasts `tokenhog-v1 find` on the local
+//!   network (UDP, the hub's port). A hub answers only while it has an open code, with
+//!   its port and name. Nothing about the code is in either packet.
+//! - **Agreeing on a key:** SPAKE2 with the code as the password. A short code can't be
+//!   brute-forced offline from what crosses the network: each run tests exactly one guess,
+//!   and the hub cancels the code after 3 wrong ones. 40 random bits, 3 guesses: a stranger's
+//!   chance is about 1 in 366 billion.
+//! - Then the same exchange as a join line: a sealed hello, a sealed per-machine key.
+//!
+//! One short code is open at a time per hub (a new one cancels the old), so the hub
+//! always knows which password to use.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use crate::rusqlite::{params, Connection, OptionalExtension};
+use crate::wire::{self, aad, hex, open_json, seal_json, unhex};
+
+/// Crockford base32: no I, L, O or U, so nothing reads as something else.
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const LEN: usize = 8;
+pub const MAX_FAILURES: i64 = 3;
+pub const FIND: &[u8] = b"tokenhog-v1 find";
+const ID_JOINER: &[u8] = b"tokenhog-v1 joiner";
+const ID_HUB: &[u8] = b"tokenhog-v1 hub";
+
+/// A fresh code, grouped for reading: `K7QM-4TZP`.
+pub fn new_code() -> String {
+    let b = wire::random_bytes::<LEN>();
+    let s: String = b.iter().map(|x| ALPHABET[(*x & 31) as usize] as char).collect();
+    format!("{}-{}", &s[..4], &s[4..])
+}
+
+/// Canonical form of what someone typed, or None if it can't be a code.
+/// Case, spaces and dashes don't matter; O reads as 0, I and L as 1.
+pub fn normalize(s: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in s.trim().chars() {
+        let c = match ch.to_ascii_uppercase() {
+            ' ' | '-' | '_' => continue,
+            'O' => '0',
+            'I' | 'L' => '1',
+            c if ALPHABET.contains(&(c as u8)) && c.is_ascii() => c,
+            _ => return None,
+        };
+        out.push(c);
+    }
+    (out.len() == LEN).then(|| format!("{}-{}", &out[..4], &out[4..]))
+}
+
+/// Does this look like a short code (rather than a join line)?
+pub fn looks_like_code(s: &str) -> bool {
+    normalize(s).is_some()
+}
+
+fn aead_key(shared: &[u8]) -> [u8; 32] {
+    wire::derive("pake-key", shared)
+}
+
+// ---- hub side -------------------------------------------------------------------------------
+
+/// Open a short code on this hub (cancels any other open one). Returns the code.
+pub fn create(conn: &Connection, name: Option<&str>, ttl_min: i64) -> Result<String> {
+    let now = chrono::Utc::now().timestamp();
+    conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now])?;
+    let code = new_code();
+    conn.execute(
+        "INSERT INTO pairings(pairing_id, key_hex, name, created_at, expires_at, code, failures) VALUES (?1,'',?2,?3,?4,?5,0)",
+        params![format!("code-{}", hex(&wire::random_bytes::<8>())), name.map(crate::net::sanitize_name), now, now + ttl_min * 60, code],
+    )?;
+    Ok(code)
+}
+
+/// The open code, if any: (pairing_id, code).
+pub fn open_code(conn: &Connection, now: i64) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT pairing_id, code FROM pairings WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1 AND failures < ?2
+         ORDER BY created_at DESC LIMIT 1",
+        params![now, MAX_FAILURES], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().ok().flatten()
+}
+
+/// A wrong guess against `pairing_id`; the third one cancels the code.
+pub fn failed(conn: &Connection, pairing_id: &str, now: i64) {
+    let _ = conn.execute(
+        "UPDATE pairings SET failures = failures + 1,
+                expires_at = CASE WHEN failures + 1 >= ?3 THEN ?2 ELSE expires_at END
+         WHERE pairing_id = ?1",
+        params![pairing_id, now, MAX_FAILURES],
+    );
+}
+
+/// The hub's half of SPAKE2 for the joiner's first message: (our message, sealing key).
+pub fn hub_exchange(code: &str, joiner_msg: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    let (state, msg) = Spake2::<Ed25519Group>::start_b(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+    let shared = state.finish(joiner_msg).ok()?;
+    Some((msg, aead_key(&shared)))
+}
+
+/// Answer `tokenhog-v1 find` broadcasts while a code is open. Runs until `stop` is set.
+pub fn responder(sock: UdpSocket, conn: Connection, port: u16, name: String, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+    let mut buf = [0u8; 64];
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if &buf[..n] != FIND || open_code(&conn, chrono::Utc::now().timestamp()).is_none() {
+            continue;
+        }
+        let reply = json!({ "service": "tokenhog-hub", "protocol": wire::PROTOCOL, "port": port, "name": name });
+        let _ = sock.send_to(reply.to_string().as_bytes(), from);
+    }
+}
+
+// ---- joining side ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub base: String,
+    pub name: String,
+}
+
+/// Hubs on this network that have a code open, nearest first.
+pub fn discover(port: u16, wait: Duration) -> Vec<Found> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return vec![] };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+    let mut targets: Vec<SocketAddr> = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
+                                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let if_addrs::IfAddr::V4(v4) = &i.addr {
+            if let Some(b) = v4.broadcast.filter(|_| !v4.ip.is_loopback()) {
+                targets.push(SocketAddr::new(IpAddr::V4(b), port));
+            }
+        }
+    }
+    targets.dedup();
+    let mut found: Vec<Found> = Vec::new();
+    let start = Instant::now();
+    let mut sent = 0;
+    let mut buf = [0u8; 512];
+    while start.elapsed() < wait {
+        // send three times: a single datagram can be lost
+        if sent < 3 && start.elapsed() >= wait / 4 * sent {
+            for t in &targets {
+                let _ = sock.send_to(FIND, t);
+            }
+            sent += 1;
+        }
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
+            if v.get("service").and_then(Value::as_str) != Some("tokenhog-hub") {
+                continue;
+            }
+            let p = v.get("port").and_then(Value::as_u64).unwrap_or(port as u64);
+            let base = format!("http://{}", crate::net::host_port(&from.ip().to_string(), p as u16));
+            if !found.iter().any(|f| f.base == base) {
+                found.push(Found { base, name: v.get("name").and_then(Value::as_str).unwrap_or("").to_owned() });
+            }
+        }
+    }
+    // a hub on this machine also answers on loopback: keep that only if nothing else answered,
+    // and never chase more than a handful (a flood of answers only slows us down)
+    if found.len() > 1 {
+        found.retain(|f| !f.base.starts_with("http://127.0.0.1:"));
+    }
+    found.truncate(8);
+    found
+}
+
+pub enum Attempt {
+    /// paired: the hub's sealed reply, opened
+    Paired(Value),
+    /// that hub has a different code (or ours was mistyped)
+    WrongCode,
+}
+
+fn post(url: &str, header: (&str, &str), body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    crate::net::request_url("POST", url, &[header], body, Duration::from_secs(15))
+}
+
+/// Try `code` against one hub.
+pub fn try_hub(base: &str, code: &str, hello: &Value) -> Result<Attempt> {
+    let code = normalize(code).unwrap_or_else(|| code.to_owned());
+    let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+    let (status, body) = post(&format!("{base}/v1/pake"), ("X-Tokenhog-Pake", "start"), json!({ "msg": hex(&msg) }).to_string().as_bytes())?;
+    if status == 403 {
+        return Ok(Attempt::WrongCode); // no open code there
+    }
+    anyhow::ensure!(status == 200, "the hub answered {status}: {}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).context("unexpected answer from the hub")?;
+    let session = v.get("session").and_then(Value::as_str).context("no session")?.to_owned();
+    let theirs = v.get("msg").and_then(Value::as_str).and_then(unhex).context("no key message")?;
+    let key = aead_key(&state.finish(&theirs).map_err(|e| anyhow::anyhow!("key exchange failed: {e:?}"))?);
+    let now = chrono::Utc::now().timestamp();
+    let (status, body) = post(&format!("{base}/v1/pair"), ("X-Tokenhog-Pake", &session), &seal_json(&key, &aad("pair", &session), hello, now))?;
+    if status == 403 {
+        return Ok(Attempt::WrongCode);
+    }
+    anyhow::ensure!(status == 200, "the hub answered {status}: {}", String::from_utf8_lossy(&body));
+    let reply = open_json(&key, &aad("pair-ok", &session), &body, now).context("the hub's reply failed authentication")?;
+    Ok(Attempt::Paired(reply))
+}
+
+/// What this machine says about itself when it pairs.
+pub fn hello(name: &str) -> Value {
+    json!({ "name": name, "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION") })
+}
+
+/// Save a hub's pairing reply as this machine's hub. Returns (this machine's name, hub name).
+pub fn remember(base: &str, reply: &Value) -> Result<(String, String)> {
+    let got = |k: &str| reply.get(k).and_then(Value::as_str).map(str::to_owned);
+    let (mid, key, my_name) = (got("machine_id").context("no id")?, got("key").context("no key")?, got("name").context("no name")?);
+    let mut cfg = crate::config::load();
+    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": got("hub"),
+                         "urls": wire::clean_urls(reply.get("urls")) });
+    cfg["machine"] = Value::String(my_name.clone());
+    crate::config::save(&cfg)?;
+    Ok((my_name, got("hub").unwrap_or_default()))
+}
+
+pub struct Joined {
+    pub machine: String,
+    pub hub: String,
+    pub base: String,
+}
+
+/// Join with a short code: find the hub (or use `host`), agree on a key, save the pairing.
+pub fn join(code: &str, name: Option<String>, host: Option<&str>) -> Result<Joined> {
+    let code = normalize(code).context("that isn't a pairing code: it has 8 letters and digits, like K7QM-4TZP")?;
+    let hubs: Vec<String> = match host {
+        Some(h) => vec![if h.contains("://") { h.trim_end_matches('/').to_owned() } else { format!("http://{}", crate::net::host_port(h, wire::DEFAULT_PORT)) }],
+        None => discover(wire::DEFAULT_PORT, Duration::from_millis(1500)).into_iter().map(|f| f.base).collect(),
+    };
+    anyhow::ensure!(!hubs.is_empty(),
+        "no Tokenhog with an open code answered on this network. Check that both machines are on the same network \
+         and the code is still showing on the main machine. If they're on different networks, or the main machine's \
+         firewall blocks it, use the join line it shows instead (tokenhog join 'tokenhog://…'), or pass --host <its address>");
+    let me = name.unwrap_or_else(crate::config::machine_name);
+    let mut last = None;
+    for base in &hubs {
+        match try_hub(base, &code, &hello(&me)) {
+            Ok(Attempt::Paired(reply)) => {
+                let (machine, hub) = remember(base, &reply)?;
+                return Ok(Joined { machine, hub, base: base.clone() });
+            }
+            Ok(Attempt::WrongCode) => last = Some(anyhow::anyhow!("the code didn't match: check it, or create a new one on the main machine (3 wrong tries cancel a code)")),
+            Err(e) => last = Some(e.context(format!("could not pair with {base}"))),
+        }
+    }
+    Err(last.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_read_forgivingly() {
+        let c = new_code();
+        assert_eq!(c.len(), 9);
+        assert_eq!(normalize(&c).as_deref(), Some(c.as_str()));
+        assert_eq!(normalize(" k7qm 4tzp ").as_deref(), Some("K7QM-4TZP"));
+        assert_eq!(normalize("ko1l-ioo0").as_deref(), Some("K011-1000"));
+        assert!(normalize("K7QM-4TZ").is_none());
+        assert!(normalize("K7QM-4TZU").is_none());
+        assert!(!looks_like_code("tokenhog://10.0.0.2:47800/ABCDEFGHJKMNPQRSTVWXYZ234"));
+    }
+
+    #[test]
+    fn same_code_same_key_wrong_code_no_key() {
+        let code = "K7QM-4TZP";
+        let (a, msg_a) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+        let (msg_b, hub_key) = hub_exchange(code, &msg_a).unwrap();
+        assert_eq!(aead_key(&a.finish(&msg_b).unwrap()), hub_key);
+
+        let (a, msg_a) = Spake2::<Ed25519Group>::start_a(&Password::new(b"K7QM-4TZQ"), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+        let (msg_b, hub_key) = hub_exchange(code, &msg_a).unwrap();
+        let k = aead_key(&a.finish(&msg_b).unwrap());
+        assert_ne!(k, hub_key);
+        let sealed = seal_json(&k, &aad("pair", "s"), &json!({"x": 1}), 0);
+        assert!(open_json(&hub_key, &aad("pair", "s"), &sealed, 0).is_none());
+    }
+
+    #[test]
+    fn one_open_code_and_three_strikes() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let first = create(&c, Some("box"), 15).unwrap();
+        let second = create(&c, None, 15).unwrap();
+        let (id, open) = open_code(&c, now + 1).unwrap();
+        assert_eq!(open, second);
+        assert_ne!(first, second);
+        failed(&c, &id, now);
+        failed(&c, &id, now);
+        assert!(open_code(&c, now).is_some());
+        failed(&c, &id, now);
+        assert!(open_code(&c, now).is_none());
+    }
+}

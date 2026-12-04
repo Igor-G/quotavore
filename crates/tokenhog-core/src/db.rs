@@ -174,6 +174,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("UPDATE files SET offset = 0, turn_origin = NULL, turn_id = NULL WHERE path LIKE '%/subagents/%'; PRAGMA user_version = 7;")?;
     }
+    if v < 8 {
+        // short pairing codes (code.rs): the code itself and wrong guesses against it
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('pairings') WHERE name = 'code'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE pairings ADD COLUMN code TEXT; ALTER TABLE pairings ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 8;")?;
+    }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)
     conn.execute_batch(

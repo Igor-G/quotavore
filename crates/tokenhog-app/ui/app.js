@@ -66,7 +66,7 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
+  toastTimer = setTimeout(() => t.classList.remove("show"), Math.max(3200, msg.length * 55));
 }
 
 // A reset or other moment, short: the time today, the weekday within the week, else the date.
@@ -217,13 +217,19 @@ function liveItem(l, s) {
   const stale = (l.last_activity_s ?? 0) >= 86400 && !busy;
   const tips = stale ? [] : (l.tips || []).filter((t) => t.id !== "limit");
   const top = tips[0];
-  const tipLine = top && top.usd >= 5 ? `<div class="tipline">${esc(top.text)}</div>` : "";
+  const fk = l.fork;
+  const fkTxt = fk ? `${fk.outputs} old tool output${fk.outputs === 1 ? "" : "s"} (≈${Math.round(fk.tokens / 1000)}k tokens) can go` : "";
+  const tipLine = top && top.usd >= 5 ? `<div class="tipline">${esc(top.text)}</div>` : fk ? `<div class="tipline">✂ ${esc(fkTxt)}</div>` : "";
+  // idle, cache expired, on this machine: a trimmed copy costs no more than sending now would
+  const forkBlock = fk ? `<div class="label">Trimmed copy</div>
+    <div class="tip">${esc(fkTxt)}: ${fk.by_haiku ? "Claude Haiku marked them as no longer needed" : "they were re-read or re-run later"}. A copy without them keeps everything else word for word, with no summary. It opens in a new Terminal window; this session stays as it is, so close its window once the copy is open.</div>
+    <div class="acts"><button class="btn" data-fork="${esc(l.session_id)}">✂ Trim and reopen</button></div>` : "";
   const spent = l.usd_5h > 0 ? `<div class="facts">${l.pts_5h != null ? pts(l.pts_5h) + "% of the 5-hour limit · " : ""}${money(l.usd_5h)} this window</div>` : "";
   return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
     <div class="row"><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
       <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${badge}${esc(meta)}</div>${tipLine}</div>
       <div class="right">${right}</div></div>
-    ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent, l.label)}</div>`;
+    ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent + forkBlock, l.label)}</div>`;
 }
 
 function renderNow(s) {
@@ -867,6 +873,15 @@ document.addEventListener("click", async (e) => {
     return setPref(p.key, String(!p.value));
   }
   if (d.prefreset) return setPref(d.prefreset, null);
+  if (d.fork) {
+    e.stopPropagation();
+    return act(async () => {
+      const r = await invoke("fork_session", { sid: d.fork });
+      const what = `${r.dropped} output${r.dropped === 1 ? "" : "s"} gone, ≈${Math.round(r.tokens / 1000)}k tokens fewer`;
+      if (r.opened) toast(`Opened “${r.title}” in Terminal: ${what}. Close the old session's window.`);
+      else { await navigator.clipboard.writeText(r.command).catch(() => {}); toast(`Wrote “${r.title}” (${what}). The command to open it is copied: paste it in a terminal.`); }
+    });
+  }
   if (d.apply) {
     return act(async () => {
       const r = await invoke("apply", { id: d.apply });

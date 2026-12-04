@@ -31,7 +31,7 @@ use crate::calib::iso;
 use crate::prefs::Prefs;
 use crate::pricing::{self, price_for};
 
-const BYTES_PER_TOKEN: f64 = 4.0;
+use crate::advise::BYTES_PER_TOKEN;
 /// smallest output worth naming
 const MIN_ITEM_TOKENS: f64 = 500.0;
 /// a context drop this big without a compaction: Claude Code cleared old tool results itself
@@ -437,6 +437,114 @@ pub fn compact_before_expiry(ctx: f64, model: &str, late: f64, p: &Prefs) -> boo
     late * cold > 1.5 * warm
 }
 
+// ---- a trimmed copy of the session -------------------------------------------------------
+
+/// Why a trimmed copy shouldn't be made right now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hold {
+    /// Claude is working in it: the copy would miss what comes next
+    Busy,
+    /// the cache is warm for this many more seconds: the copy starts uncached, so it would
+    /// re-send the whole conversation at once instead of when the cache runs out anyway
+    Warm(i64),
+}
+
+impl std::fmt::Display for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Hold::Busy => write!(f, "Claude is working in this session: make the copy once it has finished"),
+            Hold::Warm(s) => write!(f, "this session's cache is still warm for {}: a copy starts without a cache, so making it now \
+                re-sends the whole conversation early. Make it once the cache has expired", if *s >= 60 { format!("{}m", s / 60) } else { format!("{s}s") }),
+        }
+    }
+}
+
+/// None when a copy can be made now: nothing running in the session for a minute and its cache expired.
+pub fn fork_hold(conn: &Connection, sid: &str, now: i64) -> Option<Hold> {
+    fork_hold_from(conn, sid, now, false)
+}
+
+/// `inside`: asked by a command run in that very session (`! tokenhog trim --fork`), which
+/// may show it as busy; then only the last request says whether Claude is working.
+pub fn fork_hold_from(conn: &Connection, sid: &str, now: i64, inside: bool) -> Option<Hold> {
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM live WHERE session_id = ?1 ORDER BY updated_at DESC LIMIT 1", [sid], |r| r.get(0))
+        .ok()
+        .flatten();
+    let last: Option<i64> = conn
+        .query_row("SELECT MAX(ts) FROM requests WHERE session_id = ?1", [sid], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .map(|t| t.timestamp());
+    if (!inside && status.as_deref() == Some("busy")) || last.is_some_and(|t| now - t < 60) {
+        return Some(Hold::Busy);
+    }
+    let live = crate::tips::Live::from_db(conn, sid, now);
+    if live.cache_warm == Some(true) {
+        let ttl = if live.cache_1h { 3600 } else { 300 };
+        return Some(Hold::Warm(last.map_or(ttl, |t| (t + ttl - now).max(0))));
+    }
+    None
+}
+
+/// What a trimmed copy drops: Haiku's picks, else the outputs the rules found stale (the
+/// fork re-checks each one).
+pub fn fork_drop(plan: &Plan) -> HashMap<String, String> {
+    match plan.smart.as_ref().filter(|s| !s.drop.is_empty()) {
+        Some(sm) => sm.drop.iter().map(|d| (d.id.clone(), d.why.clone())).collect(),
+        None => plan.items.iter().map(|i| (i.id.clone(), format!("{:?}", i.why).to_lowercase())).collect(),
+    }
+}
+
+/// A trimmed copy worth offering: what it would drop.
+#[derive(Serialize, Debug, Clone)]
+pub struct ForkOffer {
+    pub outputs: usize,
+    pub tokens: f64,
+    /// picked by Claude Haiku (else by the rules)
+    pub by_haiku: bool,
+}
+
+/// Offered only when the copy can be made now (`fork_hold`) and drops at least 10k tokens.
+/// The app asks every few seconds: what the copy would drop is kept for a minute per
+/// session, while the idle and cache checks run every time.
+pub fn fork_offer(conn: &Connection, sid: &str, now: i64, p: &Prefs) -> Option<ForkOffer> {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<String, (i64, Option<ForkOffer>)>>> = Mutex::new(None);
+    if fork_hold(conn, sid, now).is_some() {
+        return None;
+    }
+    if let Some((at, o)) = SEEN.lock().ok()?.get_or_insert_with(HashMap::new).get(sid) {
+        if now - at < 60 {
+            return o.clone();
+        }
+    }
+    let o = offer_now(conn, sid, now, p);
+    SEEN.lock().ok()?.get_or_insert_with(HashMap::new).insert(sid.to_owned(), (now, o.clone()));
+    o
+}
+
+fn offer_now(conn: &Connection, sid: &str, now: i64, p: &Prefs) -> Option<ForkOffer> {
+    offer_in(&plan(conn, sid, false, now, p)?)
+}
+
+/// What a copy made from this plan drops, when that's 10k tokens or more.
+pub fn offer_in(pl: &Plan) -> Option<ForkOffer> {
+    let by_haiku = pl.smart.as_ref().is_some_and(|s| !s.drop.is_empty());
+    let (outputs, tokens) = match pl.smart.as_ref().filter(|_| by_haiku) {
+        Some(sm) => (sm.drop.len(), sm.tokens()),
+        None => (pl.items.len(), pl.items.iter().map(|i| i.tokens).sum::<f64>() + 0.0),
+    };
+    (tokens >= 10_000.0).then_some(ForkOffer { outputs, tokens, by_haiku })
+}
+
+/// Write the trimmed copy (the original is never changed).
+pub fn fork_session(conn: &Connection, sid: &str, now: i64, p: &Prefs) -> anyhow::Result<crate::smarttrim::Forked> {
+    let pl = plan(conn, sid, false, now, p).ok_or_else(|| anyhow::anyhow!("no main-thread requests for {sid}"))?;
+    crate::smarttrim::fork(&pl.session_id, &fork_drop(&pl))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +563,20 @@ mod tests {
             rusqlite::params![id, sid, ts, ctx - 1000],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn fork_only_when_idle_and_cold() {
+        let c = db();
+        let t = 1_800_000_000;
+        req(&c, "s", "r1", &iso(t), 200_000); // a 1h cache write
+        assert_eq!(fork_hold(&c, "s", t + 30), Some(Hold::Busy), "a request in the last minute");
+        assert_eq!(fork_hold(&c, "s", t + 600), Some(Hold::Warm(3000)));
+        assert_eq!(fork_hold(&c, "s", t + 4000), None);
+        c.execute("INSERT INTO live (machine, pid, session_id, status, updated_at) VALUES ('m', 1, 's', 'busy', 0)", []).unwrap();
+        assert_eq!(fork_hold(&c, "s", t + 4000), Some(Hold::Busy), "Claude Code says it's working");
+        assert_eq!(fork_hold_from(&c, "s", t + 4000, true), None, "busy only because of the command asking");
+        assert!(Hold::Warm(3000).to_string().contains("50m"));
     }
 
     fn out(c: &Connection, id: &str, ts: &str, tool: &str, target: &str, bytes: i64, err: bool, trim: i64) {
@@ -505,7 +627,7 @@ mod tests {
         assert_eq!(sup[0].after, 151_000.0 - 50_000.0);
         // the last run isn't superseded: only the part the filter would cut counts, as a log
         let log = items.iter().find(|i| i.why == Why::Log).unwrap();
-        assert_eq!(log.tokens, 15_000.0);
+        assert_eq!(log.tokens, 24_000.0);
         let (long, short) = hints(&items);
         assert_eq!(long.unwrap(), "drop the old output of cargo test, earlier reads of app.rs; keep decisions, open tasks and the current plan");
         assert_eq!(short.unwrap(), "drop re-run outputs and old logs, keep decisions");

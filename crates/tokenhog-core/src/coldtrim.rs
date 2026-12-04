@@ -136,7 +136,7 @@ fn money(x: f64) -> String {
 }
 
 fn ago(s: i64) -> String {
-    if s >= 86_400 { format!("{} days", s / 86_400) } else if s >= 3600 { format!("{}h", s / 3600) } else { format!("{} min", s / 60) }
+    if s >= 2 * 86_400 { format!("{} days", s / 86_400) } else if s >= 86_400 { "a day".into() } else if s >= 3600 { format!("{}h", s / 3600) } else { format!("{} min", s / 60) }
 }
 
 /// What to say about a cold session: (one line for the notice, the full reason for the gate).
@@ -176,7 +176,7 @@ pub fn message(c: &Cold, p: &Prefs, pct_per_usd: Option<f64>, hint: Option<(&str
 pub struct Event {
     pub ts: String,
     pub session_id: String,
-    /// gated | passed | reminded
+    /// gated | passed | reminded | forked
     pub action: String,
     pub ctx: f64,
     pub rewrite_usd: f64,
@@ -209,13 +209,8 @@ pub fn hook(input: &str, p: &Prefs, conn: Option<&Connection>, home: &Path, now:
     let hint = plan.as_ref().and_then(|pl| Some((pl.hint.as_deref()?, pl.hint_short.as_deref()?)));
     let pct = crate::guard::point_price().filter(|x| *x > 0.0).map(|x| 1.0 / x);
     let (short, mut long) = message(&c, p, pct, hint);
-    // smart trim's picks: a copy without the stale outputs keeps everything else word for word
-    if let Some(sm) = plan.as_ref().and_then(|pl| pl.smart.as_ref()).filter(|sm| sm.tokens() >= 10_000.0) {
-        long.push_str(&format!(
-            "\n\nOr keep the conversation word for word without {} stale tool outputs (≈{:.0}k tokens fewer, no summary): \
-             run `! tokenhog trim --fork`, then /resume and pick the ✂ copy.",
-            sm.drop.len(), sm.tokens() / 1000.0));
-    }
+    // a copy without the stale outputs keeps everything else word for word
+    let offer = plan.as_ref().and_then(crate::trim::offer_in);
     let pr = price_for(&c.model);
     let rewrite = c.ctx * pr.input * if c.ttl_1h { pricing::CACHE_WRITE_1H } else { pricing::CACHE_WRITE_5M } / 1e6;
     let ev = |action: &str| Event { ts: iso(now), session_id: sid.to_owned(), action: action.into(), ctx: c.ctx, rewrite_usd: rewrite };
@@ -237,7 +232,35 @@ pub fn hook(input: &str, p: &Prefs, conn: Option<&Connection>, home: &Path, now:
     }
     let _ = std::fs::write(&mark, now.to_string());
     log(home, &ev("gated"));
+    if let (Some(o), Some(pl)) = (offer.as_ref(), plan.as_ref()) {
+        // made now, so switching is the only step left; the message goes to the clipboard
+        let made = p.bool("coldtrim.fork").then(|| crate::smarttrim::fork(sid, &crate::trim::fork_drop(pl)).ok()).flatten();
+        let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
+        long = match made {
+            Some(f) => {
+                log(home, &ev("forked"));
+                let clip = if !prompt.is_empty() && to_clipboard(prompt) { " (your message is on the clipboard)" } else { "" };
+                format!("Tokenhog made a trimmed copy of this conversation: “{}”, the same conversation word for word without {} old \
+                         tool outputs (≈{:.0}k tokens fewer, no summary). To switch: /resume, pick “{}” and send your message there{clip}. \
+                         This conversation is unchanged.\n\n{long}", f.title, f.dropped, f.tokens / 1000.0, f.title)
+            }
+            None => format!("{long}\n\nOr keep the conversation word for word without {} old tool outputs (≈{:.0}k tokens fewer, \
+                             no summary): click ✂ Trim and reopen on this session in the Tokenhog app, or run `! tokenhog trim --fork`, \
+                             then /resume and pick the ✂ copy.", o.outputs, o.tokens / 1000.0),
+        };
+    }
     Some(json!({ "decision": "block", "reason": long }).to_string())
+}
+
+/// Put text on the clipboard (macOS); false where that isn't possible.
+fn to_clipboard(text: &str) -> bool {
+    if cfg!(test) || !cfg!(target_os = "macos") {
+        return false;
+    }
+    use std::io::Write;
+    let Ok(mut c) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() else { return false };
+    let ok = c.stdin.take().is_some_and(|mut s| s.write_all(text.as_bytes()).is_ok());
+    c.wait().is_ok_and(|s| s.success()) && ok
 }
 
 /// Load new lines of coldtrim.jsonl into `hook_events`.

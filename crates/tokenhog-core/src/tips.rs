@@ -260,7 +260,7 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or((0, 0, 0));
-        let tokens = bytes as f64 / 4.0;
+        let tokens = bytes as f64 / crate::advise::BYTES_PER_TOKEN;
         if errors >= 3 && errors * 2 >= n && tokens >= prefs.num("tips.dead_end_min_tokens") {
             let per_msg = tokens * price.cache_read / 1e6;
             out.push(Tip {

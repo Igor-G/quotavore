@@ -118,6 +118,62 @@ async fn set_pref(key: String, value: Value, state: tauri::State<'_, State>) -> 
     serde_json::to_value(prefs::views()).map_err(err)
 }
 
+/// Write a trimmed copy of an idle session and open it in a new Terminal window in the
+/// session's folder. The session itself is never changed.
+#[tauri::command]
+async fn fork_session(sid: String) -> Result<Value, String> {
+    use tokenhog_core::trim;
+    let conn = db::open_ro(&paths::db_path()).map_err(err)?;
+    let now = chrono::Utc::now().timestamp();
+    if let Some(h) = trim::fork_hold(&conn, &sid, now) {
+        return Err(h.to_string());
+    }
+    let f = trim::fork_session(&conn, &sid, now, &tokenhog_core::prefs::Prefs::load()).map_err(err)?;
+    let cwd: Option<String> = conn
+        .query_row("SELECT cwd FROM live WHERE session_id = ?1 AND cwd IS NOT NULL ORDER BY updated_at DESC LIMIT 1", [&sid], |r| r.get(0))
+        .or_else(|_| conn.query_row("SELECT project FROM requests WHERE session_id = ?1 AND project IS NOT NULL LIMIT 1", [&sid], |r| r.get(0)))
+        .ok();
+    let resume = format!("claude --resume {}", f.id);
+    let command = match &cwd {
+        Some(d) => format!("cd {} && {resume}", shell_quote(d)),
+        None => resume.clone(),
+    };
+    Ok(json!({ "title": f.title, "dropped": f.dropped, "tokens": f.tokens, "command": command, "opened": open_terminal(&command) }))
+}
+
+/// Run a command in a new Terminal window (macOS); false where that isn't possible.
+fn open_terminal(command: &str) -> bool {
+    if !cfg!(target_os = "macos") || !std::path::Path::new("/System/Applications/Utilities/Terminal.app").exists() {
+        return false;
+    }
+    let dir = paths::tokenhog_home().join("open");
+    let _ = std::fs::create_dir_all(&dir);
+    // last week's scripts are of no use to anyone
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86_400))) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let file = dir.join(format!("resume-{}.command", chrono::Utc::now().timestamp_millis()));
+    // the user's own shell, as a login shell, so `claude` is on PATH as in any terminal
+    let script = format!("#!/bin/sh\nexec \"${{SHELL:-/bin/zsh}}\" -lic {}\n", shell_quote(&format!("{command}; exec \"${{SHELL:-/bin/zsh}}\" -l")));
+    if std::fs::write(&file, script).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
+    }
+    std::process::Command::new("open").args(["-a", "Terminal"]).arg(&file).status().is_ok_and(|s| s.success())
+}
+
+fn shell_quote(x: &str) -> String {
+    format!("'{}'", x.replace('\'', "'\\''"))
+}
+
 /// Hide a recommendation (or show it again).
 #[tauri::command]
 async fn hide_rec(id: String, hidden: bool, state: tauri::State<'_, State>) -> Result<(), String> {
@@ -375,7 +431,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_ssh, tunnel_remove, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_ssh, tunnel_remove, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

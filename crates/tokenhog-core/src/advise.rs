@@ -19,7 +19,10 @@ use serde_json::{json, Value};
 use crate::pricing::{self, price_for};
 
 pub const TOKENS_PER_IMAGE: f64 = 1500.0;
-const BYTES_PER_TOKEN: f64 = 4.0;
+/// Tool output bytes per token, measured: when one output lands between two requests the
+/// context grows by its tokens. Over a month of such outputs (shell, file reads, MCP) the median
+/// was 2.4, so the usual 4 (English prose) undercounts tool output by about 1.6×.
+pub const BYTES_PER_TOKEN: f64 = 2.5;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -1794,8 +1797,8 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].later_requests, 2);
         assert_eq!(v[0].group(), "bash");
-        // 10k tokens: one 5m write at $4*1.25/M + two reads at $0.20/M
-        let want = 10_000.0 * (4.0 * 1.25 + 0.20 * 2.0) / 1e6;
+        // 40k bytes = 16k tokens: one 5m write at $4*1.25/M + two reads at $0.20/M
+        let want = 40_000.0 / BYTES_PER_TOKEN * (4.0 * 1.25 + 0.20 * 2.0) / 1e6;
         assert!((v[0].usd - want).abs() < 1e-9, "{} vs {want}", v[0].usd);
     }
 

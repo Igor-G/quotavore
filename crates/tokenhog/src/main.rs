@@ -198,8 +198,12 @@ enum Cmd {
         #[arg(long)]
         smart: bool,
         /// Write a copy of the session without the stale outputs, to /resume instead (the original is kept).
+        /// Only while the session is idle and its cache has expired.
         #[arg(long)]
         fork: bool,
+        /// With --fork: make the copy even though the session's cache is still warm.
+        #[arg(long, requires = "fork")]
+        force: bool,
     },
     /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
     /// (see `tokenhog config coldtrim`).
@@ -757,16 +761,25 @@ fn fmt_num(x: f64) -> String {
 }
 
 /// Hot path (every shell command): never fails, never blocks Claude Code. No output = no change.
-fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool) -> Result<()> {
+fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool, force: bool) -> Result<()> {
     use tokenhog_core::{smarttrim, trim};
     let conn = tokenhog_core::db::open_ro(&paths::db_path())?;
-    let sid: String = match session {
+    // run from inside a session (`! tokenhog trim`), it means that session
+    let here = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let sid: String = match session.or(here.as_deref()) {
         Some(s) => conn.query_row(
             "SELECT session_id FROM requests WHERE session_id LIKE ?1 || '%' AND sidechain = 0 ORDER BY ts DESC LIMIT 1", [s], |r| r.get(0))?,
         None => conn.query_row("SELECT session_id FROM requests WHERE sidechain = 0 ORDER BY ts DESC LIMIT 1", [], |r| r.get(0))?,
     };
     let now = chrono::Utc::now().timestamp();
     let prefs = tokenhog_core::prefs::Prefs::load();
+    if fork {
+        match trim::fork_hold_from(&conn, &sid, now, here.as_deref() == Some(sid.as_str())) {
+            Some(h @ trim::Hold::Busy) => anyhow::bail!("{h}"),
+            Some(h @ trim::Hold::Warm(_)) if !force => anyhow::bail!("{h} (or pass --force)"),
+            _ => {}
+        }
+    }
     let have = smarttrim::load(&conn, &sid).is_some();
     if (smart && !have) || (fork && !have && prefs.bool("smarttrim.enabled")) {
         eprintln!("asking Haiku which outputs are safe to drop…");
@@ -774,13 +787,7 @@ fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool) -> Result<()
         eprintln!("picked {} outputs (≈{:.0}k tokens) for ${:.4}", p.drop.len(), p.tokens() / 1000.0, p.cost_usd);
     }
     if fork {
-        let plan = trim::plan(&conn, &sid, false, now, &prefs).ok_or_else(|| anyhow::anyhow!("no main-thread requests for {sid}"))?;
-        // smart picks, else the outputs the rules found stale (the fork re-checks each one)
-        let drop: std::collections::HashMap<String, String> = match plan.smart.as_ref().filter(|s| !s.drop.is_empty()) {
-            Some(sm) => sm.drop.iter().map(|d| (d.id.clone(), d.why.clone())).collect(),
-            None => plan.items.iter().map(|i| (i.id.clone(), format!("{:?}", i.why).to_lowercase())).collect(),
-        };
-        let f = smarttrim::fork(&sid, &drop)?;
+        let f = trim::fork_session(&conn, &sid, now, &prefs)?;
         if json {
             println!("{}", serde_json::to_string_pretty(&f)?);
         } else {
@@ -930,7 +937,7 @@ fn main() {
         Cmd::Alerts { state } => alerts(state.as_deref()),
         Cmd::Track { which, days } => actions::track(&which, days),
         Cmd::Trend { weeks } => actions::trend(weeks),
-        Cmd::Trim { session, json, smart, fork } => trim(session.as_deref(), json, smart, fork),
+        Cmd::Trim { session, json, smart, fork, force } => trim(session.as_deref(), json, smart, fork, force),
         Cmd::Config { key, value, reset, json } => config_cmd(key.as_deref(), value.as_deref(), reset, json),
         Cmd::Hide { id, show } => tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, !show)
             .map(|_| println!("{} {id}", if show { "showing" } else { "hiding" })),

@@ -95,6 +95,8 @@ pub struct Live {
     /// list-price $/hour over the last 15 minutes
     pub burn_usd_h: f64,
     pub model: Option<String>,
+    /// a trimmed copy that can be made now (idle, cache expired, on this machine)
+    pub fork: Option<crate::trim::ForkOffer>,
 }
 
 #[derive(Serialize, Debug)]
@@ -527,13 +529,18 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         let info = info(conn, &sid, now, r.and_then(|x| x.kind.as_deref()));
         let label = label_for(&info, r.and_then(|x| x.name.as_deref()), project.as_deref().or(r.and_then(|x| x.cwd.as_deref())), &sid);
         let tips = crate::tips::for_session(Some(conn), &crate::tips::Live::from_db(conn, &sid, now), now);
+        let status = r.map_or("active".to_owned(), |x| x.status.clone());
+        let fork = (machine == this_machine && status != "busy" && last_activity_s.is_some_and(|a| (60..2 * 86_400).contains(&a)))
+            .then(|| crate::trim::fork_offer(conn, &sid, now, &crate::prefs::Prefs::load()))
+            .flatten();
         live.push(Live {
+            fork,
             label,
             info,
             tips,
             project: project.or_else(|| r.and_then(|x| x.cwd.clone())),
             machine,
-            status: r.map_or("active".into(), |x| x.status.clone()),
+            status,
             entrypoint: r.and_then(|x| x.entrypoint.clone()),
             last_activity_s,
             usd_5h,

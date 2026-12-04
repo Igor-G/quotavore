@@ -672,6 +672,15 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
   - The copy drops `NOT_COPIED` lines: titles, the remote bridge, frame links, artifact monitors, the cost total, and `api-request*` records.
   - It rewrites `sessionId` and every uuid field (the chain stays intact) and replaces each picked `tool_result` with a stub. The stub names the output, its size and why, plus the stash path `trimmed/<new>/<tool_use_id>.json`.
   - Its `toolUseResult` is replaced, and it gets a "✂ <title>" `custom-title`. `file-history/<id>` is copied, and the file is written via a temp file and rename.
+- **When a copy can be made (`trim::fork_hold`):** only when nothing has run in the session for a minute (no request, and Claude Code's session registry doesn't say busy) and its cache has expired.
+  - A copy starts without a cache, so making it while the cache is warm re-sends the whole conversation early. The CLI refuses that unless `--force` is passed.
+  - Run inside the session (`! tokenhog trim --fork`, which sets `CLAUDE_CODE_SESSION_ID`), the CLI means that session, and ignores the registry's "busy", which the command itself can cause.
+- **When the gate stops a message (`coldtrim.fork`, on by default):** if 10k+ tokens can go, the gate makes the copy right away, names it in its message, and puts the stopped message on the clipboard (macOS). Switching (/resume, pick ✂, paste) is the only step left. The original stays byte-identical.
+- **Tokens per byte, measured:** the context grows by an output's tokens when it is the only thing between two requests. Over a month of such outputs (shell, file reads, MCP) the median was about 2.4 bytes per token, so `BYTES_PER_TOKEN` is 2.5, not the prose figure of 4. With 4, trimmed copies came out about 1.6× smaller than estimated.
+- **From the app:** an idle session on this machine, with an expired cache and 10k+ tokens to drop, shows "✂ N old tool outputs can go" and a **Trim and reopen** button (`dash::Live.fork`, cached for a minute per session).
+  - The button writes the copy, then opens it in a new Terminal window in the session's folder: a `.command` script running the user's login shell with `claude --resume <copy>`.
+  - Without Terminal.app, the command is copied to the clipboard instead.
+  - Nothing can switch a running Claude Code window to another session, so the old window stays open, and the user is told to close it.
 - **Checked end to end (2.1.335):** a three-turn Haiku session was picked ($0.0003), forked and resumed. Claude said the output was gone and re-ran the command; the resume read 38k from the cache and wrote 9k.
 - **On one real 350k session:** 17 picks with reasons, 2 dead ends and a specific `/compact` line, for $0.0026 in 11 s. It picked only 14k, because most of that context was conversation and system prompt rather than tool output.
 

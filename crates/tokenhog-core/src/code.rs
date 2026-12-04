@@ -14,6 +14,12 @@
 //!
 //! One short code is open at a time per hub (a new one cancels the old), so the hub
 //! always knows which password to use.
+//!
+//! **Across the internet** (a hub with a relay): the code gets a number in front, like
+//! `42-K7QM-4TZP`. The number is a nameplate on the relay, the meeting place where the two
+//! machines leave each other the same SPAKE2 messages instead of finding each other with a
+//! broadcast. Only the number reaches the relay; the code is still the password, so the relay
+//! sees nothing it could guess from and gets one guess per attempt, like anyone else.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -56,9 +62,20 @@ pub fn normalize(s: &str) -> Option<String> {
     (out.len() == LEN).then(|| format!("{}-{}", &out[..4], &out[4..]))
 }
 
+/// A code as typed: (its nameplate if it has one, the code in canonical form).
+pub fn parse(s: &str) -> Option<(Option<u32>, String)> {
+    if let Some(c) = normalize(s) {
+        return Some((None, c));
+    }
+    let (n, rest) = s.trim().split_once(['-', ' '])?;
+    let n: u32 = (n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
+    (n > 0).then_some(())?;
+    Some((Some(n), normalize(rest)?))
+}
+
 /// Does this look like a short code (rather than a join line)?
 pub fn looks_like_code(s: &str) -> bool {
-    normalize(s).is_some()
+    parse(s).is_some()
 }
 
 fn aead_key(shared: &[u8]) -> [u8; 32] {
@@ -67,16 +84,35 @@ fn aead_key(shared: &[u8]) -> [u8; 32] {
 
 // ---- hub side -------------------------------------------------------------------------------
 
-/// Open a short code on this hub (cancels any other open one). Returns the code.
+/// Open a short code on this hub (cancels any other open one). Returns the code. With a
+/// relay, it also works across the internet and has a nameplate in front (`42-K7QM-4TZP`);
+/// if the relay can't be reached, it's a code for this network only.
 pub fn create(conn: &Connection, name: Option<&str>, ttl_min: i64) -> Result<String> {
     let now = chrono::Utc::now().timestamp();
     conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now])?;
     let code = new_code();
+    // a nameplate lives 10 minutes on the relay; the code doesn't outlive it
+    let relay = crate::relay::Owner::from_config(&crate::config::load());
+    let plate = relay.as_ref().and_then(|r| r.nameplate().map_err(|e| eprintln!("tokenhog: the relay gave no pairing number ({e:#}); this code works on this network only")).ok());
+    let ttl_min = if plate.is_some() { ttl_min.min(10) } else { ttl_min };
     conn.execute(
-        "INSERT INTO pairings(pairing_id, key_hex, name, created_at, expires_at, code, failures) VALUES (?1,'',?2,?3,?4,?5,0)",
-        params![format!("code-{}", hex(&wire::random_bytes::<8>())), name.map(crate::net::sanitize_name), now, now + ttl_min * 60, code],
+        "INSERT INTO pairings(pairing_id, key_hex, name, created_at, expires_at, code, failures, nameplate) VALUES (?1,'',?2,?3,?4,?5,0,?6)",
+        params![format!("code-{}", hex(&wire::random_bytes::<8>())), name.map(crate::net::sanitize_name), now, now + ttl_min * 60, code, plate],
     )?;
-    Ok(code)
+    Ok(match plate {
+        Some(n) => format!("{n}-{code}"),
+        None => code,
+    })
+}
+
+/// The open code's nameplate, if it has one: (pairing_id, code, nameplate, expires_at).
+pub fn open_plate(conn: &Connection, now: i64) -> Option<(String, String, u32, i64)> {
+    conn.query_row(
+        "SELECT pairing_id, code, nameplate, expires_at FROM pairings
+         WHERE code IS NOT NULL AND nameplate IS NOT NULL AND used_at IS NULL AND expires_at > ?1 AND failures < ?2
+         ORDER BY created_at DESC LIMIT 1",
+        params![now, MAX_FAILURES], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().ok().flatten()
 }
 
 /// The open code, if any: (pairing_id, code).
@@ -215,12 +251,19 @@ pub fn hello(name: &str) -> Value {
 }
 
 /// Save a hub's pairing reply as this machine's hub. Returns (this machine's name, hub name).
+/// A hub with a relay says so in the reply; this machine then sends there first, starting with
+/// its last 3 days only.
 pub fn remember(base: &str, reply: &Value) -> Result<(String, String)> {
     let got = |k: &str| reply.get(k).and_then(Value::as_str).map(str::to_owned);
     let (mid, key, my_name) = (got("machine_id").context("no id")?, got("key").context("no key")?, got("name").context("no name")?);
     let mut cfg = crate::config::load();
-    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": got("hub"),
-                         "urls": wire::clean_urls(reply.get("urls")) });
+    let urls = wire::clean_urls(reply.get("urls"));
+    let base = if base.is_empty() { urls.first().cloned().unwrap_or_default() } else { base.to_owned() };
+    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": got("hub"), "urls": urls });
+    if let Some((url, bx)) = crate::relay::from_value(reply.get("relay")) {
+        cfg["hub"]["relay"] = json!({ "url": url, "box": bx });
+        cfg["hub"]["since"] = json!(chrono::Utc::now().timestamp() - crate::relay::FIRST_SYNC_S);
+    }
     cfg["machine"] = Value::String(my_name.clone());
     crate::config::save(&cfg)?;
     Ok((my_name, got("hub").unwrap_or_default()))
@@ -232,18 +275,89 @@ pub struct Joined {
     pub base: String,
 }
 
+/// The relay a joining machine meets its hub at: `relay`, else `$TOKENHOG_RELAY`, else the default.
+pub fn relay_url(relay: Option<&str>) -> Result<String> {
+    let u = relay.map(str::to_owned).or_else(|| std::env::var("TOKENHOG_RELAY").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| crate::relay::DEFAULT_URL.to_owned());
+    crate::relay::clean_url(&u).with_context(|| format!("{u} isn't a relay address (https://host)"))
+}
+
+/// The joining side of a code with a nameplate: the same SPAKE2 exchange as on a network,
+/// with the relay passing the messages.
+pub fn try_relay(url: &str, n: u32, code: &str, hello: &Value) -> Result<Attempt> {
+    use crate::relay::{b64, plate_get, plate_post, unb64};
+    let wait = |after: i64| -> Result<(i64, Value)> {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(90) {
+            let (status, msgs) = plate_get(url, n, "joiner", None, after)?;
+            anyhow::ensure!(status != 404, "that code has expired: create a new one on the main machine");
+            anyhow::ensure!(status == 200, "the relay answered {status}");
+            if let Some(m) = msgs.into_iter().next() {
+                return Ok(m);
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        anyhow::bail!("the main machine didn't answer through the relay: is Tokenhog running there?")
+    };
+    let post = |msg: Value| -> Result<()> {
+        let r = plate_post(url, n, "joiner", None, &msg)?;
+        match r.status {
+            200 | 201 => Ok(()),
+            404 => anyhow::bail!("no such code: check the number in front, or create a new code on the main machine"),
+            s => anyhow::bail!("the relay refused the code ({s}): it may have been used already"),
+        }
+    };
+    let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+    post(json!({ "t": "pake", "msg": hex(&msg) }))?;
+    let (i, m) = wait(0)?;
+    let theirs = m.get("msg").and_then(Value::as_str).and_then(unhex).filter(|_| m.get("t").and_then(Value::as_str) == Some("pake"))
+        .context("unexpected answer from the main machine")?;
+    let key = aead_key(&state.finish(&theirs).map_err(|e| anyhow::anyhow!("key exchange failed: {e:?}"))?);
+    let id = n.to_string();
+    post(json!({ "t": "hello", "sealed": b64(&seal_json(&key, &aad("pair", &id), hello, chrono::Utc::now().timestamp())) }))?;
+    let (_, m) = wait(i)?;
+    match m.get("t").and_then(Value::as_str) {
+        Some("reply") => {
+            let sealed = m.get("sealed").and_then(Value::as_str).and_then(unb64).context("empty reply")?;
+            let reply = open_json(&key, &aad("pair-ok", &id), &sealed, chrono::Utc::now().timestamp())
+                .context("the hub's reply failed authentication")?;
+            Ok(Attempt::Paired(reply))
+        }
+        _ => Ok(Attempt::WrongCode),
+    }
+}
+
 /// Join with a short code: find the hub (or use `host`), agree on a key, save the pairing.
-pub fn join(code: &str, name: Option<String>, host: Option<&str>) -> Result<Joined> {
-    let code = normalize(code).context("that isn't a pairing code: it has 8 letters and digits, like K7QM-4TZP")?;
+/// A code with a nameplate (`42-K7QM-4TZP`) meets the hub at the relay first; the network is
+/// the fallback.
+pub fn join(code: &str, name: Option<String>, host: Option<&str>, relay: Option<&str>) -> Result<Joined> {
+    let (plate, code) = parse(code).context("that isn't a pairing code: it has 8 letters and digits, like K7QM-4TZP (or 42-K7QM-4TZP)")?;
+    let me = name.clone().unwrap_or_else(crate::config::machine_name);
+    let mut relay_err = None;
+    if let (Some(n), None) = (plate, host) {
+        let url = relay_url(relay)?;
+        match try_relay(&url, n, &code, &hello(&me)) {
+            Ok(Attempt::Paired(reply)) => {
+                let (machine, hub) = remember("", &reply)?;
+                return Ok(Joined { machine, hub, base: url });
+            }
+            Ok(Attempt::WrongCode) => anyhow::bail!("the code didn't match: check it, or create a new one on the main machine (3 wrong tries cancel a code)"),
+            Err(e) => relay_err = Some(e),
+        }
+    }
     let hubs: Vec<String> = match host {
         Some(h) => vec![if h.contains("://") { h.trim_end_matches('/').to_owned() } else { format!("http://{}", crate::net::host_port(h, wire::DEFAULT_PORT)) }],
         None => discover(wire::DEFAULT_PORT, Duration::from_millis(1500)).into_iter().map(|f| f.base).collect(),
     };
+    if hubs.is_empty() {
+        if let Some(e) = relay_err {
+            return Err(e);
+        }
+    }
     anyhow::ensure!(!hubs.is_empty(),
         "no Tokenhog with an open code answered on this network. Check that both machines are on the same network \
          and the code is still showing on the main machine. If they're on different networks, or the main machine's \
          firewall blocks it, use the join line it shows instead (tokenhog join 'tokenhog://…'), or pass --host <its address>");
-    let me = name.unwrap_or_else(crate::config::machine_name);
     let mut last = None;
     for base in &hubs {
         match try_hub(base, &code, &hello(&me)) {
@@ -272,6 +386,13 @@ mod tests {
         assert!(normalize("K7QM-4TZ").is_none());
         assert!(normalize("K7QM-4TZU").is_none());
         assert!(!looks_like_code("tokenhog://10.0.0.2:47800/ABCDEFGHJKMNPQRSTVWXYZ234"));
+        assert_eq!(parse("K7QM-4TZP"), Some((None, "K7QM-4TZP".into())));
+        assert_eq!(parse(" 42-k7qm-4tzp"), Some((Some(42), "K7QM-4TZP".into())));
+        assert_eq!(parse("9999 K7QM 4TZP"), Some((Some(9999), "K7QM-4TZP".into())));
+        assert_eq!(parse("1234-5678"), Some((None, "1234-5678".into())));
+        assert!(parse("0-K7QM-4TZP").is_none());
+        assert!(parse("12345-K7QM-4TZP").is_none());
+        assert!(parse("42-K7QM-4TZ").is_none());
     }
 
     #[test]

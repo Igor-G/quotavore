@@ -8,16 +8,34 @@
 //! The hub sends its current addresses (public tunnel, LAN) with every ack; they're
 //! kept in config as `hub.urls`. When the address in use stops answering, the others
 //! are tried and the first that works becomes the address in use.
+//!
+//! With a relay (`hub.relay`), batches go there first, every 5 minutes, compressed and
+//! sealed. The hub collects them when it's awake and leaves a sealed receipt; only then do the
+//! watermarks move. If the relay is full or can't be reached, the batch goes directly instead;
+//! if neither works it stays here. A machine paired through the relay starts with its last 3
+//! days (`hub.since`).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
 use tokenhog_core::rusqlite::Connection;
-use tokenhog_core::wire::{aad, key_from_hex, open_json, seal_json, Pairing};
+use tokenhog_core::relay::{self, Sender, Sent};
+use tokenhog_core::rusqlite::OptionalExtension;
+use tokenhog_core::wire::{aad, key_from_hex, open_json, open_json_relayed, seal_json, seal_json_z, Pairing};
 use tokenhog_core::db;
 
 const BATCH: usize = 2000;
+/// How often a machine sends through the relay while it has something new (each send uses
+/// part of the relay's shared daily allowance), checks for receipts while it waits for some,
+/// and, after the relay refused or failed, sends directly before trying it again.
+/// 5 minutes; `TOKENHOG_RELAY_EVERY_S` changes it for tests.
+fn relay_every() -> Duration {
+    let s = std::env::var("TOKENHOG_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    Duration::from_secs(s)
+}
+/// The batch counter lives with the watermarks.
+const COUNTER: &str = "#relay-batch";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -61,15 +79,58 @@ pub struct Shipper {
     backoff: u64,
     last_live: Option<Instant>,
     last_error: Option<String>,
+    relay: Option<Sender>,
+    since: Option<i64>,
+    next_relay: Instant,
+    last_receipts: Instant,
+    relay_error: Option<String>,
+}
+
+enum Relayed {
+    /// sent this many rows; more are waiting
+    Sent(usize, bool),
+    /// nothing new
+    Idle,
+    /// the relay is full or refused: send directly meanwhile
+    Refused(String),
 }
 
 impl Shipper {
     pub fn new(hub: Hub) -> Self {
-        Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None }
+        let cfg = crate::config();
+        let since = cfg.get("hub").and_then(|h| h.get("since")).and_then(Value::as_i64);
+        Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
+               relay: Sender::from_config(&cfg), since, next_relay: Instant::now(),
+               last_receipts: Instant::now() - relay_every(), relay_error: None }
     }
 
     /// Ship whatever is new. Cheap when idle: a few indexed `rowid >` lookups.
     pub fn tick(&mut self, conn: &Connection, machine: &str) {
+        if self.relay.is_some() {
+            if Instant::now() < self.next_relay {
+                return;
+            }
+            match self.ship_relay(conn, machine) {
+                Ok(Relayed::Sent(n, more)) => {
+                    if self.relay_error.take().is_some() {
+                        eprintln!("tokenhog agent: the relay takes batches again");
+                    }
+                    eprintln!("tokenhog agent: sent {n} rows through the relay");
+                    self.next_relay = Instant::now() + if more { Duration::from_secs(1) } else { relay_every() };
+                    return;
+                }
+                Ok(Relayed::Idle) => {
+                    // checking for something new is free; sending isn't
+                    self.next_relay = Instant::now() + Duration::from_secs(10);
+                    return;
+                }
+                Ok(Relayed::Refused(why)) => self.relay_down(why),
+                Err(e) => self.relay_down(format!("{e:#}")),
+            }
+        }
+        if self.hub.url.is_empty() && self.hub.urls.is_empty() {
+            return; // paired through the relay, and the hub has no address to reach it directly
+        }
         if Instant::now() < self.next_try {
             return;
         }
@@ -100,6 +161,105 @@ impl Shipper {
         }
     }
 
+    fn relay_down(&mut self, why: String) {
+        if self.relay_error.as_deref() != Some(&why) {
+            eprintln!("tokenhog agent: relay: {why}; sending directly when the hub can be reached");
+            self.relay_error = Some(why);
+        }
+        self.next_relay = Instant::now() + relay_every();
+    }
+
+    /// One relay round: settle receipts, then send the next batch if there's something new.
+    fn ship_relay(&mut self, conn: &Connection, machine: &str) -> Result<Relayed> {
+        // the relay drops what waited a week; send it again
+        conn.execute("DELETE FROM relay_out WHERE sent_at < ?1", [now() - relay::EXPIRY_S])?;
+        let pending: Option<String> = conn.query_row("SELECT marks FROM relay_out ORDER BY batch DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        let sent: Map<String, Value> = pending.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+        let mut from: Vec<(&str, i64)> = Vec::new();
+        for t in db::SHIP_TABLES {
+            let confirmed = db::ship_watermark(conn, t)?;
+            from.push((t, confirmed.max(sent.get(*t).and_then(Value::as_i64).unwrap_or(0))));
+        }
+        let mut limit = BATCH;
+        let (sealed, marks, total) = loop {
+            let (body, marks, total) = self.export(conn, machine, &from, limit)?;
+            if total == 0 {
+                if pending.is_some() && self.last_receipts.elapsed() >= relay_every() {
+                    self.last_receipts = Instant::now();
+                    let r = self.relay.as_ref().unwrap().receipts()?;
+                    self.settle(conn, r)?;
+                }
+                return Ok(Relayed::Idle);
+            }
+            let batch = db::ship_watermark(conn, COUNTER)? + 1;
+            let mut body = body;
+            body["batch"] = json!(batch);
+            let sealed = seal_json_z(&self.hub.key, &aad("ingest", &self.hub.machine_id), &body, now());
+            if sealed.len() <= relay::MAX_ITEM - 1024 || limit <= 25 {
+                break (sealed, marks, total);
+            }
+            limit /= 2;
+        };
+        anyhow::ensure!(sealed.len() <= relay::MAX_ITEM, "a batch is too large for the relay even with 25 rows");
+        // counted before it leaves: a batch number is never reused, even after a crash
+        let batch = db::ship_watermark(conn, COUNTER)? + 1;
+        db::set_ship_watermark(conn, COUNTER, batch)?;
+        let receipts = match self.relay.as_ref().unwrap().send(&sealed)? {
+            Sent::Full => return Ok(Relayed::Refused("the relay is full until the main machine collects".into())),
+            Sent::Stored(r) => r,
+        };
+        conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
+                     tokenhog_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()])?;
+        self.last_live = Some(Instant::now());
+        self.settle(conn, receipts)?;
+        Ok(Relayed::Sent(total, total >= limit))
+    }
+
+    /// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows).
+    fn export(&self, conn: &Connection, machine: &str, from: &[(&str, i64)], limit: usize) -> Result<(Value, Map<String, Value>, usize)> {
+        let (mut tables, mut marks, mut total) = (Map::new(), Map::new(), 0);
+        for (t, after) in from {
+            marks.insert((*t).to_owned(), json!(after));
+            if total >= limit {
+                continue;
+            }
+            let filter = self.since.map(|s| since_filter(conn, t, s)).transpose()?.unwrap_or_default();
+            let (rows, max) = db::export_rows(conn, t, *after, limit - total, &filter)?;
+            if !rows.is_empty() {
+                total += rows.len();
+                tables.insert((*t).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
+                marks.insert((*t).to_owned(), json!(max));
+            }
+        }
+        let quoted = machine.replace('\'', "''");
+        let (live, _) = db::export_rows(conn, "live", 0, 500, &format!("AND machine = '{quoted}'"))?;
+        Ok((json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION") }), marks, total))
+    }
+
+    /// The hub's receipts: move the watermarks to where the newest confirmed batch left them.
+    fn settle(&mut self, conn: &Connection, receipts: Vec<(i64, Vec<u8>)>) -> Result<()> {
+        let Some(upto) = receipts.iter().map(|(s, _)| *s).max() else { return Ok(()) };
+        for (_, data) in receipts {
+            let Some((_, body)) = open_json_relayed(&self.hub.key, &aad("ingest-ok", &self.hub.machine_id), &data) else {
+                eprintln!("tokenhog agent: a receipt failed authentication; ignored");
+                continue;
+            };
+            let Some(top) = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max()) else { continue };
+            let marks: Option<String> = conn.query_row("SELECT marks FROM relay_out WHERE batch <= ?1 ORDER BY batch DESC LIMIT 1", [top], |r| r.get(0)).optional()?;
+            if let Some(m) = marks.and_then(|m| serde_json::from_str::<Map<String, Value>>(&m).ok()) {
+                for (t, v) in m {
+                    let v = v.as_i64().unwrap_or(0);
+                    if db::SHIP_TABLES.contains(&t.as_str()) && v > db::ship_watermark(conn, &t)? {
+                        db::set_ship_watermark(conn, &t, v)?;
+                    }
+                }
+            }
+            conn.execute("DELETE FROM relay_out WHERE batch <= ?1", [top])?;
+            self.remember_urls(&body);
+        }
+        self.relay.as_ref().unwrap().ack(upto)
+    }
+
     /// The address in use failed: is the hub answering at another one it advertised?
     fn switch_address(&mut self) -> bool {
         let cur = self.hub.url.clone();
@@ -113,9 +273,11 @@ impl Shipper {
         true
     }
 
+    /// Follow what the hub says about itself: its addresses, and whether it has a relay.
     fn remember_urls(&mut self, ack: &Value) {
-        let Some(urls) = ack.get("urls").and_then(Value::as_array) else { return };
-        let _ = urls;
+        if ack.get("urls").and_then(Value::as_array).is_none() {
+            return;
+        }
         let urls = tokenhog_core::wire::clean_urls(ack.get("urls"));
         if urls != self.hub.urls {
             self.hub.urls = urls.clone();
@@ -123,9 +285,28 @@ impl Shipper {
             cfg["hub"]["urls"] = json!(urls);
             let _ = crate::save_config(&cfg);
         }
+        let theirs = relay::from_value(ack.get("relay"));
+        let ours = self.relay.as_ref().map(|r| (r.url.clone(), r.box_id.clone()));
+        if theirs != ours {
+            let mut cfg = crate::config();
+            match &theirs {
+                Some((url, bx)) => {
+                    cfg["hub"]["relay"] = json!({ "url": url, "box": bx });
+                    eprintln!("tokenhog agent: the hub has a relay; sending through {url} from now on");
+                }
+                None => {
+                    cfg["hub"].as_object_mut().map(|h| h.remove("relay"));
+                    eprintln!("tokenhog agent: the hub no longer uses a relay; sending directly");
+                }
+            }
+            let _ = crate::save_config(&cfg);
+            self.relay = Sender::from_config(&cfg);
+            self.next_relay = Instant::now();
+        }
     }
 
     fn ship_once(&mut self, conn: &Connection, machine: &str) -> Result<(usize, bool)> {
+        anyhow::ensure!(!self.hub.url.is_empty(), "no direct address for the hub");
         let mut tables = Map::new();
         let mut marks: Vec<(&str, i64)> = Vec::new();
         let mut total = 0;
@@ -164,15 +345,34 @@ impl Shipper {
     }
 }
 
+/// Only rows from after `since` (unix seconds), for a table: by its own time column, or by
+/// the time of its session's requests.
+fn since_filter(conn: &Connection, table: &str, since: i64) -> Result<String> {
+    let has = |c: &str| -> Result<bool> {
+        Ok(conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{c}'"))?.exists([])?)
+    };
+    let iso = chrono::DateTime::from_timestamp(since, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S").to_string();
+    Ok(if has("ts")? {
+        format!("AND (ts IS NULL OR ts >= '{iso}')")
+    } else if has("ts_ms")? {
+        format!("AND ts_ms >= {}", since * 1000)
+    } else if has("session_id")? {
+        format!("AND session_id IN (SELECT session_id FROM requests WHERE ts >= '{iso}')")
+    } else {
+        String::new()
+    })
+}
+
 /// `tokenhog join K7QM-4TZP` or `tokenhog join 'tokenhog://host:port/SECRET'` on a non-main machine.
-pub fn join(url: &str, name: Option<String>, host: Option<String>, install_agent: bool) -> Result<()> {
-    if tokenhog_core::code::looks_like_code(url) {
+pub fn join(url: &str, name: Option<String>, host: Option<String>, relay_url: Option<String>, install_agent: bool) -> Result<()> {
+    if let Some((plate, _)) = tokenhog_core::code::parse(url) {
         if host.is_none() {
-            println!("looking for the main machine on this network…");
+            println!("{}", if plate.is_some() { "meeting the main machine at the relay…" } else { "looking for the main machine on this network…" });
         }
-        let j = tokenhog_core::code::join(url, name, host.as_deref())?;
+        let j = tokenhog_core::code::join(url, name, host.as_deref(), relay_url.as_deref())?;
         let shown = j.base.split_once("://").map_or(j.base.as_str(), |(_, h)| h);
-        println!("paired with hub '{}' at {shown} as '{}'.", j.hub, j.machine);
+        let how = if plate.is_some() && host.is_none() { "through the relay at" } else { "at" };
+        println!("paired with hub '{}' {how} {shown} as '{}'.", j.hub, j.machine);
         return start_shipping(install_agent);
     }
     let (base, pairing) = Pairing::parse(url).context("that is not a tokenhog join line (expected tokenhog://host:port/CODE)")?;

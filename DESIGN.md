@@ -770,3 +770,44 @@ the "Tokenhog popover redesign" Design canvas.
   rounded initial in a soft colour of their own (a fixed set of hues that don't read as a state,
   picked by a hash of the name) with the status dot on its corner. What there is to save is the
   one pink moment (`brand-tint` behind a `pink-ink` figure). Section heads are sentence case.
+
+## The relay (built, 2026-12-05)
+
+Machines on other networks send through a mailbox on the internet, the relay
+([tokenhog-relay](https://github.com/Igor-G/tokenhog-relay): a Cloudflare Worker with one Durable
+Object per mailbox). Its plan and API are in that repo's PLAN.md. This replaces the self-hosted TCP
+relay from the transport list above.
+
+- **Relay first, direct as the fallback, then keep it locally.** A machine with `hub.relay` sends
+  there every 5 minutes while it has something new (each send uses part of the free daily
+  allowance). If the relay is full (507) or unreachable, it sends directly for the next 5
+  minutes, if it can reach the hub. If neither works the data stays in its database.
+- **Watermarks move on the hub's receipt, not the relay's.** `relay_out` remembers where each
+  batch left every table's watermark. The hub imports, then leaves a sealed receipt naming the
+  batches; the machine moves `ship_state` to the newest one it names. A batch the relay dropped
+  after 7 days is sent again. Direct sends still move watermarks on the reply, and send from
+  the confirmed watermarks, so a batch can arrive both ways; imports are upserts, so it counts once.
+- **Freshness by counter.** A relayed batch can be days old, so the 10-minute check doesn't
+  apply. Each carries `batch`, a per-machine counter that's stored before the batch leaves (so it's
+  never reused after a crash). The hub keeps the highest per machine (`machines.relay_batch`),
+  imports only newer ones, and confirms older ones again without importing them.
+- **Compressed.** Relayed batches are zstd-compressed before sealing (the caps count bytes).
+  Readers tell the two kinds apart by the first byte of the plaintext. Direct sends stay plain
+  JSON, so older hubs keep working.
+- **Keys.** The hub's read key is random; the relay stores its hash. Each machine's send key is
+  `derive("relay-send", machine_key)`: both ends know it, it's never sent, and the relay stores
+  its hash. The hub registers every paired machine's send key in its box (`machines.relay_box`).
+- **The hub holds a WebSocket** while it's awake. The relay sends `{"n"}` when something arrives
+  and doesn't bill a hibernating socket. A ping every 50 s keeps proxies from closing it; the relay
+  answers without waking. Without the socket the hub checks every 15 minutes.
+- **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
+  `tokenhog relay enable` reaches existing machines without re-pairing, and `disable` stops them.
+- **Pairing across the internet with nameplates** (as in magic-wormhole). The relay hands the hub a
+  small number; the code becomes `42-K7QM-4TZP`. The two machines run the same SPAKE2 exchange as
+  on a network, with the relay passing the messages: only the number reaches it. A nameplate
+  lasts 10 minutes and carries one attempt. The hub's agent answers it (`code::open_plate`), so
+  a code made in the app works too.
+- **The last 3 days.** A machine that pairs with a hub that has a relay records `hub.since`, and
+  sends only rows from after it through the relay: by `ts` or `ts_ms`, or by the time of the
+  session's requests. Older history stays on that machine.
+

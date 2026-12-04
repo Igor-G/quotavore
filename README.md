@@ -29,7 +29,8 @@ account and sends nothing to anyone.
 - No code is stored. The only text kept is your last prompt per session, used to name sessions in the
   app (and on your main machine, if you pair machines). `tokenhog config collect_prompts off`
   turns that off.
-- No telemetry. Machines you pair talk to each other directly, end-to-end encrypted.
+- No telemetry. Machines you pair talk to each other end-to-end encrypted: directly, or through a
+  relay that only ever holds sealed batches it can't read (see below).
 
 ## Install
 
@@ -141,6 +142,33 @@ the full join line the main machine also shows: `tokenhog join 'tokenhog://…' 
 On different networks, `tokenhog hub pair --ssh user@host` sets up an SSH tunnel and pairs in one
 step. `tokenhog doctor` checks connectivity and says what to fix.
 
+### Machines on other networks: the relay
+
+```sh
+tokenhog relay enable     # on the main machine
+```
+
+This creates a mailbox on [relay.tokenhog.dev](https://github.com/Igor-G/tokenhog-relay), a small
+open-source service on Cloudflare. Paired machines then send there first, every 5 minutes, and the
+main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
+
+- **What the relay sees:** sealed batches, a random mailbox id, each machine's random id, sizes and
+  times. Batches are encrypted with each machine's own key before they leave it, and the relay
+  holds only hashes of the keys that let a machine send or the main machine collect. It can't
+  read your usage, and it can't add to it.
+- **What it keeps:** a batch until the main machine collects it, at most 7 days. Each machine may
+  have 2 MB waiting; beyond that it keeps the data itself until there's room. A machine that
+  can reach the main machine directly sends there when the relay can't take a batch.
+- **Pairing across the internet:** with a relay, codes get a number in front, like
+  `42-K7QM-4TZP`, and work from any network for 10 minutes. Only the number reaches the relay;
+  the code itself is still checked with SPAKE2 between the two machines. A machine that pairs
+  this way sends its last 3 days, not its whole history.
+- **Your own relay:** `tokenhog relay enable --url https://relay.example.com`, with the relay from
+  [tokenhog-relay](https://github.com/Igor-G/tokenhog-relay) on your own Cloudflare account (the
+  free plan is enough). A machine joining with a code then needs `--relay` with the same address.
+
+`tokenhog relay` shows what this machine uses; `tokenhog relay disable` deletes the mailbox.
+
 ### Containers and sandboxes
 
 Sessions in Claude Code's own sandbox (`/sandbox`) or auto mode are already counted: they write to
@@ -165,8 +193,8 @@ a container can't point it at other files. A session copied into `~/.claude` as 
 by `devc sync`) is counted once. For any other folder of transcripts, list the Claude config
 folders in `claude_dirs` in Tokenhog's `config.json`.
 
-Machines off your network (cloud sandboxes, Codespaces, a server elsewhere) need a way to reach the
-main machine; today that's the SSH option above.
+Machines off your network (cloud sandboxes, Codespaces, a server elsewhere) can send through the
+relay below.
 
 ### Optional hooks
 

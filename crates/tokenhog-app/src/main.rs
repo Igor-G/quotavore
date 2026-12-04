@@ -293,7 +293,7 @@ async fn pair_short(name: String) -> Result<Value, String> {
 #[tauri::command]
 async fn join_code(code: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Value> {
-        let j = tokenhog_core::code::join(&code, None, None)?;
+        let j = tokenhog_core::code::join(&code, None, None, None)?;
         if tokenhog_core::service::installed() {
             tokenhog_core::service::restart()?;
         } else {

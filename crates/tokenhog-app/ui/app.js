@@ -590,7 +590,7 @@ function renderPair(s, d) {
       const say = `Join Tokenhog with code ${P.short.code}`;
       const cmd = `tokenhog join ${P.short.code} --install-agent`;
       h += `<div class="bigcode" aria-label="Pairing code">${esc(P.short.code)}</div>
-        <p class="note">On the other machine (same network, valid 15 min, one use), ask Claude Code:</p>
+        <p class="note">On the other machine (${/^\d+-/.test(P.short.code) ? "any network, valid 10 min" : "same network, valid 15 min"}, one use), ask Claude Code:</p>
         <div class="cmd"><code>${esc(say)}</code><button class="btn" data-copy="${esc(say)}">Copy</button></div>
         <p class="note">That needs the Tokenhog plugin: <code>/plugin install tokenhog --marketplace Igor-G/tokenhog</code>. Or, with Tokenhog installed, in a terminal:</p>
         <div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}">Copy</button></div>
@@ -629,7 +629,7 @@ function renderJoin(s) {
   const P = state.pair;
   const others = s.machines.filter((m) => !m.this).length;
   return `<details class="more" data-k="joinother" ${P.joinCode ? "open" : ""}><summary>Send this Mac's usage to another machine instead</summary><div class="list"><div class="steps">
-    <p class="note">On the main machine, open Tokenhog › Settings › Machines › Create code. Then type the code here (same network).${others ? " This Mac collects other machines' usage now: they'd need to pair with the new main machine." : ""}</p>
+    <p class="note">On the main machine, open Tokenhog › Settings › Machines › Create code. Then type the code here.${others ? " This Mac collects other machines' usage now: they'd need to pair with the new main machine." : ""}</p>
     <label class="field"><span>Code</span><input id="join-code" placeholder="K7QM-4TZP" value="${esc(P.joinCode)}" spellcheck="false" autocapitalize="characters" autocomplete="off"></label>
     <div class="acts"><button class="btn primary" data-joincode ${P.joining ? "disabled" : ""}>${P.joining ? "Looking for it…" : "Join"}</button></div>
   </div></div></details>`;
@@ -846,7 +846,7 @@ document.addEventListener("click", async (e) => {
   }
   if ("joincode" in d) {
     const P = state.pair;
-    if (!/^[\s-]*([0-9a-z][\s-]*){8}$/i.test(P.joinCode)) { toast("A code has 8 letters and digits, like K7QM-4TZP"); return; }
+    if (!/^\s*(\d{1,4}[\s-]+)?([0-9a-z][\s-]*){8}$/i.test(P.joinCode)) { toast("A code has 8 letters and digits, like K7QM-4TZP, sometimes with a number in front"); return; }
     P.joining = true; render();
     try {
       const r = await invoke("join_code", { code: P.joinCode });

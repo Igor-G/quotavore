@@ -8,6 +8,7 @@
 //! Shared by the CLI and the menu bar app; functions report what they did as
 //! human-readable lines in `log` instead of printing.
 
+use std::collections::HashMap;
 use anyhow::{bail, Context as _, Result};
 use chrono::{Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
@@ -59,6 +60,68 @@ fn journal_path() -> PathBuf {
 
 fn advice_path() -> PathBuf {
     paths::tokenhog_home().join("advice.json")
+}
+
+fn scope_path() -> PathBuf {
+    paths::tokenhog_home().join("advice-scope.json")
+}
+
+/// Tables whose rows say which machine they came from, and that recommendations read.
+const PER_MACHINE: &[&str] = &["requests", "turns", "context_items", "session_meta", "tool_calls"];
+
+/// Make this connection see one machine's rows only (temporary views named like the tables
+/// hide them for this connection alone), or all rows again with `None`.
+fn only_machine(conn: &Connection, machine: Option<&str>) -> Result<()> {
+    for t in PER_MACHINE {
+        conn.execute(&format!("DROP VIEW IF EXISTS temp.{t}"), [])?;
+        if let Some(m) = machine {
+            let quoted = m.replace('\'', "''");
+            conn.execute(&format!("CREATE TEMP VIEW {t} AS SELECT * FROM main.{t} WHERE machine = '{quoted}'"), [])?;
+        }
+    }
+    Ok(())
+}
+
+/// On a hub, which machines' own sessions show each recommendation. A fix changes files on the
+/// machine where it is applied, so one that comes from another machine's sessions belongs there.
+/// None when the window holds one machine.
+fn scope(conn: &Connection, ctx: &advise::Context, w: &advise::Window, findings: &[Finding]) -> Result<Option<HashMap<String, Vec<String>>>> {
+    let machines: Vec<String> = conn
+        .prepare("SELECT DISTINCT machine FROM requests WHERE ts >= ?1 AND ts < ?2 AND machine IS NOT NULL ORDER BY 1")?
+        .query_map([w.from, w.to], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if machines.len() < 2 {
+        return Ok(None);
+    }
+    let mut on: HashMap<String, Vec<String>> = findings.iter().map(|f| (f.id.clone(), Vec::new())).collect();
+    for m in &machines {
+        only_machine(conn, Some(m))?;
+        let r = advise::run(conn, ctx, w);
+        only_machine(conn, None)?;
+        for f in r? {
+            if let Some(v) = on.get_mut(&f.id) {
+                v.push(m.clone());
+            }
+        }
+    }
+    Ok(Some(on))
+}
+
+/// Where a recommendation has to be applied, if not on this machine: the machines whose
+/// sessions show it. A fix to a project or a file is only for the machine it came from; a
+/// change to the user's settings that only shows across machines together is fine anywhere.
+pub fn elsewhere(f: &Finding, scope: Option<&HashMap<String, Vec<String>>>, me: &str) -> Option<Vec<String>> {
+    let on = scope?.get(&f.id).cloned().unwrap_or_default();
+    let local_only = f.changes.iter().any(|c| !matches!(c.target, advise::Target::User));
+    if on.iter().any(|m| m == me) || (on.is_empty() && !local_only) {
+        None
+    } else {
+        Some(on)
+    }
+}
+
+fn load_scope() -> Option<HashMap<String, Vec<String>>> {
+    std::fs::read(scope_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).flatten()
 }
 
 pub fn load_journal() -> Vec<Action> {
@@ -258,6 +321,8 @@ pub struct Run {
     pub total: f64,
     pub usd_per_pt: Option<f64>,
     pub days: i64,
+    /// On a hub: the machines whose own sessions show each recommendation (see [`elsewhere`]).
+    pub scope: Option<HashMap<String, Vec<String>>>,
 }
 
 pub fn compute_with(conn: &Connection, days: i64) -> Result<Run> {
@@ -265,11 +330,14 @@ pub fn compute_with(conn: &Connection, days: i64) -> Result<Run> {
     let from = (now - Duration::days(days)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let to = (now + Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let w = advise::Window { from: &from, to: &to, days: days as f64 };
-    let findings = advise::run(conn, &advise::Context::load(), &w)?;
+    let ctx = advise::Context::load();
+    let findings = advise::run(conn, &ctx, &w)?;
+    let scope = scope(conn, &ctx, &w, &findings)?;
     let total: f64 = conn.query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [&from], |r| r.get(0))?;
     // the advice cache lets `apply 3` mean exactly what the user just saw
     let _ = std::fs::write(advice_path(), serde_json::to_vec_pretty(&findings)?);
-    Ok(Run { findings, total, usd_per_pt: calib::week_usd_per_pct(conn, now.timestamp()), days })
+    let _ = std::fs::write(scope_path(), serde_json::to_vec(&scope)?);
+    Ok(Run { findings, total, usd_per_pt: calib::week_usd_per_pct(conn, now.timestamp()), days, scope })
 }
 
 pub fn compute(days: i64) -> Result<Run> {
@@ -295,6 +363,12 @@ pub fn is_active(journal: &[Action], finding: &str) -> bool {
 pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Action>> {
     if f.changes.is_empty() {
         bail!("`{}` is advice: there is no setting to change (`tokenhog track {}` measures it while you change the habit)", f.id, f.id);
+    }
+    if let Some(on) = elsewhere(f, load_scope().as_ref(), &crate::config::machine_name()) {
+        match on.as_slice() {
+            [] => bail!("`{}` comes from other machines' sessions: apply it on each of them", f.id),
+            _ => bail!("`{}` comes from sessions on {}: apply it there (`tokenhog apply {}` on that machine)", f.id, on.join(", "), f.id),
+        }
     }
     let mut applied = Vec::new();
     for c in &f.changes {
@@ -522,7 +596,8 @@ pub fn auto_tick() {
     }
     let Ok(r) = compute(7) else { return };
     let journal = load_journal();
-    for f in r.findings.iter().filter(|f| auto_eligible(f)) {
+    let me = crate::config::machine_name();
+    for f in r.findings.iter().filter(|f| auto_eligible(f) && elsewhere(f, r.scope.as_ref(), &me).is_none()) {
         if journal.iter().any(|a| a.finding == f.id) {
             continue; // applied before (even if undone: the user said no)
         }
@@ -539,6 +614,37 @@ pub fn auto_tick() {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_hub_offers_each_machines_project_fix_only_on_that_machine() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&conn).unwrap();
+        // machine b spends on an MCP server in its project; machine a has unrelated sessions
+        for i in 0..40 {
+            let ts = (Utc::now() - Duration::hours(i)).to_rfc3339_opts(SecondsFormat::Millis, true);
+            conn.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, project, model, sidechain, mcp_server, input, cache_read, cw5m, cw1h, output, cost)
+                          VALUES (?1, ?1, 'b', 'sb', ?2, '/srv/proj', 'claude-opus-5-5', 0, 'docs', 10, 1000, 0, 0, 50, 5.0)",
+                         rusqlite::params![format!("b{i}"), ts]).unwrap();
+            conn.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, project, model, sidechain, input, cache_read, cw5m, cw1h, output, cost)
+                          VALUES (?1, ?1, 'a', 'sa', ?2, '/home/a/other', 'claude-opus-5-5', 0, 10, 1000, 0, 0, 50, 0.01)",
+                         rusqlite::params![format!("a{i}"), ts]).unwrap();
+        }
+        let now = Utc::now();
+        let (from, to) = ((now - Duration::days(7)).to_rfc3339(), (now + Duration::minutes(1)).to_rfc3339());
+        let w = advise::Window { from: &from, to: &to, days: 7.0 };
+        let ctx = advise::Context::default();
+        let findings = advise::run(&conn, &ctx, &w).unwrap();
+        let f = findings.iter().find(|f| f.id == "mcp:docs@/srv/proj").expect("the project finding");
+        let scope = scope(&conn, &ctx, &w, &findings).unwrap();
+        assert_eq!(scope.as_ref().unwrap()[&f.id], ["b"]);
+        assert_eq!(elsewhere(f, scope.as_ref(), "a"), Some(vec!["b".to_owned()]));
+        assert_eq!(elsewhere(f, scope.as_ref(), "b"), None);
+        assert_eq!(elsewhere(f, None, "a"), None, "one machine: apply here");
+        // the connection sees every machine again afterwards
+        let n: i64 = conn.query_row("SELECT COUNT(DISTINCT machine) FROM requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+    }
 
     #[test]
     fn append_then_undo_leaves_the_file_as_it_was() {

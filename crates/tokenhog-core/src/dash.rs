@@ -682,6 +682,8 @@ pub struct Rec {
     pub saving_pts: Option<f64>,
     /// human-readable "set X = Y in file" lines
     pub preview: Vec<String>,
+    /// on a hub: the machines it has to be applied on, when that isn't this one
+    pub elsewhere: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Debug)]
@@ -722,6 +724,7 @@ pub struct Recs {
 pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
     let run = actions::compute_with(conn, days)?;
     let journal = actions::load_journal();
+    let me = crate::config::machine_name();
     let recs: Vec<Rec> = run
         .findings
         .into_iter()
@@ -737,6 +740,7 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
                 applied: journal.iter().rev().find(|a| a.finding == f.id && a.undone_at.is_none()).map(|a| a.id.clone()),
                 saving_pts: f.saving_usd_week.zip(run.usd_per_pt).map(|(s, p)| s / p),
                 preview,
+                elsewhere: actions::elsewhere(&f, run.scope.as_ref(), &me),
                 finding: f,
             }
         })

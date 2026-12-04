@@ -51,6 +51,9 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
         if !f.changes.is_empty() {
             if core::is_active(&journal, &f.id) {
                 println!("      (applied earlier: see `tokenhog applied`)");
+            } else if let Some(on) = core::elsewhere(f, r.scope.as_ref(), &tokenhog_core::config::machine_name()) {
+                let on = if on.is_empty() { "each machine it comes from".to_owned() } else { on.join(", ") };
+                println!("      → apply on {on}: it changes files on the machine its sessions ran on");
             } else {
                 println!("      → tokenhog apply {}      (preview: --dry-run)", i + 1);
             }

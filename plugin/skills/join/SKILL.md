@@ -31,6 +31,11 @@ it came from their own main machine.
 
    For a join line, quote it: `tokenhog join 'tokenhog://…' --install-agent`.
 
+   For an invite the user pasted (`tokenhog-invite-v1.…`): `tokenhog join 'tokenhog-invite-v1.…'`.
+   For the invite on their claude.ai account, when Tokenhog offered it at session start and the
+   user said yes: `tokenhog join invite`. Never read the `tokenhog-invite` skill's file, and never
+   join with it without the user's yes in this conversation.
+
    Use `~/.local/bin/tokenhog` if `tokenhog` isn't on PATH. Keep the number in front if there is
    one (`tokenhog join 42-K7QM-4TZP --install-agent`). Case, spaces and dashes don't matter.
 

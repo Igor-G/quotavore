@@ -118,6 +118,10 @@ CREATE TABLE IF NOT EXISTS ship_state (tbl TEXT PRIMARY KEY, last_rowid INTEGER 
 -- batches sent through the relay that the hub hasn't confirmed yet: where each one left every
 -- table's watermark. ship_state moves only when the hub's receipt arrives.
 CREATE TABLE IF NOT EXISTS relay_out (batch INTEGER PRIMARY KEY, marks TEXT NOT NULL, sent_at INTEGER NOT NULL);
+-- hub: machines that asked to join with the invite (enroll.rs). Each request's one-time key is
+-- kept so a copy of a request can't add a second machine; the log shows who joined or was refused.
+CREATE TABLE IF NOT EXISTS enroll_seen (machine_pub TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS enroll_log (at INTEGER NOT NULL, name TEXT, outcome TEXT NOT NULL, machine_id TEXT);
 "#;
 
 /// Schema changes for databases created by older versions, gated by user_version.
@@ -296,9 +300,31 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
     anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not an importable table: {table}");
     let valid = columns(conn, table)?;
     let verb = if table == "meter" { "INSERT OR IGNORE" } else { "INSERT OR REPLACE" };
+    // A machine may replace its own rows only: never one another machine sent (or the hub's).
+    // The row already stored under the same key says whose it is: its machine column, or else the
+    // machine of its session (the stored session, not the one the incoming row claims).
+    let keys: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk"))?
+        .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let by_key = keys.iter().enumerate().map(|(i, k)| format!("t.{k} = ?{}", i + 1)).collect::<Vec<_>>().join(" AND ");
+    let owner_sql = if verb == "INSERT OR IGNORE" || keys.is_empty() {
+        None
+    } else if valid.iter().any(|c| c == "machine") {
+        Some((format!("SELECT t.machine FROM {table} t WHERE {by_key}"), keys.clone()))
+    } else if valid.iter().any(|c| c == "session_id") {
+        Some((format!("SELECT (SELECT r.machine FROM requests r WHERE r.session_id = t.session_id AND r.machine IS NOT NULL LIMIT 1) FROM {table} t WHERE {by_key}"), keys.clone()))
+    } else {
+        None
+    };
     let mut n = 0;
     for row in rows {
         let Some(obj) = row.as_object() else { continue };
+        if let Some((sql, by)) = &owner_sql {
+            let args: Vec<rusqlite::types::Value> = by.iter().map(|k| obj.get(k).map(to_sql).unwrap_or(rusqlite::types::Value::Null)).collect();
+            let theirs: Option<Option<String>> = conn.prepare_cached(sql)?.query_row(rusqlite::params_from_iter(args), |r| r.get(0)).optional()?;
+            if theirs.flatten().is_some_and(|m| m != machine) {
+                continue;
+            }
+        }
         let mut cols: Vec<&str> = Vec::new();
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
         for c in &valid {
@@ -499,6 +525,29 @@ mod tests {
         let m: String = hub.query_row("SELECT machine FROM requests", [], |r| r.get(0)).unwrap();
         assert_eq!(m, "trading-box", "machine must come from authentication, not the payload");
         assert!(import_rows(&hub, "machines", &evil, "x").is_err(), "only whitelisted tables");
+    }
+
+    #[test]
+    fn a_machine_cannot_replace_another_machines_rows() {
+        let hub = mem();
+        hub.execute("INSERT INTO requests(req_id, msg_id, machine, session_id, cost) VALUES ('r','m','laptop','s1',2.0)", []).unwrap();
+        hub.execute("INSERT INTO agents(session_id, agent_id) VALUES ('s1','a1')", []).unwrap();
+        // same keys from another machine: left alone
+        import_rows(&hub, "requests", &[json!({"req_id": "r", "msg_id": "m", "session_id": "s1", "cost": 0.0})], "intruder").unwrap();
+        let (m, c): (String, f64) = hub.query_row("SELECT machine, cost FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((m.as_str(), c), ("laptop", 2.0));
+        let n = import_rows(&hub, "agents", &[json!({"session_id": "s1", "agent_id": "a1", "agent_type": "x"})], "intruder").unwrap();
+        assert_eq!(n, 0, "the session is laptop's");
+        // the owner still updates its own, and anyone adds new ones
+        import_rows(&hub, "requests", &[json!({"req_id": "r", "msg_id": "m", "session_id": "s1", "cost": 3.0})], "laptop").unwrap();
+        assert_eq!(hub.query_row("SELECT cost FROM requests", [], |r| r.get::<_, f64>(0)).unwrap(), 3.0);
+        assert_eq!(import_rows(&hub, "agents", &[json!({"session_id": "s1", "agent_id": "a1"})], "laptop").unwrap(), 1);
+        assert_eq!(import_rows(&hub, "requests", &[json!({"req_id": "r2", "msg_id": "m", "session_id": "s2"})], "intruder").unwrap(), 1);
+        // a row keyed by something else than its session: the stored row's session decides, not
+        // the session the incoming row claims
+        hub.execute("INSERT INTO tool_outputs(tool_use_id, session_id) VALUES ('t1','s1')", []).unwrap();
+        assert_eq!(import_rows(&hub, "tool_outputs", &[json!({"tool_use_id": "t1", "session_id": "s2"})], "intruder").unwrap(), 0);
+        assert_eq!(hub.query_row("SELECT session_id FROM tool_outputs WHERE tool_use_id = 't1'", [], |r| r.get::<_, String>(0)).unwrap(), "s1");
     }
 
     #[test]

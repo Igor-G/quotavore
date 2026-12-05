@@ -315,7 +315,9 @@ impl Shipper {
                 break;
             }
             let after = db::ship_watermark(conn, t)?;
-            let (rows, max) = db::export_rows(conn, t, after, BATCH - total, "")?;
+            // the same "only the last days" as through the relay, when it was set at joining
+            let filter = self.since.map(|s| since_filter(conn, t, s)).transpose()?.unwrap_or_default();
+            let (rows, max) = db::export_rows(conn, t, after, BATCH - total, &filter)?;
             if !rows.is_empty() {
                 total += rows.len();
                 tables.insert((*t).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
@@ -399,7 +401,7 @@ pub fn join(url: &str, name: Option<String>, host: Option<String>, relay_url: Op
     start_shipping(install_agent)
 }
 
-fn start_shipping(install_agent: bool) -> Result<()> {
+pub(crate) fn start_shipping(install_agent: bool) -> Result<()> {
     if tokenhog_core::service::installed() {
         tokenhog_core::service::restart()?;
         println!("the agent is shipping this machine's usage now.");

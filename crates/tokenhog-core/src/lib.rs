@@ -16,6 +16,7 @@ pub mod expose;
 pub mod filter;
 pub mod guard;
 pub mod doctor;
+pub mod enroll;
 pub mod db;
 pub mod ingest;
 pub mod meter;

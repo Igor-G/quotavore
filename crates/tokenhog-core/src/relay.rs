@@ -216,6 +216,36 @@ impl Owner {
         let _ = call("DELETE", &format!("{}/v1/nameplate/{nameplate}", self.url), Some(&self.read_key), None, None);
     }
 
+    /// Let holders of the invite whose key this is leave join requests (replaces any earlier one).
+    pub fn set_enroll(&self, enroll_key: &str) -> Result<()> {
+        self.req("PUT", "/enroll", Some(&json!({ "enroll_hash": key_hash(enroll_key) })))?.ok("the invite").map(drop)
+    }
+
+    /// No invite any more: requests are refused, and waiting ones dropped.
+    pub fn clear_enroll(&self) -> Result<()> {
+        let r = self.req("DELETE", "/enroll", None)?;
+        if r.status == 404 {
+            return Ok(());
+        }
+        r.ok("removing the invite").map(drop)
+    }
+
+    /// Join requests waiting for an answer: [(id, data)].
+    pub fn enrollments(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let v = self.req("GET", "/enrollments", None)?.ok("reading join requests")?;
+        Ok(v.get("items").and_then(Value::as_array).map(|a| a.iter().filter_map(|it| {
+            Some((it.get("id")?.as_str()?.to_owned(), unb64(it.get("data")?.as_str()?)?))
+        }).collect()).unwrap_or_default())
+    }
+
+    pub fn enroll_reply(&self, id: &str, data: &[u8]) -> Result<()> {
+        let r = self.req("POST", &format!("/enroll/{id}/reply"), Some(&json!({ "data": b64(data) })))?;
+        if r.status == 404 || r.status == 409 {
+            return Ok(()); // expired, or answered already
+        }
+        r.ok("answering a join request").map(drop)
+    }
+
     /// The WebSocket address the hub listens on, and the header it needs.
     pub fn ws(&self) -> (String, String) {
         let url = self.at("/ws").replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
@@ -272,6 +302,28 @@ impl Sender {
     pub fn ack(&self, upto: i64) -> Result<()> {
         self.req("POST", "/receipts/ack", Some(&json!({ "upto": upto })))?.ok("clearing receipts").map(drop)
     }
+}
+
+// ---- invites: a machine asking to join --------------------------------------------------------
+
+/// Leave a join request in a box, with the invite's key.
+pub fn enroll_post(url: &str, box_id: &str, enroll_key: &str, id: &str, data: &[u8]) -> Result<()> {
+    let r = call("POST", &format!("{url}/v1/box/{box_id}/enroll"), Some(enroll_key), None, Some(&json!({ "id": id, "data": b64(data) })))?;
+    match r.status {
+        201 => Ok(()),
+        401 => anyhow::bail!("the relay doesn't know this invite: it was replaced or turned off on the main machine"),
+        404 => anyhow::bail!("the main machine's box is gone from the relay"),
+        429 | 507 => anyhow::bail!("the relay is busy with other requests; trying again later"),
+        s => anyhow::bail!("the relay refused the request ({s})"),
+    }
+}
+
+/// The hub's sealed answer to a join request, if there is one yet.
+pub fn enroll_get(url: &str, box_id: &str, enroll_key: &str, id: &str) -> Result<Option<Vec<u8>>> {
+    let r = call("GET", &format!("{url}/v1/box/{box_id}/enroll/{id}"), Some(enroll_key), None, None)?;
+    anyhow::ensure!(r.status != 404, "the join request expired before the main machine answered");
+    let v = r.ok("reading the answer")?;
+    Ok(v.get("reply").and_then(Value::as_str).and_then(unb64))
 }
 
 // ---- nameplates: the meeting place for pairing across the internet -------------------------

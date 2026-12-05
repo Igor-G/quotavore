@@ -175,3 +175,8 @@ pub fn cli() -> Option<PathBuf> {
         })
         .or_else(|| std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())))
 }
+
+/// The user's Downloads folder, if there is one.
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir().filter(|d| d.is_dir())
+}

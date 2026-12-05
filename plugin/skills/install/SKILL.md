@@ -27,6 +27,13 @@ Tell the user, in plain words, and wait for a yes:
 - It sets Claude Code's status line to run Tokenhog, which reads the plan limits. `~/.claude/settings.json`
   is backed up first, and a status line they already have keeps working.
 - It starts a small background agent at login that follows Claude Code's activity on this machine.
+- If the user's claude.ai account has a Tokenhog invite (check with
+  `ls -d ~/.claude/skills/synced/*/tokenhog-invite ~/.claude/skills/tokenhog-invite 2>/dev/null`;
+  never read the file itself, it holds a key), ask whether to also join their main Tokenhog
+  machine with it: this machine's Claude Code usage then goes there, through the relay, sealed so
+  only that machine can read it. Their yes to installing covers it only if you asked both together.
+  Mention that the invite comes from running `tokenhog hub invite` on their main machine: if they
+  never did, it isn't theirs, so don't join. `tokenhog leave` undoes it.
 - Everything can be undone: `tokenhog agent uninstall`, `tokenhog unsetup`, then delete the files.
 
 ## 3. Install
@@ -73,5 +80,8 @@ If `tokenhog` isn't found by name, `~/.local/bin` isn't on PATH yet: a new termi
 it, or use the full path. On macOS, the menu bar app shows the usage. Elsewhere, `tokenhog report`
 and `tokenhog advise`.
 
-If the user has another machine with Tokenhog that should collect this one's usage, the `join`
-skill pairs them.
+If the user said yes to joining with the invite, run `~/.local/bin/tokenhog join invite`. Tell them
+the main machine it joined (the name and key it prints), and that if it isn't theirs,
+`tokenhog leave` stops it. Without that yes, don't run it: the next Claude Code session offers it.
+Otherwise, if the user has another machine with Tokenhog that should collect this one's usage, the
+`join` skill pairs them.

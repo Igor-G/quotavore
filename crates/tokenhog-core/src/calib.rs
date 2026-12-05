@@ -52,10 +52,12 @@ pub fn windows(conn: &Connection, now_s: i64) -> Vec<Window> {
     {
         let sql = format!(
             "SELECT {reset_col}, MAX({pct_col}), MIN({pct_col}), COUNT(*) FROM meter
-             WHERE {pct_col} IS NOT NULL AND {reset_col} > ?1
+             WHERE {pct_col} IS NOT NULL AND {reset_col} > ?1 AND {reset_col} <= ?2
              GROUP BY {reset_col} ORDER BY {reset_col} DESC LIMIT 1"
         );
-        let Ok((resets_at, pct, min_pct, samples)) = conn.query_row(&sql, [now_s], |r| {
+        // a window can't reset further ahead than its own length (older rows may predate the
+        // import checks)
+        let Ok((resets_at, pct, min_pct, samples)) = conn.query_row(&sql, [now_s, now_s + len_s + 300], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?))
         }) else {
             continue;

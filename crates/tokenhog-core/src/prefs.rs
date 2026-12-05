@@ -141,7 +141,7 @@ pub const ALL: &[Pref] = &[
            help: "A one-line notice in Claude Code, such as “Docs lookup” runs on Sonnet (looking things up).", def: Def::Bool(true) },
     // ---- privacy
     Pref { key: "collect_prompts", section: "Privacy", label: "Keep your last prompt per session",
-           help: "Used only to name sessions in the app; never sent anywhere.", def: Def::Bool(true) },
+           help: "Used only to name sessions in the app on this machine; never sent to your other machines, the relay or anywhere else.", def: Def::Bool(true) },
 ];
 
 pub fn find(key: &str) -> Option<&'static Pref> {

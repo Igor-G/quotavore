@@ -369,8 +369,7 @@ pub fn ingest_log(conn: &rusqlite::Connection) -> anyhow::Result<usize> {
 /// The command for the hook: the tokenhog command line (see `paths::cli`).
 pub fn command() -> Option<String> {
     let cli = crate::paths::cli()?;
-    let s = cli.display().to_string();
-    Some(if s.contains(' ') { format!("'{s}' filter") } else { format!("{s} filter") })
+    Some(format!("{} filter", crate::paths::shell_arg(&cli.display().to_string())))
 }
 
 /// The hook command in settings: `"<tokenhog>" filter`.

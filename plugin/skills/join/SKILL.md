@@ -48,10 +48,10 @@ it came from their own main machine.
   network only. Check that both machines are on the same Wi-Fi or LAN and the code is still
   showing. Otherwise, on the main machine, open "It can't find this Mac? Use a join line" under
   Create code and paste that line here, or use `--host <the main machine's address>`.
-- **"the code didn't match":** a typo, or the code was replaced. Three wrong tries cancel a code:
+- **"the code didn't match":** a typo, or the code was replaced. Each machine gets three tries:
   ask the user for a new one.
 - **"that code has expired" or "no such code":** codes with a number last 10 minutes. Ask for a new one.
 - **"the main machine didn't answer through the relay":** Tokenhog isn't running on the main
   machine, or it can't reach the relay. Ask the user to check it's awake and try a new code.
 - **Different networks without a number in front:** the main machine has no relay. On it,
-  `tokenhog relay enable` turns one on; or the SSH option in Settings › Machines pairs over SSH.
+  `tokenhog relay enable` turns one on.

@@ -12,13 +12,13 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokenhog_core::relay::{self, b64, plate_get, plate_post, unb64, Owner};
+use tokenhog_core::relay::{self, b64, plate_post, unb64, Owner};
 use tokenhog_core::rusqlite::{params, Connection, OptionalExtension};
 use tokenhog_core::wire::{aad, hex, key_from_hex, open_json, open_json_relayed, seal_json, unhex};
 use tokenhog_core::{code, db, paths};
@@ -199,6 +199,9 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
     let (mut total, mut after) = (0, 0);
     loop {
         let (items, more) = owner.fetch(after)?;
+        // the relay isn't trusted to count: anything at or before what was asked for is ignored,
+        // so a relay that repeats itself can't keep this loop busy
+        let items: Vec<_> = items.into_iter().filter(|(seq, _, _)| *seq > after).collect();
         if items.is_empty() {
             return Ok(total);
         }
@@ -245,60 +248,82 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
         if let Some(e) = failed {
             return Err(e);
         }
-        after = upto;
-        if !more {
+        if !more || upto <= after {
             return Ok(total);
         }
+        after = upto;
     }
 }
 
 /// The hub's half of pairing through a nameplate. Polls until the exchange ends, or the code is
 /// used, cancelled or expired; a nameplate nobody used is given back.
+///
+/// Anyone may post on a nameplate, so every joining address (the relay tags each one, `from`)
+/// gets its own key exchange and its own answers (`to`): a stranger who posts first can't take
+/// the real joiner's turn. A tag whose hello doesn't open had another code: a wrong guess; that
+/// tag gets no more answers. How far the nameplate was read is saved, so a restart never counts
+/// the same guess twice.
 fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64, local: &str) {
     let Ok(conn) = db::open(&paths::db_path()) else { return };
     let key = Some(owner.read_key.as_str());
     let id = n.to_string();
-    let send = |msg: Value| {
-        if let Err(e) = plate_post(&owner.url, n, "hub", key, &msg) {
+    let send = |to: &str, msg: Value| {
+        // a relay from before tags sends none: answer everyone, as then
+        let r = if to.is_empty() { plate_post(&owner.url, n, "hub", key, &msg) } else { relay::plate_post_for(&owner.url, n, key, &msg, to) };
+        if let Err(e) = r {
             eprintln!("tokenhog relay: pairing {n}: {e:#}");
         }
     };
-    let (mut after, mut agreed): (i64, Option<[u8; 32]>) = (0, None);
+    let mut after: i64 = conn.query_row("SELECT plate_seen FROM pairings WHERE pairing_id = ?1", [pairing_id], |r| r.get(0)).unwrap_or(0);
+    // tag -> the key agreed with it; and tags that guessed wrong
+    let mut agreed: HashMap<String, [u8; 32]> = HashMap::new();
+    let mut spent: HashSet<String> = HashSet::new();
     while now() < expires && code::open_plate(&conn, now()).is_some_and(|(p, ..)| p == pairing_id) {
-        let msgs = match plate_get(&owner.url, n, "hub", key, after) {
+        let msgs = match relay::plate_get_tagged(&owner.url, n, key, after) {
             Ok((404, _)) => break,
             Ok((_, m)) => m,
             Err(_) => Vec::new(),
         };
-        for (i, m) in msgs {
+        for (i, from, m) in msgs {
+            if i <= after {
+                continue; // the relay isn't trusted to count
+            }
             after = i;
-            match (m.get("t").and_then(Value::as_str), agreed) {
+            let _ = conn.execute("UPDATE pairings SET plate_seen = ?1 WHERE pairing_id = ?2", params![after, pairing_id]);
+            if spent.contains(&from) {
+                continue;
+            }
+            match (m.get("t").and_then(Value::as_str), agreed.get(&from).copied()) {
                 (Some("pake"), None) => {
-                    let ours = m.get("msg").and_then(Value::as_str).and_then(unhex).and_then(|msg| code::hub_exchange(code, &msg));
-                    match ours {
+                    match m.get("msg").and_then(Value::as_str).and_then(unhex).and_then(|msg| code::hub_exchange(code, &msg)) {
                         Some((ours, k)) => {
-                            agreed = Some(k);
-                            send(json!({ "t": "pake", "msg": hex(&ours) }));
+                            agreed.insert(from.clone(), k);
+                            send(&from, json!({ "t": "pake", "msg": hex(&ours) }));
                         }
-                        None => send(json!({ "t": "fail" })),
+                        None => send(&from, json!({ "t": "fail" })),
                     }
                 }
                 (Some("hello"), Some(k)) => {
                     let sealed = m.get("sealed").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
                     let Some(hello) = open_json(&k, &aad("pair", &id), &sealed, now()) else {
-                        // another code: a wrong guess
+                        // another code: a wrong guess, from this tag only
                         code::failed(&conn, pairing_id, now());
-                        send(json!({ "t": "fail" }));
-                        return; // the joiner still has to read it: the nameplate expires on its own
+                        agreed.remove(&from);
+                        if !from.is_empty() {
+                            spent.insert(from.clone());
+                        }
+                        send(&from, json!({ "t": "fail" }));
+                        continue;
                     };
                     match pair(&conn, owner, &hello, pairing_id, local) {
-                        Ok(reply) => send(json!({ "t": "reply", "sealed": b64(&seal_json(&k, &aad("pair-ok", &id), &reply, now())) })),
+                        Ok(reply) => send(&from, json!({ "t": "reply", "sealed": b64(&seal_json(&k, &aad("pair-ok", &id), &reply, now())) })),
                         Err(e) => {
                             eprintln!("tokenhog relay: pairing failed: {e:#}");
-                            send(json!({ "t": "fail" }));
+                            send(&from, json!({ "t": "fail" }));
                         }
                     }
-                    return; // as above: left for the joiner to read
+                    return; // the code is spent; the joiner still has to read the reply, so the
+                            // nameplate expires on its own
                 }
                 _ => {}
             }

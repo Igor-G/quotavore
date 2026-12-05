@@ -299,10 +299,7 @@ html.vibrant .av .dot { box-shadow: none; }
 .seg.wide { display: flex; margin: 0 0 10px; }
 .seg.wide button { flex: 1; padding: 5px 6px; }
 .steps .note { margin: 8px 0 4px; }
-.tunnel-opt { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
-.tunnel-opt > div { flex: 1; min-width: 0; }
-.tunnel-opt small { display: block; color: var(--text-2); font-size: 12px; margin-top: 1px; }
-.tunnel-opt .muted, .muted { color: var(--text-3); font-size: 12px; }
+.muted { color: var(--text-3); font-size: 12px; }
 .calib { padding: 10px 12px; }
 .calib table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
 .calib th:first-child, .calib td:first-child { width: 44%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

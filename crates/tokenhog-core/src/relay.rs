@@ -56,11 +56,26 @@ pub fn clean_url(s: &str) -> Option<String> {
     }
     let name = host.rsplit_once(':').map_or(host, |(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host });
     let ok = match scheme {
-        "https" => !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]:".contains(c)),
+        // an address inside a private network isn't a relay: an invite naming one would only
+        // make machines knock on things near them
+        "https" => !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]:".contains(c)) && !inside(name),
         "http" => ["127.0.0.1", "localhost", "[::1]"].contains(&name),
         _ => false,
     };
     ok.then(|| format!("{scheme}://{host}"))
+}
+
+/// An IP address (not a name) that belongs to this machine or its network.
+fn inside(name: &str) -> bool {
+    let Ok(ip) = name.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() else {
+        return name.eq_ignore_ascii_case("localhost") || name.to_ascii_lowercase().ends_with(".local");
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            || v4.is_broadcast() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.to_ipv4_mapped().is_some_and(|v4| inside(&v4.to_string())),
+    }
 }
 
 /// The relay as configured on either side: `{"url", "box"}`.
@@ -334,6 +349,27 @@ pub fn plate_post(url: &str, n: u32, side: &str, key: Option<&str>, msg: &Value)
     call("POST", &format!("{url}/v1/nameplate/{n}/{side}"), key, None, Some(&json!({ "data": data })))
 }
 
+/// The hub's message for one joiner (`to`: the tag the relay gave it).
+pub fn plate_post_for(url: &str, n: u32, key: Option<&str>, msg: &Value, to: &str) -> Result<Resp> {
+    let data = b64(&serde_json::to_vec(msg).expect("serializable"));
+    call("POST", &format!("{url}/v1/nameplate/{n}/hub"), key, None, Some(&json!({ "data": data, "to": to })))
+}
+
+/// The joiners' messages after `after`, for the hub: [(i, the joiner's tag, or "" from a relay
+/// that doesn't tag, message)]. Tags are 16 hex characters; anything else is dropped.
+pub fn plate_get_tagged(url: &str, n: u32, key: Option<&str>, after: i64) -> Result<(u16, Vec<(i64, String, Value)>)> {
+    let r = call("GET", &format!("{url}/v1/nameplate/{n}/hub?after={after}"), key, None, None)?;
+    let msgs = r.body.get("msgs").and_then(Value::as_array).map(|a| a.iter().filter_map(|m| {
+        let data = unb64(m.get("data")?.as_str()?)?;
+        let from = match m.get("from") {
+            None | Some(Value::Null) => String::new(),
+            Some(f) => f.as_str().filter(|f| f.len() == 16 && f.bytes().all(|b| b.is_ascii_hexdigit()))?.to_owned(),
+        };
+        Some((m.get("i")?.as_i64()?, from, serde_json::from_slice(&data).ok()?))
+    }).collect()).unwrap_or_default();
+    Ok((r.status, msgs))
+}
+
 /// The other side's messages after `after`: [(i, message)].
 pub fn plate_get(url: &str, n: u32, side: &str, key: Option<&str>, after: i64) -> Result<(u16, Vec<(i64, Value)>)> {
     let r = call("GET", &format!("{url}/v1/nameplate/{n}/{side}?after={after}"), key, None, None)?;
@@ -357,6 +393,10 @@ mod tests {
         assert!(clean_url("https://relay.example.com/path").is_none());
         assert!(clean_url("https://user@relay.example.com").is_none());
         assert!(clean_url("ftp://relay.example.com").is_none());
+        for near in ["https://10.0.0.1", "https://192.168.1.5:8443", "https://[fd00::1]", "https://169.254.169.254", "https://router.local", "https://[::ffff:10.1.1.1]"] {
+            assert!(clean_url(near).is_none(), "{near}");
+        }
+        assert!(clean_url("https://203.0.113.7").is_some());
         assert!(from_value(Some(&json!({"url": "https://r.example", "box": "ab"}))).is_none());
         assert!(from_value(Some(&json!({"url": "https://r.example", "box": "0123456789abcdef0123456789abcdef"}))).is_some());
     }

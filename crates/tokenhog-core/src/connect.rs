@@ -216,7 +216,7 @@ pub fn status() -> Value {
             });
         }
         if let Some(c) = &conn {
-            let joins: Vec<Value> = c.prepare("SELECT at, name, outcome FROM enroll_log ORDER BY at DESC LIMIT 8")
+            let joins: Vec<Value> = c.prepare(crate::db::RECENT_JOINS)
                 .and_then(|mut q| q.query_map([], |r| Ok(json!({ "at": r.get::<_, i64>(0)?, "name": r.get::<_, Option<String>>(1)?, "outcome": r.get::<_, String>(2)? })))
                     .map(|it| it.filter_map(|r| r.ok()).collect()))
                 .unwrap_or_default();

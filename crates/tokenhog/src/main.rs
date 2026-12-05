@@ -8,7 +8,6 @@
 //!   tokenhog hub enable|disable|pair|machines         main machine: accept other machines
 //!   tokenhog join <line>  other machine: pair with the hub and ship usage to it
 //!   tokenhog doctor       is this machine connected? what exactly to fix if not
-//!   tokenhog tunnel list|remove                       SSH tunnels the agent keeps open
 //!   tokenhog report       what the database knows so far
 //!   tokenhog advise       recommendations with evidence and estimated savings
 //!   tokenhog apply <n>    apply one (journaled, backed up); `undo` reverts, `applied` checks it paid off
@@ -20,13 +19,13 @@
 //!   tokenhog coldcache    the cold-cache hook (runs on each prompt; suggests trimming an expired big context)
 
 mod actions;
+mod httpd;
 mod hub;
 mod invite;
 mod relay;
 mod report;
 mod settings;
 mod ship;
-mod tunnel;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -91,15 +90,10 @@ enum Cmd {
     /// For the Claude Code plugin: say once that this machine joined by itself.
     #[command(hide = true)]
     HookNotice,
-    /// Check connectivity (hub, paired machines, tunnels, firewall) and say what to fix.
+    /// Check connectivity (hub, paired machines, relay, firewall) and say what to fix.
     Doctor {
         #[arg(long)]
         json: bool,
-    },
-    /// SSH tunnels the agent keeps open for machines on other networks.
-    Tunnel {
-        #[command(subcommand)]
-        action: TunnelAction,
     },
     /// Point Claude Code's status line at tokenhog (backs up settings.json first).
     Setup {
@@ -249,14 +243,6 @@ enum AgentAction {
 }
 
 #[derive(Subcommand)]
-enum TunnelAction {
-    /// Configured tunnels and their state.
-    List,
-    /// Stop and forget the tunnel to this SSH target.
-    Remove { ssh: String },
-}
-
-#[derive(Subcommand)]
 enum RelayAction {
     /// Create a box on the relay. Machines learn about it the next time they send.
     Enable {
@@ -274,7 +260,7 @@ enum HubAction {
     Enable {
         #[arg(long, default_value_t = tokenhog_core::wire::DEFAULT_PORT)]
         port: u16,
-        /// Interface to listen on (default all; e.g. a VPN address, or 127.0.0.1 behind an SSH tunnel).
+        /// Interface to listen on (default all; e.g. a VPN address).
         #[arg(long, default_value = "0.0.0.0")]
         bind: String,
     },
@@ -291,25 +277,6 @@ enum HubAction {
         /// Minutes the code stays valid.
         #[arg(long, default_value_t = 15)]
         ttl: i64,
-        /// Other network: pair over SSH (user@host or an ~/.ssh/config alias). Sets up a reverse
-        /// tunnel the agent keeps open and runs the join there, all in one go.
-        #[arg(long, conflicts_with = "host")]
-        ssh: Option<String>,
-        /// With --ssh: port to use on the other machine's loopback (default: the hub's port).
-        #[arg(long, requires = "ssh")]
-        remote_port: Option<u16>,
-        /// Use the public address from `tokenhog hub expose` (any machine, any network).
-        #[arg(long, conflicts_with_all = ["host", "ssh"])]
-        public: bool,
-    },
-    /// Reachable from anywhere: open a public tunnel to this hub with a tool you have
-    /// (ngrok, bore, cloudflared) or announce your own address. No argument: show it.
-    Expose {
-        /// ngrok | bore | cloudflared | https://your.own.address
-        tool: Option<String>,
-        /// Close the public tunnel.
-        #[arg(long, conflicts_with = "tool")]
-        off: bool,
     },
     /// List paired machines.
     Machines,
@@ -465,14 +432,7 @@ fn agent(once: bool) -> Result<()> {
             None => eprintln!("tokenhog agent: shipping to hub {}", h.url),
         }
     }
-    let mut tunnels = tunnel::Supervisor::from_config(&cfg);
-    if tunnels.is_none() {
-        let _ = std::fs::remove_file(tokenhog_core::remote::status_path());
-    }
-    if tokenhog_core::expose::from_config(&cfg).is_none() {
-        let _ = std::fs::remove_file(tokenhog_core::expose::status_path());
-    }
-    let mut public = tunnel::ExposeSup::from_config(&cfg);
+    reap_old_tunnels();
 
     use notify::{RecursiveMode, Watcher};
     let (tx, rx) = mpsc::channel();
@@ -500,6 +460,7 @@ fn agent(once: bool) -> Result<()> {
 
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_auto = Instant::now() - Duration::from_secs(3000); // first check ~10 min after start
+    let mut last_left_check = Instant::now();
     let mut last_flush = Instant::now();
     let mut last_sweep = Instant::now();
     let picking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -580,14 +541,17 @@ fn agent(once: bool) -> Result<()> {
         if shipper.is_none() && auto_joined.as_ref().is_some_and(|j| j.load(std::sync::atomic::Ordering::SeqCst)) {
             shipper = ship::Hub::from_config(&config()).map(ship::Shipper::new);
         }
+        // `tokenhog leave` (or `forget` here) took the hub out of the config: an agent the service
+        // manager doesn't restart must notice by itself
+        if shipper.is_some() && last_left_check.elapsed() >= Duration::from_secs(15) {
+            last_left_check = Instant::now();
+            if config().get("hub").is_none() {
+                eprintln!("tokenhog agent: this machine left the main machine; not sending any more");
+                shipper = None;
+            }
+        }
         if let Some(s) = shipper.as_mut() {
             s.tick(&ing.conn, &machine);
-        }
-        if let Some(t) = tunnels.as_mut() {
-            t.tick();
-        }
-        if let Some(p) = public.as_mut() {
-            p.tick();
         }
         if last_auto.elapsed() >= Duration::from_secs(3600) {
             tokenhog_core::actions::auto_tick();
@@ -624,39 +588,42 @@ fn doctor(json: bool) -> Result<()> {
             println!("      fix: {f}");
         }
     }
-    if r.role != "member" {
-        println!("\n  other network? any of these works (traffic is sealed end to end, relays see only ciphertext):");
-        for t in &r.tools {
-            println!("    {} {:<6} {}", if t.found { paint("32", "✓") } else { paint("2", "-") }, t.name, t.how);
+    if r.role != "member" && tokenhog_core::relay::Owner::from_config(&config()).is_none() {
+        println!("\n  other network? `tokenhog relay enable`: machines anywhere send through the relay (it sees only sealed data).");
+        println!("  or a VPN you already run: tokenhog hub pair --host <its address>");
+    }
+    Ok(())
+}
+
+
+/// SSH and public tunnels were removed in 0.5 (the relay replaces them). An 0.4 agent that was
+/// killed without cleanup may have left its ssh or tunnel tool running: stop those (only if the
+/// process still looks like one of ours), and drop their files.
+fn reap_old_tunnels() {
+    let home = paths::tokenhog_home();
+    #[cfg(unix)]
+    for f in ["tunnels.pids", "expose.pid"] {
+        let Ok(s) = std::fs::read_to_string(home.join(f)) else { continue };
+        for pid in s.split_whitespace().filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            let args = std::process::Command::new("ps").args(["-p", pid, "-o", "args="]).output().ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+            let ssh = args.contains("ssh") && args.contains("ExitOnForwardFailure=yes") && args.contains("-R 127.0.0.1:");
+            let tool = (["ngrok", "cloudflared"].iter().any(|t| args.contains(t)) && args.contains("127.0.0.1:"))
+                || (args.contains("bore local") && args.contains("--to bore.pub"));
+            if ssh || tool {
+                let _ = std::process::Command::new("kill").arg(pid).status();
+            }
         }
-        println!("    · {:<6} a VPN/overlay you already run, or a forwarded port: tokenhog hub pair --host <address>", "other");
     }
-    Ok(())
-}
-
-fn tunnel_remove(ssh: &str) -> Result<()> {
-    if tokenhog_core::remote::remove_tunnel(ssh)? {
-        tokenhog_core::net::restart_agent()?;
-        println!("removed the tunnel to {ssh}");
-    } else {
-        println!("no tunnel to {ssh}");
+    for f in ["tunnels.pids", "expose.pid", "tunnels-status.json", "expose-status.json", "expose.log"] {
+        let _ = std::fs::remove_file(home.join(f));
     }
-    Ok(())
-}
-
-fn tunnels() -> Result<()> {
-    let cfg = config();
-    let list = tokenhog_core::remote::tunnels(&cfg);
-    if list.is_empty() {
-        println!("no tunnels. Pair a machine on another network with: tokenhog hub pair --ssh user@host");
+    for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("tunnel-") && n.ends_with(".log") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
-    let st = tokenhog_core::remote::statuses();
-    for t in list {
-        let s = st.iter().find(|s| s.ssh == t.ssh);
-        println!("  {:<28} remote 127.0.0.1:{:<6} {}{}", t.ssh, t.remote_port, s.map_or("not started", |s| s.state.as_str()),
-                 s.and_then(|s| s.error.as_deref()).map(|e| format!("  ({e})")).unwrap_or_default());
-    }
-    Ok(())
 }
 
 fn alerts(state: Option<&str>) -> Result<()> {
@@ -981,9 +948,7 @@ fn main() {
         Cmd::Hub { action } => match action {
             HubAction::Enable { port, bind } => hub::enable(port, &bind),
             HubAction::Disable => hub::disable(),
-            HubAction::Pair { name, ssh: Some(target), remote_port, .. } => hub::pair_ssh(&target, name, remote_port),
-            HubAction::Pair { name, host, ttl, public, .. } => hub::pair(name, host, ttl, public),
-            HubAction::Expose { tool, off } => hub::expose(tool, off),
+            HubAction::Pair { name, host, ttl } => hub::pair(name, host, ttl),
             HubAction::Machines => hub::machines(),
             HubAction::Forget { name } => invite::forget(&name),
             HubAction::Invite { new, off, out, text } =>
@@ -1000,10 +965,6 @@ fn main() {
             Some(RelayAction::Disable) => relay::disable(),
         },
         Cmd::Doctor { json } => doctor(json),
-        Cmd::Tunnel { action } => match action {
-            TunnelAction::List => tunnels(),
-            TunnelAction::Remove { ssh } => tunnel_remove(&ssh),
-        },
         Cmd::Setup { dry_run } => settings::setup(dry_run),
         Cmd::Unsetup => settings::unsetup(),
         Cmd::Report { days } => report::report(days),

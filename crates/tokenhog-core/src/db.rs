@@ -203,6 +203,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 9;")?;
     }
+    if v < 10 {
+        // how far the hub has read a code's nameplate on the relay: a restart mustn't read (and
+        // count) the same wrong guess twice
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('pairings') WHERE name = 'plate_seen'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE pairings ADD COLUMN plate_seen INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 10;")?;
+    }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)
     conn.execute_batch(
@@ -235,6 +244,14 @@ pub fn open(path: &Path) -> Result<Connection> {
     migrate(&conn)?;
     Ok(conn)
 }
+
+/// What the invite log shows: the machines that joined, always, and only the latest few refusals,
+/// so a burst of strangers' requests can't push a real join out of sight.
+pub const RECENT_JOINS: &str =
+    "SELECT at, name, outcome FROM (SELECT at, name, outcome FROM enroll_log WHERE outcome = 'joined' ORDER BY at DESC LIMIT 12)
+     UNION ALL
+     SELECT at, name, outcome FROM (SELECT at, name, outcome FROM enroll_log WHERE outcome <> 'joined' ORDER BY at DESC LIMIT 4)
+     ORDER BY at DESC";
 
 // ---- generic sync: agent exports rows, hub imports them ---------------------
 
@@ -275,8 +292,10 @@ pub fn export_rows(conn: &Connection, table: &str, after: i64, limit: usize, whe
     -> Result<(Vec<serde_json::Map<String, serde_json::Value>>, i64)> {
     anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not a shippable table: {table}");
     let cols = columns(conn, table)?;
+    // the last prompt names a session on its own machine only: it never leaves it
+    let private = if table == "session_meta" { "AND kind <> 'prompt'" } else { "" };
     let sql = format!(
-        "SELECT rowid, {} FROM {table} WHERE rowid > ?1 {where_sql} ORDER BY rowid LIMIT ?2",
+        "SELECT rowid, {} FROM {table} WHERE rowid > ?1 {private} {where_sql} ORDER BY rowid LIMIT ?2",
         cols.join(", ")
     );
     let mut st = conn.prepare(&sql)?;
@@ -291,6 +310,49 @@ pub fn export_rows(conn: &Connection, table: &str, after: i64, limit: usize, whe
         out.push(m);
     }
     Ok((out, max))
+}
+
+/// The longest text another machine may store in any column. Nothing Tokenhog ships is near it;
+/// it stops one machine from filling the hub's disk with a few rows.
+const MAX_TEXT: usize = 16 * 1024;
+
+fn capped(v: rusqlite::types::Value) -> rusqlite::types::Value {
+    match v {
+        rusqlite::types::Value::Text(t) if t.len() > MAX_TEXT => {
+            let mut end = MAX_TEXT;
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            rusqlite::types::Value::Text(t[..end].to_owned())
+        }
+        v => v,
+    }
+}
+
+/// A meter reading from another machine, made safe to count: the hub takes its windows from the
+/// newest reset any machine reported, so a reading from the future, a window resetting further
+/// ahead than its own length, or a percentage outside 0..100 would take over every machine's
+/// meter. Such a reading is dropped (None) or loses the implausible window.
+pub fn plausible_meter(obj: &serde_json::Map<String, serde_json::Value>, now_s: i64) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let ts_s = obj.get("ts_ms").and_then(serde_json::Value::as_i64)? / 1000;
+    if ts_s > now_s + 300 || ts_s <= 0 {
+        return None;
+    }
+    let mut o = obj.clone();
+    for (pct, reset, len) in [("five_pct", "five_reset", 5 * 3600), ("week_pct", "week_reset", 7 * 86_400)] {
+        let p = o.get(pct).and_then(serde_json::Value::as_f64);
+        let r = o.get(reset).and_then(serde_json::Value::as_i64);
+        let ok = match (p, r) {
+            (None, None) => true,
+            (Some(p), Some(r)) => p.is_finite() && (0.0..=100.0).contains(&p) && r > ts_s - 300 && r <= ts_s + len + 300,
+            _ => false,
+        };
+        if !ok {
+            o.insert(pct.into(), serde_json::Value::Null);
+            o.insert(reset.into(), serde_json::Value::Null);
+        }
+    }
+    Some(o)
 }
 
 /// Import rows into `table`. Column names are validated against the real
@@ -316,8 +378,21 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
         None
     };
     let mut n = 0;
+    let now_s = chrono::Utc::now().timestamp();
     for row in rows {
         let Some(obj) = row.as_object() else { continue };
+        let checked;
+        // an older machine may still send its prompts: they aren't kept
+        if table == "session_meta" && obj.get("kind").and_then(serde_json::Value::as_str) == Some("prompt") {
+            continue;
+        }
+        let obj = if table == "meter" {
+            let Some(o) = plausible_meter(obj, now_s) else { continue };
+            checked = o;
+            &checked
+        } else {
+            obj
+        };
         if let Some((sql, by)) = &owner_sql {
             let args: Vec<rusqlite::types::Value> = by.iter().map(|k| obj.get(k).map(to_sql).unwrap_or(rusqlite::types::Value::Null)).collect();
             let theirs: Option<Option<String>> = conn.prepare_cached(sql)?.query_row(rusqlite::params_from_iter(args), |r| r.get(0)).optional()?;
@@ -333,7 +408,7 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
                 vals.push(rusqlite::types::Value::Text(machine.to_owned()));
             } else if let Some(v) = obj.get(c) {
                 cols.push(c);
-                vals.push(to_sql(v));
+                vals.push(capped(to_sql(v)));
             }
         }
         if cols.is_empty() {
@@ -553,10 +628,33 @@ mod tests {
     #[test]
     fn meter_retries_do_not_double_count() {
         let hub = mem();
-        let s = vec![json!({"ts_ms": 1, "machine": "x", "session_id": "s", "week_pct": 54.0})];
+        let t = chrono::Utc::now().timestamp();
+        let s = vec![json!({"ts_ms": t * 1000, "machine": "x", "session_id": "s", "week_pct": 54.0, "week_reset": t + 86_400})];
         import_rows(&hub, "meter", &s, "box").unwrap();
         import_rows(&hub, "meter", &s, "box").unwrap();
         let n: i64 = hub.query_row("SELECT COUNT(*) FROM meter", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn implausible_meter_readings_cant_take_over_the_meter() {
+        let hub = mem();
+        let t = chrono::Utc::now().timestamp();
+        let rows = vec![
+            // a window resetting in a year, at 100%: would be "the newest window" for everyone
+            json!({"ts_ms": t * 1000, "session_id": "a", "week_pct": 100.0, "week_reset": t + 365 * 86_400}),
+            // from the future
+            json!({"ts_ms": (t + 86_400) * 1000, "session_id": "b", "five_pct": 10.0, "five_reset": t + 3600}),
+            // out of range
+            json!({"ts_ms": t * 1000, "session_id": "c", "five_pct": 900.0, "five_reset": t + 3600}),
+            // fine
+            json!({"ts_ms": t * 1000, "session_id": "d", "week_pct": 20.0, "week_reset": t + 86_400}),
+        ];
+        assert_eq!(import_rows(&hub, "meter", &rows, "box").unwrap(), 3, "the reading from the future is dropped");
+        let w = crate::calib::windows(&hub, t);
+        assert_eq!(w.iter().map(|w| (w.name, w.pct)).collect::<Vec<_>>(), vec![("week", 20.0)]);
+        // and a prompt row from an older machine isn't kept
+        import_rows(&hub, "session_meta", &[json!({"session_id": "s", "kind": "prompt", "value": "secret"}), json!({"session_id": "s", "kind": "title", "value": "t"})], "box").unwrap();
+        assert_eq!(hub.query_row("SELECT group_concat(kind) FROM session_meta", [], |r| r.get::<_, String>(0)).unwrap(), "title");
     }
 }

@@ -137,11 +137,11 @@ Another Mac can also type the code into its own app (Settings › Machines › S
 another machine).
 
 The other machine finds the main one with a local network broadcast. The code itself never crosses
-the network: both sides prove they know it (SPAKE2), so someone listening can't learn it, and three
-wrong guesses cancel it. If the broadcast doesn't get through (separate subnets, a firewall), use
-the full join line the main machine also shows: `tokenhog join 'tokenhog://…' --install-agent`.
-On different networks, `tokenhog hub pair --ssh user@host` sets up an SSH tunnel and pairs in one
-step. `tokenhog doctor` checks connectivity and says what to fix.
+the network: both sides prove they know it (SPAKE2), so someone listening can't learn it. Each address
+gets three tries and ten wrong guesses in all cancel it. If the broadcast doesn't get through
+(separate subnets, a firewall), use the full join line the main machine also shows:
+`tokenhog join 'tokenhog://…' --install-agent`, or `--host <address>` over a VPN. On different
+networks, turn on the relay (below). `tokenhog doctor` checks connectivity and says what to fix.
 
 ### Machines on other networks: the relay
 
@@ -272,7 +272,7 @@ DESIGN.md              how it works and why
 ```sh
 cargo test                                   # unit tests (command line, agent, core)
 cargo build -p tokenhog-app                  # the menu bar app (needs a webview toolkit on Linux)
-cargo build --release -p tokenhog && tests/e2e.sh   # end-to-end: pairing, shipping, tunnels (macOS, needs jq)
+cargo build --release -p tokenhog && tests/e2e.sh   # end-to-end: pairing, shipping, attacks (macOS, needs jq; runs its own agents)
 ```
 
 The end-to-end test runs two isolated "machines" on one computer, each with its own data directory

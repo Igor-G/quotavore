@@ -21,7 +21,7 @@ const ORIGINS = [
 const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
   relay: null, relayBusy: false, relayConfirm: null, lastJoin: null,
-  pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null, busy: false, log: [], result: null, error: null } };
+  pair: { name: "", host: "", custom: false, customHost: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null } };
 
 // ---- formatting -------------------------------------------------------------------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -593,14 +593,11 @@ function renderPair(s, d) {
   if (!P.host && addrs.length) P.host = addrs[0].ip;
   const kind = { lan: "same network", overlay: "VPN", public: "public" };
   let h = `<h3>Add a machine</h3><div class="list"><div class="steps">
-    <label class="field"><span>Name</span><input id="pair-name" placeholder="e.g. trading-box" value="${esc(P.name)}" spellcheck="false"></label>
-    <div class="seg wide">${[["lan", "Same network"], ["net", "Internet"], ["ssh", "SSH"]].map(([k, n]) =>
-      `<button data-pmode="${k}" class="${P.mode === k ? "on" : ""}">${n}</button>`).join("")}</div>`;
-  if (P.mode === "net") {
-    h += renderPublic(d);
-  } else if (P.mode === "lan") {
+    <label class="field"><span>Name</span><input id="pair-name" placeholder="e.g. trading-box" value="${esc(P.name)}" spellcheck="false"></label>`;
+  {
     h += `<div class="acts"><button class="btn primary" data-pairshort>${P.short ? "New code" : "Create code"}</button></div>`;
     if (!s.hub_port && !P.short) h += `<p class="note">This also turns on “Accept other machines”, so machines on your network can reach this Mac.</p>`;
+    if (!P.short && !(state.relay && state.relay.relay)) h += `<p class="note">Codes work on this network. For machines on other networks, turn on <b>Connect my machines anywhere</b> above.</p>`;
     if (P.short) {
       const say = `Join Tokenhog with code ${P.short.code}`;
       const cmd = `tokenhog join ${P.short.code} --install-agent`;
@@ -613,28 +610,15 @@ function renderPair(s, d) {
     }
     if (s.hub_port) {
       h += `<details class="more" data-k="pairline"><summary>It can't find this Mac? Use a join line</summary>
-        <label class="field"><span>Reach this Mac at</span><select id="pair-host">${addrs.map((a) => `<option value="${esc(a.ip)}" ${a.ip === P.host ? "selected" : ""}>${esc(a.ip)} · ${kind[a.kind]} (${esc(a.iface)})</option>`).join("")}<option value="__custom" ${P.custom ? "selected" : ""}>Other address or relay…</option></select></label>`;
+        <label class="field"><span>Reach this Mac at</span><select id="pair-host">${addrs.map((a) => `<option value="${esc(a.ip)}" ${a.ip === P.host ? "selected" : ""}>${esc(a.ip)} · ${kind[a.kind]} (${esc(a.iface)})</option>`).join("")}<option value="__custom" ${P.custom ? "selected" : ""}>Other address (a VPN)…</option></select></label>`;
       if (P.custom) h += `<label class="field"><span>Address</span><input id="pair-custom" placeholder="host or host:port" value="${esc(P.customHost || "")}" spellcheck="false"></label>`;
       h += `<div class="acts"><button class="btn" data-paircode>Create join line</button></div>`;
-      if (P.code && !P.code.public) {
+      if (P.code) {
         h += `<p class="note">On the other machine, with Tokenhog installed, run (one use, valid 15 min):</p>
           <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>`;
       }
       h += `</details>`;
     }
-  } else {
-    h += `<label class="field"><span>SSH to</span><input id="pair-target" placeholder="user@host or ~/.ssh/config alias" value="${esc(P.target)}" spellcheck="false" autocapitalize="off"></label>
-      <p class="note">This Mac keeps an SSH tunnel open to it, so it works through NAT with no open ports. Needs SSH key login (no password prompts).</p>
-      <div class="acts"><button class="btn primary" data-pairssh ${P.busy ? "disabled" : ""}>${P.busy ? "Connecting…" : "Connect & pair"}</button></div>`;
-    if (P.log.length) h += `<div class="preview">${P.log.map((l) => `<p>${esc(l)}</p>`).join("")}</div>`;
-    if (P.result) {
-      const r = P.result;
-      h += r.result === "paired"
-        ? `<p class="note"><span class="status good">✓ ${esc(r.machine)} paired</span> (${esc(r.os)}). Its usage arrives whenever this Mac is awake.</p>`
-        : `<p class="note">The tunnel is ready, but tokenhog isn't installed there (${esc(r.os)}). Install it, then run:</p>
-           <div class="cmd"><code>${esc(r.join_line)}</code><button class="btn" data-copy="${esc(r.join_line)}">Copy</button></div>`;
-    }
-    if (P.error) h += `<p class="note"><span class="status crit">✕</span> ${esc(P.error)}</p>`;
   }
   return h + `</div></div>`;
 }
@@ -648,48 +632,6 @@ function renderJoin(s) {
     <label class="field"><span>Code</span><input id="join-code" placeholder="K7QM-4TZP" value="${esc(P.joinCode)}" spellcheck="false" autocapitalize="characters" autocomplete="off"></label>
     <div class="acts"><button class="btn primary" data-joincode ${P.joining ? "disabled" : ""}>${P.joining ? "Looking for it…" : "Join"}</button></div>
   </div></div></details>`;
-}
-
-// Internet: a public tunnel to this hub through a tool on this Mac, then join codes for that address.
-const TUNNELS = [
-  ["ngrok", "Fixed address that never changes. Needs a free ngrok account."],
-  ["bore", "No account. Uses the public bore.pub relay."],
-  ["cloudflared", "No account. The address changes whenever it restarts."],
-];
-function renderPublic(d) {
-  const P = state.pair;
-  // the relay is the easy way: codes work anywhere, and machines on your account join by themselves
-  if (state.relay && state.relay.relay) return `<p class="note">The relay is on, so codes from Same network work anywhere (they get a number in front, like 42-K7QM-4TZP), and machines signed in to your Claude account join by themselves.</p>`;
-  const easy = `<p class="note">Easiest: turn on <b>Connect my machines anywhere</b> at the top. Or open a public address for this Mac yourself:</p>`;
-  if (!d) return easy + `<p class="note">Checking…</p>`;
-  const e = d.expose, st = d.expose_status;
-  if (e && st && st.state === "up" && st.url) {
-    let h = `<p class="note"><span class="status good">● Public</span> ${esc(st.url)} <span class="sep">·</span> via ${esc(e.tool === "url" ? "your address" : e.tool)}
-      <button class="link" data-expose="">Turn off</button></p>
-      <p class="note">Any machine, on any network, can join with a code. Traffic is end-to-end sealed; ${esc(e.tool === "url" ? "your proxy" : e.tool)} only sees ciphertext.</p>
-      <div class="acts"><button class="btn primary" data-paircode="public">Create join code</button></div>`;
-    if (P.code && P.code.public) {
-      h += `<p class="note">On the other machine, with tokenhog installed, run (one use, valid 15 min):</p>
-        <div class="cmd"><code>${esc(P.code.command)}</code><button class="btn" data-copy="${esc(P.code.command)}">Copy</button></div>
-        <p class="note">${P.joined ? `<span class="status good">✓ ${esc(P.joined)} paired</span>` : "Waiting for it to connect…"}</p>`;
-    }
-    return h;
-  }
-  if (e) {
-    const down = st && st.state === "down";
-    return `<p class="note">${down ? `<span class="status crit">✕ ${esc(e.tool)} isn't running</span>` : `<span class="status warn">● Starting ${esc(e.tool)}…</span>`}
-        <button class="link" data-expose="">Turn off</button></p>
-      ${down && st.error ? `<p class="note">${esc(st.error)}</p>` : ""}
-      ${down && /add-authtoken/.test(st.error || "") ? `<div class="cmd"><code>ngrok config add-authtoken &lt;token&gt;</code><button class="btn" data-copy="ngrok config add-authtoken ">Copy</button></div>
-        <p class="note">Your token is on dashboard.ngrok.com after a free sign-up. Then retry.</p>` : ""}
-      ${down ? `<div class="acts"><button class="btn" data-expose="${esc(e.tool === "url" ? e.url : e.tool)}">Retry</button></div>` : ""}`;
-  }
-  const have = Object.fromEntries((d.tools || []).map((t) => [t.name, t.found]));
-  return easy + `<p class="note">Put this Mac's hub on the internet through a tunnel tool, so machines anywhere can send their usage. Only sealed data passes through it.</p>` +
-    TUNNELS.map(([t, why]) => `<div class="tunnel-opt"><div><b>${t}</b>${have[t] ? ` <span class="status good">installed</span>` : ""}<small>${esc(why)}</small></div>
-      ${have[t] ? `<button class="btn ${t === "ngrok" ? "primary" : ""}" data-expose="${t}">Use</button>` : `<span class="muted">not installed</span>`}</div>`).join("") +
-    `<label class="field"><span>Or your own address</span><input id="pub-url" placeholder="https://hub.example.com" value="${esc(P.ownUrl || "")}" spellcheck="false" autocapitalize="off"></label>
-     <div class="acts"><button class="btn" data-expose="__own">Use this address</button></div>`;
 }
 
 // The relay: machines anywhere send here, and machines on the user's Claude account join by
@@ -709,7 +651,7 @@ function renderRelay(s) {
   const on = !!R.relay;
   let h = `<h3>Over the internet</h3><div class="list"><div class="toggle"><div class="txt">Connect my machines anywhere<small>${on
     ? relayLiveLine(R.relay, s.now)
-    : "Off: only machines on this network (or a tunnel) can send here. On: machines signed in to your Claude account join by themselves, on any network, through the Tokenhog relay. It only passes sealed data it can't read."}</small></div>
+    : "Off: only machines on this network can send here. On: machines signed in to your Claude account join by themselves, on any network, through the Tokenhog relay. It only passes sealed data it can't read."}</small></div>
     <button class="switch" role="switch" aria-checked="${on}" data-relay ${state.relayBusy ? "disabled" : ""} aria-label="Connect my machines anywhere"></button></div>`;
   if (on && R.invite) {
     const inv = R.invite;
@@ -797,11 +739,6 @@ function renderMachines(s) {
   h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
       <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2"></span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span></div>`).join("") + `</div>`;
-  if (d && d.tunnels.length) {
-    h += `<h3>SSH tunnels</h3><div class="list">` + d.tunnels.map((t) => `<div class="item"><span class="dot ${t.state === "up" ? "busy" : t.state === "connecting" ? "active" : ""}"></span>
-      <span class="title">${esc(t.ssh)}</span><span class="right" style="grid-row:span 2"><button class="btn" data-untunnel="${esc(t.ssh)}">Remove</button></span>
-      <span class="meta">${esc(t.state)}${t.error ? " · " + esc(t.error) : ""}</span></div>`).join("") + `</div>`;
-  }
   h += renderPair(s, d);
   h += renderJoin(s);
   h += `<h3>Connection check <span class="aside"><button class="link" data-redoctor>Run again</button></span></h3>`;
@@ -928,7 +865,6 @@ document.addEventListener("click", async (e) => {
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
   if ("refresh" in d) { await load(true); toast("Up to date"); return; }
-  if (d.pmode) { state.pair.mode = d.pmode; state.pair.error = null; render(); return; }
   if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
   if ("relaycancel" in d) { state.relayConfirm = null; render(); return; }
   if ("relay" in d) {
@@ -964,23 +900,12 @@ document.addEventListener("click", async (e) => {
       setTimeout(loadDoctor, 1500);
     });
   }
-  if ("expose" in d) {
-    const tool = d.expose === "__own" ? (state.pair.ownUrl || "").trim() : d.expose;
-    if (d.expose === "__own" && !/^https?:\/\//.test(tool)) { toast("Enter an address starting with https://"); return; }
-    return act(async () => {
-      await invoke("expose_set", { tool: tool || null });
-      toast(tool ? "Opening the tunnel…" : "Public tunnel closed.");
-      state.doctor = null; render();
-      for (const wait of [2500, 4000, 6000]) { await new Promise((r) => setTimeout(r, wait)); await loadDoctor(); if (!state.doctor || !state.doctor.expose_status || state.doctor.expose_status.state !== "starting") break; }
-    });
-  }
   if ("paircode" in d) {
     const P = state.pair;
-    const pub = d.paircode === "public" && state.doctor && state.doctor.expose_status ? state.doctor.expose_status.url : null;
-    const host = pub || (P.custom ? P.customHost : P.host);
+    const host = P.custom ? P.customHost : P.host;
     if (!host) { toast("Pick an address"); return; }
     try {
-      P.code = { ...(await invoke("pair_code", { name: P.name, host })), public: !!pub };
+      P.code = await invoke("pair_code", { name: P.name, host });
       P.known = state.snap.machines.map((m) => m.name);
       P.joined = null;
       render();
@@ -1008,19 +933,6 @@ document.addEventListener("click", async (e) => {
     P.joining = false;
     await load(true);
     return;
-  }
-  if ("pairssh" in d) {
-    const P = state.pair;
-    if (!P.target.trim()) { toast("Enter user@host"); return; }
-    P.busy = true; P.log = []; P.result = null; P.error = null; render();
-    try { P.result = await invoke("pair_ssh", { target: P.target, name: P.name }); }
-    catch (e) { P.error = String(e); }
-    P.busy = false;
-    await load(true);
-    return;
-  }
-  if (d.untunnel) {
-    return act(async () => { await invoke("tunnel_remove", { ssh: d.untunnel }); toast("Tunnel removed"); setTimeout(loadDoctor, 1500); });
   }
   if (d.win) { state.window = d.win; render(); return; }
   if (d.gofix) { goFix(d.gofix); return; }
@@ -1111,10 +1023,8 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("input", (e) => {
   const P = state.pair, id = e.target.id;
   if (id === "pair-name") P.name = e.target.value;
-  if (id === "pair-target") P.target = e.target.value;
   if (id === "pair-custom") P.customHost = e.target.value;
   if (id === "join-code") P.joinCode = e.target.value;
-  if (id === "pub-url") P.ownUrl = e.target.value;
 });
 document.addEventListener("change", (e) => {
   const d = e.target.dataset;
@@ -1128,7 +1038,6 @@ document.addEventListener("change", (e) => {
     render();
   }
 });
-T.event.listen("pair-log", (e) => { state.pair.log.push(e.payload); if (document.activeElement) document.activeElement.blur(); render(); });
 
 $("#back").addEventListener("click", () => {
   state.tab = state.tab === "settings" ? state.back || "now" : "settings";

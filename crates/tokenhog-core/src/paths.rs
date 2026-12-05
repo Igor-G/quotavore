@@ -180,3 +180,24 @@ pub fn cli() -> Option<PathBuf> {
 pub fn downloads_dir() -> Option<PathBuf> {
     dirs::download_dir().filter(|d| d.is_dir())
 }
+
+/// A path as one word in a hook command (Claude Code runs hooks with a POSIX shell, Git Bash on
+/// Windows): left bare when it's plainly safe, else single-quoted with any quote in it escaped,
+/// so a folder named `it's $HOME` can't break or change the command.
+pub fn shell_arg(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/\\._-+:@%,=".contains(c)) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod shell_arg_tests {
+    #[test]
+    fn quotes_what_needs_it() {
+        assert_eq!(super::shell_arg("/usr/local/bin/tokenhog"), "/usr/local/bin/tokenhog");
+        assert_eq!(super::shell_arg("/Users/a b/tokenhog"), "'/Users/a b/tokenhog'");
+        assert_eq!(super::shell_arg("/x/it's $(id)/t"), "'/x/it'\\''s $(id)/t'");
+    }
+}

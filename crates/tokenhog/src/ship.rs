@@ -280,17 +280,29 @@ impl Shipper {
         self.relay.as_ref().unwrap().ack(upto)
     }
 
-    /// The address in use failed: is the hub answering at another one it advertised?
+    /// The address in use failed: is the hub answering at another one it advertised? Only an
+    /// address that proves it holds this machine's key counts: anything on a strange network can
+    /// answer the unauthenticated health check at a familiar private address.
     fn switch_address(&mut self) -> bool {
         let cur = self.hub.url.clone();
-        let Some(alt) = self.hub.urls.iter().find(|u| u.trim_end_matches('/') != cur
-            && tokenhog_core::net::probe_url(u, Duration::from_secs(6)).ok).cloned() else { return false };
+        let Some(alt) = self.hub.urls.iter().find(|u| u.trim_end_matches('/') != cur && self.proves_hub(u)).cloned() else { return false };
         eprintln!("tokenhog agent: hub not answering at {cur}; switching to {alt}");
         self.hub.url = alt.trim_end_matches('/').to_owned();
         let mut cfg = crate::config();
         cfg["hub"]["url"] = Value::String(self.hub.url.clone());
         let _ = crate::save_config(&cfg);
         true
+    }
+
+    /// An authenticated ping: the answer is sealed with this machine's key, so only the hub can give it.
+    fn proves_hub(&self, url: &str) -> bool {
+        let id = self.hub.machine_id.clone();
+        let t = now();
+        let body = seal_json(&self.hub.key, &aad("ping", &id), &json!({}), t);
+        match tokenhog_core::net::request_url("POST", &format!("{}/v1/ping", url.trim_end_matches('/')), &[("X-Tokenhog-Machine", &id)], &body, Duration::from_secs(6)) {
+            Ok((200, resp)) => open_json(&self.hub.key, &aad("pong", &id), &resp, t).is_some(),
+            _ => false,
+        }
     }
 
     /// Follow what the hub says about itself: its addresses, and whether it has a relay.
@@ -350,7 +362,10 @@ impl Shipper {
         }
         let quoted = machine.replace('\'', "''");
         let (live, _) = db::export_rows(conn, "live", 0, 500, &format!("AND machine = '{quoted}'"))?;
-        let body = json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION") });
+        // a fresh nonce the hub echoes in its sealed reply: an earlier reply replayed by someone
+        // in the path can't confirm this batch
+        let nonce = tokenhog_core::wire::hex(&tokenhog_core::wire::random_bytes::<16>());
+        let body = json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION"), "nonce": nonce });
 
         let id = self.hub.machine_id.clone();
         let sealed = seal_json(&self.hub.key, &aad("ingest", &id), &body, now());
@@ -358,6 +373,10 @@ impl Shipper {
         let ack = open_json(&self.hub.key, &aad("ingest-ok", &id), &resp, now())
             .context("hub reply failed authentication (is this the hub you paired with?)")?;
         anyhow::ensure!(ack.get("ok").and_then(Value::as_bool) == Some(true), "hub did not acknowledge");
+        // 0.4 hubs don't echo it; every newer one does, so a reply without it is either old or not ours
+        if let Some(n) = ack.get("nonce") {
+            anyhow::ensure!(n.as_str() == Some(nonce.as_str()), "the hub's reply was for another batch; sending again");
+        }
         self.remember_urls(&ack);
         for (t, m) in marks {
             db::set_ship_watermark(conn, t, m)?;

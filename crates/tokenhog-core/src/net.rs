@@ -1,10 +1,9 @@
 //! Connectivity: which addresses this machine has, whether a hub answers at an
-//! address (and if not, *why*), which tunnel tools are installed, and the hub's
-//! pairing/enable switches. Used by `tokenhog doctor`, `hub pair` and the app.
+//! address (and if not, *why*), and the hub's pairing/enable switches. Used by
+//! `tokenhog doctor`, `hub pair` and the app.
 //!
-//! No provider-specific networking: any address that reaches the hub works (LAN,
-//! a VPN/overlay you already run, a forwarded port, an SSH tunnel, a TCP relay).
-//! Traffic is sealed end to end (see `wire`), so a relay only ever sees ciphertext.
+//! Direct connections are for the same network (or a VPN you already run). Machines on other
+//! networks go through the relay (see `relay`). Traffic is sealed end to end (see `wire`).
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -107,9 +106,9 @@ impl Fail {
             Fail::Refused => "nothing is listening there: the hub isn't enabled or the agent isn't running on the main machine \
                               (there: `tokenhog hub enable`, `tokenhog agent status`), or the port is wrong".into(),
             Fail::Timeout => "no answer: a firewall is dropping it, the machines are on different networks, or the main machine \
-                              is asleep. Same network? allow tokenhog through the firewall. Different networks? use a tunnel \
-                              (`tokenhog doctor` on the main machine lists the options)".into(),
-            Fail::Unreachable(e) => format!("no route to that address ({e}): the machines are on different networks; use a tunnel"),
+                              is asleep. Same network? allow tokenhog through the firewall. Different networks? turn on the relay \
+                              on the main machine (`tokenhog relay enable`)".into(),
+            Fail::Unreachable(e) => format!("no route to that address ({e}): the machines are on different networks; turn on the relay on the main machine (`tokenhog relay enable`)"),
             Fail::NotTokenhog(s) => format!("something else is listening on that port ({s}): pick another port with `tokenhog hub enable --port`"),
             Fail::Protocol(p) => format!("the hub speaks protocol {p}, this machine {}: update tokenhog on both", wire::PROTOCOL),
         }
@@ -203,28 +202,11 @@ pub fn probe(target: &str, timeout: Duration) -> Probe {
     p
 }
 
-/// Tunnel tools on PATH. SSH needs no third party; the relays are optional extras.
-#[derive(Serialize, Debug, Clone)]
-pub struct Tool {
-    pub name: &'static str,
-    pub found: bool,
-    pub how: &'static str,
-}
-
 pub fn which(cmd: &str) -> bool {
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ""] } else { &[""] };
     std::env::var_os("PATH").is_some_and(|p| {
         std::env::split_paths(&p).any(|d| exts.iter().any(|e| d.join(format!("{cmd}{e}")).is_file()))
     })
-}
-
-pub fn tools() -> Vec<Tool> {
-    vec![
-        Tool { name: "ngrok", found: which("ngrok"), how: "tokenhog hub expose ngrok  (public address that never changes; free account; sees only sealed bytes)" },
-        Tool { name: "bore", found: which("bore"), how: "tokenhog hub expose bore  (no account; bore.pub relay; sees only sealed bytes)" },
-        Tool { name: "cloudflared", found: which("cloudflared"), how: "tokenhog hub expose cloudflared  (no account; the address changes on every restart)" },
-        Tool { name: "ssh", found: which("ssh"), how: "tokenhog hub pair --ssh user@other-machine  (this machine SSHes out; no third party)" },
-    ]
 }
 
 // ---- hub switches ------------------------------------------------------------------------
@@ -239,8 +221,7 @@ pub fn hub_bind(cfg: &Value) -> String {
 
 /// Where the hub actually listens right now. "0.0.0.0" (the default) opens it to the
 /// network only while something there needs it: a paired machine or an unused join code
-/// that hasn't expired. Otherwise this machine only; SSH and public tunnels arrive
-/// locally, so they keep working. The agent re-checks every few seconds.
+/// that hasn't expired. Otherwise this machine only. The agent re-checks every few seconds.
 pub fn hub_listen(cfg: &Value, conn: &Connection, now: i64) -> String {
     let bind = hub_bind(cfg);
     if bind != "0.0.0.0" {
@@ -297,7 +278,7 @@ pub fn create_pairing(conn: &Connection, name: Option<&str>, host_port: &str, tt
 /// `host` as given (may include a port, e.g. a relay's), else host + the hub's port.
 pub fn host_port(host: &str, port: u16) -> String {
     if host.contains("://") {
-        return host.trim_end_matches('/').to_owned(); // a full URL (public tunnel): already complete
+        return host.trim_end_matches('/').to_owned(); // a full URL: already complete
     }
     if let Some(rest) = host.strip_prefix('[') {
         return if rest.contains("]:") { host.to_owned() } else { format!("{host}:{port}") };
@@ -389,7 +370,21 @@ mod tests {
     }
 }
 
-/// One request over HTTP or HTTPS (public tunnels hand out HTTPS addresses).
+/// The addresses this hub tells its machines in every reply, so they follow it when its LAN
+/// address changes. None while it listens on this machine only.
+pub fn advertised(cfg: &Value) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(port) = hub_port(cfg) {
+        if hub_bind(cfg) != "127.0.0.1" {
+            for a in addresses() {
+                v.push(format!("http://{}", host_port(&a.ip.to_string(), port)));
+            }
+        }
+    }
+    v
+}
+
+/// One request over HTTP or HTTPS.
 /// Returns the status and body; network failures are errors.
 pub fn request_url(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> anyhow::Result<(u16, Vec<u8>)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -399,13 +394,13 @@ pub fn request_url(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8
         .build()
         .into();
     let mut resp = if method == "GET" {
-        let mut r = agent.get(url).header("ngrok-skip-browser-warning", "1");
+        let mut r = agent.get(url);
         for (k, v) in headers {
             r = r.header(*k, *v);
         }
         r.call()?
     } else {
-        let mut r = agent.post(url).header("Content-Type", "application/octet-stream").header("ngrok-skip-browser-warning", "1");
+        let mut r = agent.post(url).header("Content-Type", "application/octet-stream");
         for (k, v) in headers {
             r = r.header(*k, *v);
         }
@@ -436,10 +431,6 @@ pub fn probe_url(base: &str, timeout: Duration) -> Probe {
             }
             _ => done(false, Some(Fail::NotTokenhog(String::from_utf8_lossy(&b).chars().take(60).collect())), None),
         },
-        // the tunnel service answers for a tunnel whose far end (the main machine) is gone
-        Ok((_, b)) if { let t = String::from_utf8_lossy(&b); t.contains("ERR_NGROK_3200") || t.contains("1033") || t.contains("offline") } => {
-            done(false, Some(Fail::Refused), None)
-        }
         Ok((code, b)) => done(false, Some(Fail::NotTokenhog(format!("HTTP {code} {}", String::from_utf8_lossy(&b).chars().take(60).collect::<String>()))), None),
         Err(e) => {
             let s = format!("{e:#}").to_lowercase();

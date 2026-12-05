@@ -55,17 +55,24 @@ Don't run sudo yourself: show it and let them run it.
 **Windows** (PowerShell):
 
 ```powershell
+$ErrorActionPreference = "Stop"
 $v = "https://github.com/Igor-G/tokenhog/releases/latest/download"
+$n = "tokenhog-x86_64-pc-windows-msvc"
 $d = Join-Path $env:LOCALAPPDATA "Programs\tokenhog"
-New-Item -ItemType Directory -Force $d | Out-Null
-$zip = Join-Path $env:TEMP "tokenhog.zip"
-Invoke-WebRequest "$v/tokenhog-x86_64-pc-windows-msvc.zip" -OutFile $zip
-$sums = (Invoke-WebRequest "$v/SHA256SUMS").Content
-$want = ($sums -split "`n" | Where-Object { $_ -match "tokenhog-x86_64-pc-windows-msvc.zip" }) -split "\s+" | Select-Object -First 1
+$zip = Join-Path $env:TEMP "$n.zip"
+$sums = Join-Path $env:TEMP "tokenhog-SHA256SUMS"
+Invoke-WebRequest "$v/$n.zip" -OutFile $zip
+Invoke-WebRequest "$v/SHA256SUMS" -OutFile $sums
+$want = (Get-Content $sums | Where-Object { $_ -match "  $n\.zip$" } | Select-Object -First 1) -split "\s+" | Select-Object -First 1
+if (-not $want) { throw "no checksum for $n.zip: not installing" }
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $want.ToUpper()) { throw "checksum mismatch: not installing" }
-Expand-Archive $zip -DestinationPath $d -Force
+$x = Join-Path $env:TEMP "tokenhog-unpacked"
+Remove-Item -Recurse -Force $x -ErrorAction SilentlyContinue
+Expand-Archive $zip -DestinationPath $x
+New-Item -ItemType Directory -Force $d | Out-Null
+Copy-Item (Join-Path $x "$n\tokenhog.exe") $d -Force
 $p = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($p -notlike "*$d*") { [Environment]::SetEnvironmentVariable("Path", "$p;$d", "User") }
+if (($p -split ";") -notcontains $d) { [Environment]::SetEnvironmentVariable("Path", "$p;$d", "User") }
 & "$d\tokenhog.exe" setup
 & "$d\tokenhog.exe" agent install
 ```

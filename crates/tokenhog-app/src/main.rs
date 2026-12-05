@@ -20,7 +20,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use tokenhog_core::doctor::agent_running;
-use tokenhog_core::{actions, calib, config, connect, dash, db, doctor, net, paths, remote, wire};
+use tokenhog_core::{actions, calib, config, connect, dash, db, doctor, net, paths, wire};
 
 const W: f64 = 380.0;
 const H: f64 = 620.0;
@@ -254,16 +254,6 @@ async fn hub_set(on: bool) -> Result<Value, String> {
     Ok(json!({ "restarted": restarted }))
 }
 
-/// Open a public tunnel with a tool (ngrok | bore | cloudflared | an https:// address), or close it (None).
-#[tauri::command]
-async fn expose_set(tool: Option<String>) -> Result<Value, String> {
-    let restarted = tauri::async_runtime::spawn_blocking(move || tokenhog_core::expose::set(tool.as_deref()))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
-    Ok(json!({ "restarted": restarted }))
-}
-
 /// One-time join line for a machine that can reach `host` (an address from the doctor).
 #[tauri::command]
 async fn pair_code(name: String, host: String) -> Result<Value, String> {
@@ -304,33 +294,6 @@ async fn join_code(code: String) -> Result<Value, String> {
     .await
     .map_err(err)?
     .map_err(|e| format!("{e:#}"))
-}
-
-/// Pair a machine on another network over SSH; progress lines arrive as `pair-log` events.
-#[tauri::command]
-async fn pair_ssh(app: AppHandle, target: String, name: String) -> Result<Value, String> {
-    let target = target.trim().to_owned();
-    if target.is_empty() || target.contains(char::is_whitespace) || target.starts_with('-') {
-        return Err("enter an SSH target like user@host".into());
-    }
-    let name = name.trim().to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut log = |l: String| {
-            let _ = app.emit("pair-log", l);
-        };
-        remote::pair_over_ssh(&target, (!name.is_empty()).then_some(name.as_str()), None, &mut log)
-            .map_err(err)
-            .and_then(|r| serde_json::to_value(r).map_err(err))
-    })
-    .await
-    .map_err(err)?
-}
-
-#[tauri::command]
-async fn tunnel_remove(ssh: String) -> Result<(), String> {
-    remote::remove_tunnel(&ssh).map_err(err)?;
-    net::restart_agent().map_err(err)?;
-    Ok(())
 }
 
 // ---- the relay and the invite (Settings › Machines) --------------------------------------------
@@ -564,7 +527,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_short, join_code, pair_ssh, tunnel_remove, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

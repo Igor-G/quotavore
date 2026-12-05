@@ -72,7 +72,7 @@ The hub is a small HTTPS server inside `tokenhog hub` on the main machine. Agent
    (opening an internet port on a laptop must be a conscious choice).
 3. **Reverse (pull)** — when the *agent* is the reachable side (a server with a public IP, like a
    trading box), the hub connects to the agent instead. Same protocol, same auth.
-4. **Tunnel** — built-in **SSH** (`ssh -R` / `-L`) to any box the user can already SSH into (often the
+4. **Tunnel** — *(removed in 0.5: the relay covers other networks; see below)* built-in **SSH** (`ssh -R` / `-L`) to any box the user can already SSH into (often the
    remote machine itself); SSH is on every OS and needs no provider. Tunnel tools the user already has
    installed (cloudflared, ngrok, bore, …) are detected and *offered*, never required.
 5. **Self-hosted relay** — `tokenhog relay`, the same binary, runnable on any box the user owns. For when
@@ -313,7 +313,9 @@ never need a webview toolkit.
   - *standalone*: the next step.
   - For other networks it lists the tunnel tools found on PATH: ssh, plus bore and ngrok as
     optional TCP relays, which see only sealed bytes.
-- **Pairing over SSH** (`tokenhog hub pair --ssh user@host`, or "Other network (SSH)" in the app).
+- **Pairing over SSH** *(removed in 0.5 with the tunnel supervisor below: the relay pairs and sends
+  across networks with nothing to keep running or reachable. A 0.5 agent stops a 0.4 tunnel it
+  finds and deletes its files.)* (`tokenhog hub pair --ssh user@host`, or "Other network (SSH)" in the app).
   The main machine is usually the one behind NAT, and it can SSH out. So:
   1. Check SSH key login with `BatchMode=yes` (never prompt) and `StrictHostKeyChecking=accept-new`.
      ssh errors are turned into a fix, e.g. `ssh-copy-id`.
@@ -373,7 +375,12 @@ never need a webview toolkit.
   - Session points now use `per`, so they no longer absorb outside use. The rest is shown
     as an "Outside Claude Code" row when it is at least 1 point.
 
-## Public tunnel, session types, status-line tips (built)
+## Public tunnel, session types, status-line tips (built; the public tunnel removed in 0.5)
+
+*`hub expose` is gone in 0.5. A hub on the internet answered anyone who found its address, and a
+quick tunnel's address changed under the machines that used it. The relay replaced it: nothing on
+the main machine is reachable from outside. The LAN address following described here stays, and
+a machine now switches only to an address that proves it holds that machine's key.*
 
 - **`tokenhog hub expose ngrok|bore|cloudflared|https://own.address`** (`core::expose`,
   CLI `tunnel::ExposeSup`) puts the hub on the internet.

@@ -214,12 +214,7 @@ fn write_file(c: &Change, content: &str, expect: Option<&str>, dry_run: bool, lo
             Some(_) => format!("would edit {} ({})", file.display(), diff_summary(cur.as_deref().unwrap_or(""), content)),
         });
     } else {
-        if let Some(d) = file.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = file.with_extension("tokenhog-tmp");
-        std::fs::write(&tmp, content)?;
-        std::fs::rename(&tmp, &file)?;
+        crate::config::write_atomic(&file, content.as_bytes(), None)?;
         log.push(format!("{} {}", if cur.is_some() { "edited" } else { "created" }, file.display()));
     }
     Ok(Some(Applied {
@@ -267,7 +262,7 @@ pub fn undo_change(a: &Applied, force: bool, log: &mut Vec<String>) -> Result<bo
         }
         match a.before.as_ref().and_then(Value::as_str) {
             Some(old) => {
-                std::fs::write(&file, old)?;
+                crate::config::write_atomic(&file, old.as_bytes(), None)?;
                 log.push(format!("restored {}", a.file));
             }
             None => {

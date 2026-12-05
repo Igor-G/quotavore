@@ -96,6 +96,7 @@ pub fn command(o: InviteOpts) -> Result<()> {
     if o.off {
         if connect::invite_off()? {
             println!("invite off: machines can't join with it any more. Remove the {} skill on claude.ai too.", enroll::SKILL);
+            joined_note();
             return crate::relay::restart_agent();
         }
         println!("no invite.");
@@ -105,6 +106,7 @@ pub fn command(o: InviteOpts) -> Result<()> {
     let inv = connect::invite(&cfg).context("no invite")?;
     if o.new {
         println!("a new invite. The old one no longer works: replace the {} skill on claude.ai with this one.", enroll::SKILL);
+        joined_note();
     }
     let zip = if o.out.is_some() || o.new || connect::on_account(&inv) != Some(true) { Some(connect::write_zip(&inv, o.out)?) } else { None };
     explain(Some(&inv), zip.as_deref());
@@ -117,6 +119,18 @@ pub fn command(o: InviteOpts) -> Result<()> {
         crate::relay::restart_agent()?;
     }
     Ok(())
+}
+
+/// Replacing or turning off the invite stops new machines, not ones that already joined: if the
+/// old one got out, those are the ones to check.
+fn joined_note() {
+    let Ok(conn) = tokenhog_core::db::open(&tokenhog_core::paths::db_path()) else { return };
+    let names: Vec<String> = conn.prepare("SELECT name FROM machines ORDER BY paired_at")
+        .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+        .unwrap_or_default();
+    if !names.is_empty() {
+        println!("machines that already joined stay: {}. Remove any you don't recognise with `tokenhog hub forget <name>`.", names.join(", "));
+    }
 }
 
 /// Where the invite is, and the one step left if it isn't on the claude.ai account yet.
@@ -142,7 +156,7 @@ pub fn explain(inv: Option<&Invite>, zip: Option<&std::path::Path>) {
 
 fn print_log() {
     let Ok(conn) = db::open(&paths::db_path()) else { return };
-    let Ok(mut q) = conn.prepare("SELECT at, name, outcome FROM enroll_log ORDER BY at DESC LIMIT 8") else { return };
+    let Ok(mut q) = conn.prepare(tokenhog_core::db::RECENT_JOINS) else { return };
     let rows: Vec<(i64, Option<String>, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default();
     if rows.is_empty() {

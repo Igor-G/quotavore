@@ -7,9 +7,10 @@
 //!   network (UDP, the hub's port). A hub answers only while it has an open code, with
 //!   its port and name. Nothing about the code is in either packet.
 //! - **Agreeing on a key:** SPAKE2 with the code as the password. A short code can't be
-//!   brute-forced offline from what crosses the network: each run tests exactly one guess,
-//!   and the hub cancels the code after 3 wrong ones. 40 random bits, 3 guesses: a stranger's
-//!   chance is about 1 in 366 billion.
+//!   brute-forced offline from what crosses the network: each run tests exactly one guess.
+//!   Each address (on the relay: each joining address's tag) gets 3 wrong guesses, and the
+//!   code is cancelled after 10 in all: 40 random bits, 10 guesses, a stranger's chance is
+//!   about 1 in 110 billion. A stranger's guess can't spend the real joiner's tries.
 //! - Then the same exchange as a join line: a sealed hello, a sealed per-machine key.
 //!
 //! One short code is open at a time per hub (a new one cancels the old), so the hub
@@ -33,7 +34,10 @@ use crate::wire::{self, aad, hex, open_json, seal_json, unhex};
 /// Crockford base32: no I, L, O or U, so nothing reads as something else.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const LEN: usize = 8;
-pub const MAX_FAILURES: i64 = 3;
+/// Wrong guesses against one code, from everyone, before it is cancelled.
+pub const MAX_FAILURES: i64 = 10;
+/// Wrong guesses from one address (or relay tag) before it may not try that code again.
+pub const MAX_FAILURES_PER_SOURCE: u32 = 3;
 pub const FIND: &[u8] = b"tokenhog-v1 find";
 const ID_JOINER: &[u8] = b"tokenhog-v1 joiner";
 const ID_HUB: &[u8] = b"tokenhog-v1 hub";
@@ -124,7 +128,7 @@ pub fn open_code(conn: &Connection, now: i64) -> Option<(String, String)> {
     ).optional().ok().flatten()
 }
 
-/// A wrong guess against `pairing_id`; the third one cancels the code.
+/// A wrong guess against `pairing_id`; the tenth cancels the code.
 pub fn failed(conn: &Connection, pairing_id: &str, now: i64) {
     let _ = conn.execute(
         "UPDATE pairings SET failures = failures + 1,
@@ -229,6 +233,9 @@ pub fn try_hub(base: &str, code: &str, hello: &Value) -> Result<Attempt> {
     let (status, body) = post(&format!("{base}/v1/pake"), ("X-Tokenhog-Pake", "start"), json!({ "msg": hex(&msg) }).to_string().as_bytes())?;
     if status == 403 {
         return Ok(Attempt::WrongCode); // no open code there
+    }
+    if status == 429 {
+        anyhow::bail!("{}", String::from_utf8_lossy(&body)); // this machine's tries are used up, or the hub is busy
     }
     anyhow::ensure!(status == 200, "the hub answered {status}: {}", String::from_utf8_lossy(&body));
     let v: Value = serde_json::from_slice(&body).context("unexpected answer from the hub")?;
@@ -344,7 +351,7 @@ pub fn join(code: &str, name: Option<String>, host: Option<&str>, relay: Option<
                 let (machine, hub) = remember("", &reply)?;
                 return Ok(Joined { machine, hub, base: url });
             }
-            Ok(Attempt::WrongCode) => anyhow::bail!("the code didn't match: check it, or create a new one on the main machine (3 wrong tries cancel a code)"),
+            Ok(Attempt::WrongCode) => anyhow::bail!("the code didn't match: check it, or create a new one on the main machine (each machine gets 3 tries)"),
             Err(e) => relay_err = Some(e),
         }
     }
@@ -368,7 +375,7 @@ pub fn join(code: &str, name: Option<String>, host: Option<&str>, relay: Option<
                 let (machine, hub) = remember(base, &reply)?;
                 return Ok(Joined { machine, hub, base: base.clone() });
             }
-            Ok(Attempt::WrongCode) => last = Some(anyhow::anyhow!("the code didn't match: check it, or create a new one on the main machine (3 wrong tries cancel a code)")),
+            Ok(Attempt::WrongCode) => last = Some(anyhow::anyhow!("the code didn't match: check it, or create a new one on the main machine (each machine gets 3 tries)")),
             Err(e) => last = Some(e.context(format!("could not pair with {base}"))),
         }
     }
@@ -414,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn one_open_code_and_three_strikes() {
+    fn one_open_code_and_ten_strikes() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::db::SCHEMA).unwrap();
         crate::db::migrate(&c).unwrap();
@@ -424,8 +431,9 @@ mod tests {
         let (id, open) = open_code(&c, now + 1).unwrap();
         assert_eq!(open, second);
         assert_ne!(first, second);
-        failed(&c, &id, now);
-        failed(&c, &id, now);
+        for _ in 1..MAX_FAILURES {
+            failed(&c, &id, now);
+        }
         assert!(open_code(&c, now).is_some());
         failed(&c, &id, now);
         assert!(open_code(&c, now).is_none());

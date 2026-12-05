@@ -29,12 +29,51 @@ pub fn save(cfg: &Value) -> Result<()> {
     let home = paths::tokenhog_home();
     fs::create_dir_all(&home)?;
     private(&home, 0o700);
-    let p = paths::config_path();
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(cfg)? + "\n")?;
-    private(&tmp, 0o600);
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    write_atomic(&paths::config_path(), (serde_json::to_string_pretty(cfg)? + "\n").as_bytes(), Some(0o600))
+}
+
+/// Replace `p` with `bytes` in one step, safely in a folder others may have prepared (a cloned
+/// repository, say):
+/// - the temporary file has a random name and is created new, so a file or link planted under a
+///   predictable name is never written through;
+/// - `p` itself being a link is followed only inside Claude's or Tokenhog's own folders (a
+///   settings.json kept with your dotfiles); anywhere else it could point outside the project,
+///   so the write is refused;
+/// - the file keeps its permissions (`mode` for a new one, else the usual).
+pub fn write_atomic(p: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    use std::io::Write;
+    let mut target = p.to_path_buf();
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        let ours = [paths::claude_dir(), paths::tokenhog_home()].iter().any(|d| p.starts_with(d));
+        anyhow::ensure!(ours, "{} is a link to another file; not writing through it", p.display());
+        target = fs::canonicalize(p).with_context(|| format!("{} is a link to a missing file", p.display()))?;
+    }
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let old = fs::metadata(&target).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tokenhog-tmp", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(mode.unwrap_or(0o644));
+    }
+    let written = (|| -> Result<()> {
+        let mut f = open.open(&tmp).with_context(|| format!("can't write next to {}", target.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        if let Some(perm) = old {
+            fs::set_permissions(&tmp, perm)?;
+        }
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 pub fn read_json(p: &Path) -> Result<Map<String, Value>> {
@@ -50,23 +89,38 @@ pub fn read_json(p: &Path) -> Result<Map<String, Value>> {
 }
 
 pub fn write_json_atomic(p: &Path, v: &Value) -> Result<()> {
-    if let Some(d) = p.parent() {
-        fs::create_dir_all(d)?;
-    }
-    let tmp = p.with_extension("json.tokenhog-tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(v)? + "\n")?;
-    fs::rename(&tmp, p)?;
-    Ok(())
+    write_atomic(p, (serde_json::to_string_pretty(v)? + "\n").as_bytes(), None)
 }
 
 pub fn backup(p: &Path) -> Result<Option<String>> {
-    if !p.exists() {
-        return Ok(None);
-    }
+    let Ok(bytes) = fs::read(p) else { return Ok(None) };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let b = p.with_extension(format!("json.tokenhog-backup-{stamp}"));
-    fs::copy(p, &b)?;
-    Ok(Some(b.display().to_string()))
+    // a backup may hold secrets (an env block): owner-only, and never through a planted link;
+    // a second backup within the same second gets a number
+    for i in 1..100 {
+        let suffix = if i == 1 { String::new() } else { format!("-{i}") };
+        let b = p.with_extension(format!("json.tokenhog-backup-{stamp}{suffix}"));
+        match write_atomic_new(&b, &bytes) {
+            Ok(()) => return Ok(Some(b.display().to_string())),
+            Err(_) if fs::symlink_metadata(&b).is_ok() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    anyhow::bail!("too many backups of {} this second", p.display())
+}
+
+/// A new owner-only file; fails if anything is already at `p`.
+fn write_atomic_new(p: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(p).with_context(|| format!("can't create {}", p.display()))?.write_all(bytes)?;
+    Ok(())
 }
 
 /// This machine's name in reports: `machine` from config.json, else the hostname.
@@ -76,4 +130,53 @@ pub fn machine_name() -> String {
     }
     let h = gethostname::gethostname().to_string_lossy().into_owned();
     h.strip_suffix(".local").unwrap_or(&h).to_owned()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tokenhog-write-{}", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_planted_temp_link_is_never_written_through() {
+        let d = dir();
+        let victim = d.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        // the names the old code used
+        symlink(&victim, d.join("settings.json.tokenhog-tmp")).unwrap();
+        symlink(&victim, d.join("CLAUDE.tokenhog-tmp")).unwrap();
+        write_json_atomic(&d.join("settings.json"), &serde_json::json!({"a": 1})).unwrap();
+        write_atomic(&d.join("CLAUDE.md"), b"hi", None).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(d.join("CLAUDE.md")).unwrap(), "hi");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_linked_target_outside_our_folders_is_refused_and_modes_are_kept() {
+        let d = dir();
+        let victim = d.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        symlink(&victim, d.join("agent.md")).unwrap();
+        assert!(write_atomic(&d.join("agent.md"), b"x", None).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+        let f = d.join("settings.json");
+        fs::write(&f, "{}").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        write_json_atomic(&f, &serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let (b1, b2) = (backup(&f).unwrap().unwrap(), backup(&f).unwrap().unwrap());
+        assert_ne!(b1, b2, "a second backup in the same second gets its own name");
+        assert_eq!(fs::metadata(&b1).unwrap().permissions().mode() & 0o777, 0o600);
+        let leftovers = fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("tokenhog-tmp")).count();
+        assert_eq!(leftovers, 0);
+        let _ = fs::remove_dir_all(&d);
+    }
 }

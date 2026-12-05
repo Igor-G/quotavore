@@ -14,9 +14,7 @@ fn ours(cmd: &str) -> bool {
 
 fn our_command() -> Result<String> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let s = exe.display().to_string();
-    let q = if s.contains(' ') { format!("'{s}'") } else { s };
-    Ok(format!("{q} statusline"))
+    Ok(format!("{} statusline", paths::shell_arg(&exe.display().to_string())))
 }
 
 pub fn setup(dry_run: bool) -> Result<()> {

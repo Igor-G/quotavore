@@ -88,7 +88,7 @@ enum Cmd {
     },
     /// Other machine: stop sending to the main machine, and don't join by itself again.
     Leave,
-    /// For the Claude Code plugin: say once that this machine joined, or offer the invite.
+    /// For the Claude Code plugin: say once that this machine joined by itself.
     #[command(hide = true)]
     HookNotice,
     /// Check connectivity (hub, paired machines, tunnels, firewall) and say what to fix.
@@ -315,8 +315,8 @@ enum HubAction {
     Machines,
     /// Remove a paired machine: it can't send here any more (what it sent stays).
     Forget { name: String },
-    /// Let machines on your Claude account join with one yes: makes an invite, as a skill to add
-    /// on claude.ai once. No options: show it (and who used it lately).
+    /// Let machines on your Claude account join by themselves: the invite, as a skill to add on
+    /// claude.ai once (`relay enable` makes it). No options: show it (and who used it lately).
     Invite {
         /// Replace the invite (the old one stops working).
         #[arg(long, conflicts_with = "off")]

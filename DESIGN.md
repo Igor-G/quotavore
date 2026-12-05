@@ -812,37 +812,44 @@ relay from the transport list above.
   session's requests. Older history stays on that machine.
 
 
-## Invites: machines join with one yes (built, 2026-12-05)
+## Invites: machines join by themselves (built, 2026-12-05)
 
-Goal: Claude Code on a new machine, signed in to your account, needs nothing from you beyond
-"install Tokenhog" (or, where Tokenhog is already installed, one "yes"). Two things travel with a claude.ai account to every Claude Code it signs in
+Goal: turn the relay on once on the main machine; every other machine signed in to your account
+then joins by itself. A new machine needs only "install Tokenhog"; one that has it needs nothing.
+Two things travel with a claude.ai account to every Claude Code it signs in
 to (documented: plugins added on claude.ai load as `<name>@synced`; skills are copied to
 `~/.claude/skills/synced/`):
 
 - **The Tokenhog plugin**, added once on claude.ai from the public marketplace
   (`Igor-G/tokenhog`). Its session-start hook suggests installing Tokenhog where it's missing.
   It never installs by itself: that's one sentence from you ("install Tokenhog").
-- **The invite**, a private skill (`tokenhog-invite`) the main machine writes as a zip
-  (`tokenhog hub invite`) and you upload once. `disable-model-invocation: true` and
+- **The invite**, a private skill (`tokenhog-invite`) the main machine writes as a zip when the
+  relay is turned on (`connect::enable`; `tokenhog hub invite` shows it) and you upload once. `disable-model-invocation: true` and
   `user-invocable: false` keep it out of Claude's context and the `/` menu. Tokenhog finds it in
   `skills/synced/*/tokenhog-invite/` (or `skills/tokenhog-invite/`), nowhere else.
 
-**Why one yes, and not none.** Whoever writes an invite picks the hub it joins, and the account
-ID in it is whatever its writer put there (account IDs aren't secret: organisations see their
-members', and telemetry carries them). So an invite that someone else got into your skills (an
-organisation admin's skill, a skill shared with you) would send your usage to *their* hub if
-finding it were enough. A security review found exactly that in the first version, which joined
-with no question asked. Now nothing is sent until you say yes on that machine, and the yes is
-pinned to the hub's key (`invite_ok`: a fingerprint like `3f9a-c210`; the agent only ever joins
-with that key):
+**Why the upload stays manual.** Claude Code downloads the account's skills and never uploads
+them, and the only skills API (`/v1/skills`) is per API workspace, not per claude.ai account. No
+documented way exists for a program to put a skill on a claude.ai account, so the upload is the one
+step left to you. The app and `relay enable` say exactly where, tick it off when the skill comes
+back down to the main machine (its own synced skills hold the same key), and then delete the zip
+(only if it's still exactly the file Tokenhog wrote).
 
-- **Tokenhog not installed yet:** the plugin's suggestion says your account has an invite and
-  that installing sends this machine's usage to your main machine; the install skill asks before
-  installing and, with a yes to both, runs `tokenhog join invite` and names the machine it joined.
-- **Tokenhog already installed:** the plugin's session start (`tokenhog hook-notice`) offers the
-  invite once a day, with the main machine's name and key. "join" runs `tokenhog join invite`;
-  "don't join" runs `tokenhog leave`, which stops the offers.
-- Two invites for the same account (yours and a planted one): neither is offered.
+**Joining with no question asked, by choice.** Whoever writes an invite picks the hub it joins,
+and the account ID in it is whatever its writer put there (account IDs aren't secret:
+organisations see their members', and telemetry carries them). So an invite that someone else got
+into your skills (an organisation admin's skill, a skill shared with you) sends that machine's
+usage to *their* hub. A security review raised this, and for a while each machine asked once. You
+chose joining by itself over that question; what's left to catch it:
+
+- The machine shows a notification ("Tokenhog joined your main machine … Not yours? tokenhog
+  leave"), its next Claude Code session says once where it sends, and the app's Machines page shows
+  the hub's name, "joined by itself" and the date.
+- Two invites for the same account (yours and a planted one): the machine joins neither and says
+  why.
+- `tokenhog leave` (or Leave in the app) stops it and keeps it from joining by itself again
+  (`auto_join: false`); Join again undoes that.
+- The machine records how it joined (`hub.joined = "invite"`, `joined_at`).
 
 Why a secret in a skill, and not the Claude account itself: the relay can't check who you are on
 claude.ai without your Claude credentials, and Tokenhog never handles those. So the account
@@ -865,14 +872,14 @@ carries a secret instead, and the account's own login protects it. The account I
 | Who | Can | Can't |
 |---|---|---|
 | The relay | see that a request and an answer were left, their sizes and times | read either; pose as the hub (no private key); add a machine (no E) |
-| Someone with the invite | add *one more sending machine* (5 a day at most; the hub notifies you and lists it) | read anything: machines only send, the hub never sends usage back; read others' requests or answers; pose as the hub; make a machine join without its user's yes |
+| Someone with the invite | add *one more sending machine* (5 a day at most; the hub notifies you and lists it) | read anything: machines only send, the hub never sends usage back; read others' requests or answers; pose as the hub |
 | Someone watching the network or the relay, even with the invite | nothing | open a request or an answer (needs the one-time key or the hub's private key) |
 | A machine that joined | send its own usage; replace its own rows | replace another machine's rows (`import_rows` skips keys another machine owns) |
 
-**Accounts.** A machine offers an invite only when it carries the Claude account the machine is
-signed in with (`enroll::pick`). That keeps your invite from being offered on someone else's
-machine (a skill shared by mistake), and theirs on yours. It is a filter, not a defence: the
-writer of an invite sets the account, which is why the yes above exists. The hub doesn't check
+**Accounts.** A machine joins with an invite only when it carries the Claude account the machine
+is signed in with (`enroll::pick`). That keeps your invite from working on someone else's machine
+(a skill shared by mistake), and theirs on yours. It is a filter, not a defence: the writer of an
+invite sets the account. The hub doesn't check
 accounts at all: what a joining machine says about its account proves nothing, so the hub relies
 on the invite's secret, 5 joins a day, a notification and its log.
 
@@ -882,12 +889,17 @@ row's owner decides, `import_rows`), take the name of a removed machine to inher
 (readings from the future, percentages outside 0–100 and resets further ahead than the window
 are dropped). Its OS and version are kept short and printable.
 
-**Residual risk.** Someone who can put a skill on your claude.ai account *and* get you to say yes
-to it still gets that machine's usage. The offer names the main machine and its key; if you never
-ran `tokenhog hub invite`, the invite isn't yours. The hook and skills only show names Tokenhog
+**Residual risk (accepted).** Someone who can put a skill on your claude.ai account gets the usage
+of the machines that join with it, until you notice the notification or the app and run
+`tokenhog leave`. They never get anything from your main machine. The hook and skills only show names Tokenhog
 cleaned (`sanitize_name`).
 
-**Seeing and undoing it.** The hub logs every request (`tokenhog hub invite` lists the latest)
+**Seeing it.** The main machine's app shows the relay (live, or the error), whether the invite is
+on the account, and the latest joins; each machine shows "via relay" and "joined by itself". A
+machine that sends shows where, how, when it last sent and what's wrong if it can't. The agents
+keep this in `relay-status.json` and `send-status.json`; `connect::status` gathers it for the app.
+
+**Undoing it.** The hub logs every request (`tokenhog hub invite` lists the latest)
 and shows a notification when a machine joins. So does the machine, and its next Claude Code
 session says once that it joined and where. `tokenhog leave` stops a machine and keeps it from joining again;
 `tokenhog hub forget <name>` removes a machine on the hub; `--new` replaces the invite, `--off`

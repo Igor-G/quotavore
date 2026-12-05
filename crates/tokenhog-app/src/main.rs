@@ -20,7 +20,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use tokenhog_core::doctor::agent_running;
-use tokenhog_core::{actions, calib, config, dash, db, doctor, net, paths, remote, wire};
+use tokenhog_core::{actions, calib, config, connect, dash, db, doctor, net, paths, remote, wire};
 
 const W: f64 = 380.0;
 const H: f64 = 620.0;
@@ -333,6 +333,108 @@ async fn tunnel_remove(ssh: String) -> Result<(), String> {
     Ok(())
 }
 
+// ---- the relay and the invite (Settings › Machines) --------------------------------------------
+
+/// Run something that may wait on the network off the UI thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?.map_err(|e| format!("{e:#}"))
+}
+
+/// Everything the Machines page shows about the relay, the invite and where this Mac sends.
+#[tauri::command]
+async fn relay_status() -> Result<Value, String> {
+    blocking(|| Ok(connect::status())).await
+}
+
+/// Turn the relay on (which also makes the invite) or off. Returns the new status.
+#[tauri::command]
+async fn relay_set(on: bool) -> Result<Value, String> {
+    blocking(move || {
+        if on {
+            connect::enable(None)?;
+        } else {
+            connect::disable()?;
+        }
+        Ok(connect::status())
+    }).await
+}
+
+/// A new invite (the old one stops working); its file is written to Downloads.
+#[tauri::command]
+async fn invite_new() -> Result<Value, String> {
+    blocking(|| {
+        let mut cfg = config::load();
+        let owner = tokenhog_core::relay::Owner::from_config(&cfg).ok_or_else(|| anyhow::anyhow!("turn the relay on first"))?;
+        connect::make_invite(&mut cfg, &owner, true)?;
+        if let Some(inv) = connect::invite(&cfg) {
+            connect::write_zip(&inv, None)?;
+        }
+        connect::restart_agent()?;
+        Ok(connect::status())
+    }).await
+}
+
+/// Show the invite's file (writing it again if it's gone), selected in Finder.
+#[tauri::command]
+async fn invite_file() -> Result<Value, String> {
+    blocking(|| {
+        let inv = connect::invite(&config::load()).ok_or_else(|| anyhow::anyhow!("no invite: turn the relay on first"))?;
+        let p = connect::default_zip();
+        if !p.is_file() {
+            connect::write_zip(&inv, Some(p.clone()))?;
+        }
+        reveal(&p);
+        Ok(connect::status())
+    }).await
+}
+
+/// claude.ai, where the invite is uploaded (Skills).
+#[tauri::command]
+async fn open_claude_ai() -> Result<(), String> {
+    open_thing("https://claude.ai/");
+    Ok(())
+}
+
+/// This Mac stops sending to its main machine and won't join by itself again.
+#[tauri::command]
+async fn leave_hub() -> Result<Value, String> {
+    blocking(|| {
+        connect::leave()?;
+        connect::restart_agent()?;
+        Ok(connect::status())
+    }).await
+}
+
+/// After leaving: let this Mac join by itself again (with the invite on the account).
+#[tauri::command]
+async fn auto_join_again() -> Result<Value, String> {
+    blocking(|| {
+        connect::allow_auto_join()?;
+        connect::restart_agent()?;
+        Ok(connect::status())
+    }).await
+}
+
+fn reveal(p: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(p).status();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).status();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if let Some(d) = p.parent() {
+        open_thing(&d.display().to_string());
+    }
+}
+
+fn open_thing(what: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(what).status();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(what).status();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(what).status();
+}
+
 #[tauri::command]
 fn hide(window: WebviewWindow) {
     let _ = window.hide();
@@ -462,7 +564,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_short, join_code, pair_ssh, tunnel_remove, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, expose_set, pair_code, pair_short, join_code, pair_ssh, tunnel_remove, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

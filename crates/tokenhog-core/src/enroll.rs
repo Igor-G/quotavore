@@ -22,11 +22,13 @@
 //! hub's private key can't pose as the hub, and someone watching can't read either side, even
 //! with the invite.
 //!
-//! Whoever writes an invite picks its hub, so finding one is never enough to start sending: the
-//! user says yes once on each machine (saying "install Tokenhog" where the plugin suggested it
-//! with the invite, or "join" when Tokenhog was already there), and that yes is pinned to the
-//! hub's key ([`fingerprint`]). Invites are only looked for where claude.ai's skills arrive, and
-//! only offered when they name the Claude account this machine is signed in with.
+//! A machine joins by itself, with no question asked, when it finds an invite for the Claude
+//! account it's signed in with. Invites are only looked for where claude.ai's skills arrive.
+//! Whoever writes an invite picks its hub, and the account in it is whatever its writer put
+//! there, so someone who can put a skill on the user's account (an organisation's admin) could
+//! point a machine at their own hub. The user chose joining by itself over asking first; the
+//! machine shows a notification and its Tokenhog says where it sends, and `tokenhog leave`
+//! undoes it.
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -132,8 +134,8 @@ fn aad_for(box_id: &str, id: &str) -> (Vec<u8>, Vec<u8>) {
 pub struct HubInvite {
     pub secret: [u8; 32],
     key: [u8; 32],
-    /// The hub's Claude account(s): the invite names the first, so machines signed in to it offer
-    /// to join. (What a machine says about its account proves nothing, so the hub doesn't check it.)
+    /// The hub's Claude account(s): the invite names the first, so machines signed in to it join
+    /// by themselves. (What a machine says about its account proves nothing, so the hub doesn't check it.)
     pub accounts: Vec<String>,
 }
 
@@ -306,20 +308,20 @@ pub fn find_in(root: &Path) -> Vec<(PathBuf, Invite)> {
     out
 }
 
-/// The invite this machine may offer to join with: the one for the account it's signed in with.
+/// The invite this machine joins with: the one for the account it's signed in with.
 /// Err says why not (for the log), once there is an invite at all.
 pub fn pick(found: &[(PathBuf, Invite)], account: Option<&str>) -> Result<Option<Invite>, String> {
     if found.is_empty() {
         return Ok(None);
     }
     let Some(me) = account else {
-        return Err("found an invite, but Claude Code isn't signed in to a claude.ai account here, so it isn't offered. Join by hand: tokenhog join <invite>".into());
+        return Err("found an invite, but Claude Code isn't signed in to a claude.ai account here, so it doesn't join by itself. Join by hand: tokenhog join <invite>".into());
     };
     let mut theirs = found.iter().filter(|(_, i)| i.account.as_deref() == Some(me)).map(|(_, i)| i);
     match (theirs.next(), theirs.next()) {
         (Some(i), None) => Ok(Some(i.clone())),
         (Some(_), Some(_)) => Err("found more than one invite for this Claude account; remove the old ones on claude.ai".into()),
-        (None, _) => Err("found an invite, but it's for another Claude account than this machine is signed in with; not offering it".into()),
+        (None, _) => Err("found an invite, but it's for another Claude account than this machine is signed in with; not joining with it".into()),
     }
 }
 
@@ -328,7 +330,7 @@ pub fn skill_md(inv: &Invite) -> String {
     format!(
 "---
 name: {SKILL}
-description: Lets Tokenhog on the machines you sign in to with this Claude account join your main machine ({hub}) once you say yes there. It holds a key, not instructions; there is nothing for Claude to do with it.
+description: Lets Tokenhog on the machines you sign in to with this Claude account join your main machine ({hub}) by themselves. It holds a key, not instructions; there is nothing for Claude to do with it.
 disable-model-invocation: true
 user-invocable: false
 ---
@@ -336,7 +338,8 @@ user-invocable: false
 # Tokenhog invite
 
 Tokenhog finds this file on each machine where Claude Code is signed in to your account and
-offers to join your main machine ({hub}, key {fp}), so that machine's usage shows up there.
+joins your main machine ({hub}, key {fp}) by itself, so that machine's usage shows up there.
+It says so when it does; `tokenhog leave` on that machine undoes it.
 
 Keep this skill to yourself: don't share it or publish it to an organisation. Anyone with it
 could add a machine to yours (they couldn't read anything from it). To stop it working, run
@@ -403,7 +406,12 @@ pub fn hello(name: &str) -> Value {
 /// joins through the relay, so the answer must name one: then only the last 3 days are sent.
 pub fn remember(reply: &Value) -> Result<(String, String)> {
     anyhow::ensure!(relay::from_value(reply.get("relay")).is_some(), "the main machine's answer didn't name its relay");
-    crate::code::remember("", reply).context("the main machine's answer was incomplete")
+    let r = crate::code::remember("", reply).context("the main machine's answer was incomplete")?;
+    let mut cfg = crate::config::load();
+    cfg["hub"]["joined"] = json!("invite");
+    cfg["hub"]["joined_at"] = json!(chrono::Utc::now().timestamp());
+    crate::config::save(&cfg)?;
+    Ok(r)
 }
 
 #[cfg(test)]

@@ -15,14 +15,13 @@ bin() {
   [ -n "${LOCALAPPDATA:-}" ] && [ -f "$LOCALAPPDATA/Programs/tokenhog/tokenhog.exe" ] && { echo "$LOCALAPPDATA/Programs/tokenhog/tokenhog.exe"; return 0; }
   return 1
 }
-# Installed: Tokenhog says, once, that this machine joined its main machine, or offers the invite
-# on this Claude account (once a day, until the user says yes or no).
+# Installed: Tokenhog says, once, that this machine joined its main machine by itself.
 if t=$(bin); then
   "$t" hook-notice 2>/dev/null
   exit 0
 fi
 
-# Is there an invite on this account? Then saying yes to installing also joins the main machine.
+# Is there an invite on this account? Then once installed, Tokenhog joins the main machine by itself.
 invite=""
 for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/skills/synced/*/tokenhog-invite/SKILL.md "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/skills/tokenhog-invite/SKILL.md; do
   [ -f "$f" ] && { invite=1; break; }
@@ -36,7 +35,7 @@ mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$today" > "$dir/suggested" 2>/dev/
 
 never=$(printf '%s' "$dir/never" | sed 's/\\/\\\\/g; s/"/\\"/g')
 if [ -n "$invite" ]; then
-  what="Tokenhog isn't installed on this machine yet. Your Claude account has a Tokenhog invite (made by running tokenhog hub invite on your main machine): say \\\"install Tokenhog\\\" to install it and send this machine's usage there, or \\\"don't suggest Tokenhog again\\\"."
+  what="Tokenhog isn't installed on this machine yet. Your Claude account has a Tokenhog invite from your main machine, so once it's installed this machine sends its usage there by itself. Say \\\"install Tokenhog\\\" to set it up, or \\\"don't suggest Tokenhog again\\\"."
 else
   what="Tokenhog isn't installed on this machine yet. Say \\\"install Tokenhog\\\" to set it up, or \\\"don't suggest Tokenhog again\\\"."
 fi

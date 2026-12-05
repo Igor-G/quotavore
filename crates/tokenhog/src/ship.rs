@@ -84,6 +84,8 @@ pub struct Shipper {
     next_relay: Instant,
     last_receipts: Instant,
     relay_error: Option<String>,
+    /// when something last reached the main machine (or the relay for it)
+    sent_at: Option<i64>,
 }
 
 enum Relayed {
@@ -101,7 +103,17 @@ impl Shipper {
         let since = cfg.get("hub").and_then(|h| h.get("since")).and_then(Value::as_i64);
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
                relay: Sender::from_config(&cfg), since, next_relay: Instant::now(),
-               last_receipts: Instant::now() - relay_every(), relay_error: None }
+               last_receipts: Instant::now() - relay_every(), relay_error: None,
+               sent_at: tokenhog_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64) }
+    }
+
+    /// What the app shows: how this machine sends, when it last did, and what's wrong if anything.
+    fn report(&mut self, via: &str, sent: bool, error: Option<&str>) {
+        if sent {
+            self.sent_at = Some(now());
+        }
+        tokenhog_core::connect::write_status(&tokenhog_core::connect::send_status_path(),
+            &json!({ "via": via, "sent_at": self.sent_at, "error": error, "at": now() }));
     }
 
     /// Ship whatever is new. Cheap when idle: a few indexed `rowid >` lookups.
@@ -116,10 +128,14 @@ impl Shipper {
                         eprintln!("tokenhog agent: the relay takes batches again");
                     }
                     eprintln!("tokenhog agent: sent {n} rows through the relay");
+                    self.report("relay", true, None);
                     self.next_relay = Instant::now() + if more { Duration::from_secs(1) } else { relay_every() };
                     return;
                 }
                 Ok(Relayed::Idle) => {
+                    if self.sent_at.is_none() {
+                        self.report("relay", false, None);
+                    }
                     // checking for something new is free; sending isn't
                     self.next_relay = Instant::now() + Duration::from_secs(10);
                     return;
@@ -138,8 +154,10 @@ impl Shipper {
             Ok((n, full)) => {
                 if self.last_error.take().is_some() {
                     eprintln!("tokenhog agent: hub reachable again");
+                    self.report("direct", false, None);
                 }
                 if n > 0 {
+                    self.report("direct", true, None);
                     eprintln!("tokenhog agent: shipped {n} rows to {}", self.hub.url);
                 }
                 self.backoff = 0;
@@ -154,6 +172,7 @@ impl Shipper {
                 self.backoff = (self.backoff * 2).clamp(5, 300);
                 if self.last_error.as_deref() != Some(&msg) {
                     eprintln!("tokenhog agent: hub unreachable ({msg}); keeping data locally, retrying every <= {}s", self.backoff);
+                    self.report("direct", false, Some(&msg));
                 }
                 self.last_error = Some(msg);
                 self.next_try = Instant::now() + Duration::from_secs(self.backoff);
@@ -164,6 +183,7 @@ impl Shipper {
     fn relay_down(&mut self, why: String) {
         if self.relay_error.as_deref() != Some(&why) {
             eprintln!("tokenhog agent: relay: {why}; sending directly when the hub can be reached");
+            self.report("relay", false, Some(&why));
             self.relay_error = Some(why);
         }
         self.next_relay = Instant::now() + relay_every();

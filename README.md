@@ -170,24 +170,26 @@ main machine collects whenever it's awake. Nothing needs to be reachable: no por
 
 `tokenhog relay` shows what this machine uses; `tokenhog relay disable` deletes the mailbox.
 
-### New machines join with one yes: the invite
+### New machines join by themselves: the invite
 
-Set it up once, on the main machine, with the relay on:
-
-```sh
-tokenhog hub invite       # writes Downloads/tokenhog-invite.zip
-```
+Turn the relay on once, on the main machine (Settings › Machines › Connect my machines anywhere,
+or `tokenhog relay enable`). That also writes the invite, `Downloads/tokenhog-invite.zip`.
 
 Upload that file on claude.ai (Customize › Skills › Upload a skill), and add the Tokenhog plugin
 there too (Customize › Plugins › Add marketplace: `Igor-G/tokenhog`). Claude Code brings both to
-every machine you sign in on. On a new machine, Claude Code suggests installing Tokenhog and
-sending its usage to your main machine: say yes, and that's all. Where Tokenhog is already
-installed, Claude Code offers the invite once a day until you say "join" or "don't join".
+every machine you sign in on. On a new machine, Claude Code suggests installing Tokenhog; once it's
+installed, it joins your main machine by itself. Where Tokenhog is already installed, it joins
+within minutes. The main machine ticks off the upload when the skill reaches it, and deletes the
+file.
 
-- **Never without your yes.** Whoever makes an invite picks where it sends, so a machine joins
-  only after you agree on it, and only the main machine you agreed to (by its key, like
-  `3f9a-c210`). An invite is offered only on machines signed in to the same Claude account. If
-  you're offered one and never ran `tokenhog hub invite`, it isn't yours: say no.
+There's no API to add a skill to a claude.ai account for you (Claude Code only downloads them), so
+the upload is the one step Tokenhog can't do.
+
+- **Joins by itself, and says so.** A machine joins only with an invite for the Claude account it's
+  signed in with, shows a notification, and its next Claude Code session says where it sends; the
+  app shows it too. Whoever writes an invite picks where it sends, so someone who can put a skill
+  on your account (an organisation's admin) could point a machine at theirs. If you see a join you
+  didn't expect, `tokenhog leave` on that machine stops it and keeps it from joining again.
 - **What the invite can do:** let a machine ask to join, nothing more. Requests and answers are
   sealed to the two machines; the relay can't read them, and a machine that joined can only send,
   never read. Keep the skill to yourself all the same: anyone with it could add a machine (at most

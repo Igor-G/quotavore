@@ -256,17 +256,20 @@ pub fn hello(name: &str) -> Value {
 pub fn remember(base: &str, reply: &Value) -> Result<(String, String)> {
     let got = |k: &str| reply.get(k).and_then(Value::as_str).map(str::to_owned);
     let (mid, key, my_name) = (got("machine_id").context("no id")?, got("key").context("no key")?, got("name").context("no name")?);
+    // names come from the other side: keep them to plain names
+    let my_name = crate::net::sanitize_name(&my_name);
+    let hub_name = got("hub").map(|h| crate::net::sanitize_name(&h));
     let mut cfg = crate::config::load();
     let urls = wire::clean_urls(reply.get("urls"));
     let base = if base.is_empty() { urls.first().cloned().unwrap_or_default() } else { base.to_owned() };
-    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": got("hub"), "urls": urls });
+    cfg["hub"] = json!({ "url": base, "machine_id": mid, "key": key, "hub_name": hub_name, "urls": urls });
     if let Some((url, bx)) = crate::relay::from_value(reply.get("relay")) {
         cfg["hub"]["relay"] = json!({ "url": url, "box": bx });
         cfg["hub"]["since"] = json!(chrono::Utc::now().timestamp() - crate::relay::FIRST_SYNC_S);
     }
     cfg["machine"] = Value::String(my_name.clone());
     crate::config::save(&cfg)?;
-    Ok((my_name, got("hub").unwrap_or_default()))
+    Ok((my_name, hub_name.unwrap_or_default()))
 }
 
 pub struct Joined {

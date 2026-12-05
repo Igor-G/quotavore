@@ -35,14 +35,18 @@ fn now() -> i64 {
 pub fn spawn(cfg: &Value, local: String) {
     let Some(owner) = Owner::from_config(cfg) else { return };
     eprintln!("tokenhog relay: collecting from {} (box {}…)", owner.url, &owner.box_id[..8]);
+    let invite = tokenhog_core::enroll::HubInvite::from_config(cfg);
+    if invite.is_some() {
+        eprintln!("tokenhog relay: machines with the invite can join");
+    }
     let _ = std::thread::Builder::new().name("tokenhog-relay".into()).spawn(move || {
-        if let Err(e) = run(owner, local) {
+        if let Err(e) = run(owner, invite, local) {
             eprintln!("tokenhog relay: stopped: {e:#}");
         }
     });
 }
 
-fn run(owner: Owner, local: String) -> Result<()> {
+fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: String) -> Result<()> {
     let mut conn = db::open(&paths::db_path())?;
     let mut ws: Option<Socket> = None;
     let (mut next_ws, mut ws_wait) = (Instant::now(), Duration::from_secs(30));
@@ -51,7 +55,26 @@ fn run(owner: Owner, local: String) -> Result<()> {
     let mut last_ping = Instant::now();
     let mut last_err: Option<String> = None;
     let mut serving: Option<(String, std::thread::JoinHandle<()>)> = None;
+    // the invite: tell the relay its key (once), then answer requests when the relay says some wait
+    let (mut invite_set, mut next_invite) = (invite.is_none(), Instant::now());
+    let mut next_answer = Instant::now();
     loop {
+        if let Some(inv) = invite.as_ref().filter(|_| !invite_set && Instant::now() >= next_invite) {
+            match owner.set_enroll(&tokenhog_core::enroll::enroll_key(&inv.secret)) {
+                Ok(()) => invite_set = true,
+                Err(e) => {
+                    eprintln!("tokenhog relay: the invite: {e:#}");
+                    next_invite = Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        if let Some(inv) = invite.as_ref().filter(|_| invite_set && Instant::now() >= next_answer) {
+            next_answer = Instant::now() + POLL;
+            if let Err(e) = crate::invite::answer(&conn, &owner, inv, &local) {
+                eprintln!("tokenhog relay: answering join requests: {e:#}");
+                next_answer = Instant::now() + Duration::from_secs(60);
+            }
+        }
         if Instant::now() >= next_register {
             next_register = Instant::now() + match register_machines(&conn, &owner) {
                 Ok(()) => TICK,
@@ -94,7 +117,14 @@ fn run(owner: Owner, local: String) -> Result<()> {
         }
         match ws.as_mut() {
             Some(s) => match s.next() {
-                Ok(Some(n)) if n > 0 => next_collect = Instant::now(),
+                Ok(Some((n, e))) => {
+                    if n > 0 {
+                        next_collect = Instant::now();
+                    }
+                    if e > 0 {
+                        next_answer = Instant::now();
+                    }
+                }
                 Ok(_) => {
                     if last_ping.elapsed() >= PING {
                         last_ping = Instant::now();
@@ -346,12 +376,14 @@ impl Socket {
         Ok(Self(ws))
     }
 
-    /// The next notice: Some(items waiting), or None when nothing came within a tick.
-    fn next(&mut self) -> Result<Option<i64>> {
+    /// The next notice: Some((batches waiting, join requests waiting)), or None when nothing came
+    /// within a tick.
+    fn next(&mut self) -> Result<Option<(i64, i64)>> {
         match self.0.read() {
             Ok(tungstenite::Message::Text(t)) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
-                Ok(v.get("n").and_then(Value::as_i64))
+                let get = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+                Ok(v.is_object().then(|| (get("n"), get("e"))))
             }
             Ok(tungstenite::Message::Close(_)) => anyhow::bail!("closed by the relay"),
             Ok(_) => Ok(None),
@@ -394,7 +426,11 @@ pub fn disable() -> Result<()> {
     if let Err(e) = owner.delete() {
         eprintln!("the relay didn't delete the box ({e:#}); it expires on its own after 90 days unused.");
     }
-    cfg.as_object_mut().map(|m| m.remove("relay"));
+    // the invite lived in the box: it goes with it
+    cfg.as_object_mut().map(|m| {
+        m.remove("relay");
+        m.remove("invite");
+    });
     crate::save_config(&cfg)?;
     let conn = db::open(&paths::db_path())?;
     conn.execute("UPDATE machines SET relay_box = NULL", [])?;
@@ -428,7 +464,7 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-fn restart_agent() -> Result<()> {
+pub(crate) fn restart_agent() -> Result<()> {
     if tokenhog_core::service::installed() {
         tokenhog_core::service::restart()?;
         println!("agent restarted");

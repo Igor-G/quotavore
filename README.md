@@ -25,7 +25,8 @@ account and sends nothing to anyone.
 
 - Everything stays on your machines in a local SQLite database.
 - Tokenhog reads Claude Code's local files and the status line feed. It never reads your credentials
-  and never calls undocumented endpoints.
+  and never calls undocumented endpoints. From Claude Code's config it reads only your account's ID,
+  to tell whether an invite is yours.
 - No code is stored. The only text kept is your last prompt per session, used to name sessions in the
   app (and on your main machine, if you pair machines). `tokenhog config collect_prompts off`
   turns that off.
@@ -168,6 +169,33 @@ main machine collects whenever it's awake. Nothing needs to be reachable: no por
   free plan is enough). A machine joining with a code then needs `--relay` with the same address.
 
 `tokenhog relay` shows what this machine uses; `tokenhog relay disable` deletes the mailbox.
+
+### New machines join with one yes: the invite
+
+Set it up once, on the main machine, with the relay on:
+
+```sh
+tokenhog hub invite       # writes Downloads/tokenhog-invite.zip
+```
+
+Upload that file on claude.ai (Customize › Skills › Upload a skill), and add the Tokenhog plugin
+there too (Customize › Plugins › Add marketplace: `Igor-G/tokenhog`). Claude Code brings both to
+every machine you sign in on. On a new machine, Claude Code suggests installing Tokenhog and
+sending its usage to your main machine: say yes, and that's all. Where Tokenhog is already
+installed, Claude Code offers the invite once a day until you say "join" or "don't join".
+
+- **Never without your yes.** Whoever makes an invite picks where it sends, so a machine joins
+  only after you agree on it, and only the main machine you agreed to (by its key, like
+  `3f9a-c210`). An invite is offered only on machines signed in to the same Claude account. If
+  you're offered one and never ran `tokenhog hub invite`, it isn't yours: say no.
+- **What the invite can do:** let a machine ask to join, nothing more. Requests and answers are
+  sealed to the two machines; the relay can't read them, and a machine that joined can only send,
+  never read. Keep the skill to yourself all the same: anyone with it could add a machine (at most
+  5 a day, and you get a notification).
+- `tokenhog hub invite` shows who joined lately; `--new` replaces the invite, `--off` ends it.
+  `tokenhog hub forget <name>` removes a machine; `tokenhog leave` on a machine stops it sending.
+- Not signed in to claude.ai there? `tokenhog hub invite --text` prints the invite, and
+  `tokenhog join '<invite>'` uses it.
 
 ### Containers and sandboxes
 

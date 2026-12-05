@@ -811,3 +811,84 @@ relay from the transport list above.
   sends only rows from after it through the relay: by `ts` or `ts_ms`, or by the time of the
   session's requests. Older history stays on that machine.
 
+
+## Invites: machines join with one yes (built, 2026-12-05)
+
+Goal: Claude Code on a new machine, signed in to your account, needs nothing from you beyond
+"install Tokenhog" (or, where Tokenhog is already installed, one "yes"). Two things travel with a claude.ai account to every Claude Code it signs in
+to (documented: plugins added on claude.ai load as `<name>@synced`; skills are copied to
+`~/.claude/skills/synced/`):
+
+- **The Tokenhog plugin**, added once on claude.ai from the public marketplace
+  (`Igor-G/tokenhog`). Its session-start hook suggests installing Tokenhog where it's missing.
+  It never installs by itself: that's one sentence from you ("install Tokenhog").
+- **The invite**, a private skill (`tokenhog-invite`) the main machine writes as a zip
+  (`tokenhog hub invite`) and you upload once. `disable-model-invocation: true` and
+  `user-invocable: false` keep it out of Claude's context and the `/` menu. Tokenhog finds it in
+  `skills/synced/*/tokenhog-invite/` (or `skills/tokenhog-invite/`), nowhere else.
+
+**Why one yes, and not none.** Whoever writes an invite picks the hub it joins, and the account
+ID in it is whatever its writer put there (account IDs aren't secret: organisations see their
+members', and telemetry carries them). So an invite that someone else got into your skills (an
+organisation admin's skill, a skill shared with you) would send your usage to *their* hub if
+finding it were enough. A security review found exactly that in the first version, which joined
+with no question asked. Now nothing is sent until you say yes on that machine, and the yes is
+pinned to the hub's key (`invite_ok`: a fingerprint like `3f9a-c210`; the agent only ever joins
+with that key):
+
+- **Tokenhog not installed yet:** the plugin's suggestion says your account has an invite and
+  that installing sends this machine's usage to your main machine; the install skill asks before
+  installing and, with a yes to both, runs `tokenhog join invite` and names the machine it joined.
+- **Tokenhog already installed:** the plugin's session start (`tokenhog hook-notice`) offers the
+  invite once a day, with the main machine's name and key. "join" runs `tokenhog join invite`;
+  "don't join" runs `tokenhog leave`, which stops the offers.
+- Two invites for the same account (yours and a planted one): neither is offered.
+
+Why a secret in a skill, and not the Claude account itself: the relay can't check who you are on
+claude.ai without your Claude credentials, and Tokenhog never handles those. So the account
+carries a secret instead, and the account's own login protects it. The account ID (from
+`.claude.json`, nothing else read) is only used to tell whether an invite is yours.
+
+**Protocol** (`enroll.rs`; relay API in tokenhog-relay's PLAN.md):
+
+- The invite: relay, box, the hub's X25519 public key, a 256-bit secret `E`, the hub's Claude
+  account ID. The relay stores `sha256(hex(derive("relay-enroll", E)))`, so only invite holders
+  can leave requests.
+- The machine makes a one-time X25519 key and seals its hello with
+  `derive("enroll-key", X25519(one-time, hub) ‖ machine pub ‖ hub pub ‖ E)`, AAD
+  `enroll:<box>:<request id>`, timestamped. The hub opens it, adds the machine, registers its send
+  key, and answers sealed with the same key (AAD `enroll-ok:…`).
+- Each one-time public key is accepted once (`enroll_seen`); low-order keys are refused.
+
+**What each party can do:**
+
+| Who | Can | Can't |
+|---|---|---|
+| The relay | see that a request and an answer were left, their sizes and times | read either; pose as the hub (no private key); add a machine (no E) |
+| Someone with the invite | add *one more sending machine* (5 a day at most; the hub notifies you and lists it) | read anything: machines only send, the hub never sends usage back; read others' requests or answers; pose as the hub; make a machine join without its user's yes |
+| Someone watching the network or the relay, even with the invite | nothing | open a request or an answer (needs the one-time key or the hub's private key) |
+| A machine that joined | send its own usage; replace its own rows | replace another machine's rows (`import_rows` skips keys another machine owns) |
+
+**Accounts.** A machine offers an invite only when it carries the Claude account the machine is
+signed in with (`enroll::pick`). That keeps your invite from being offered on someone else's
+machine (a skill shared by mistake), and theirs on yours. It is a filter, not a defence: the
+writer of an invite sets the account, which is why the yes above exists. The hub doesn't check
+accounts at all: what a joining machine says about its account proves nothing, so the hub relies
+on the invite's secret, 5 joins a day, a notification and its log.
+
+**What a machine that joined can't do to the hub:** replace rows another machine sent (the stored
+row's owner decides, `import_rows`), take the name of a removed machine to inherit its rows
+(`unique_name` skips names that have usage), or pin the status line with a made-up meter reading
+(readings from the future, percentages outside 0–100 and resets further ahead than the window
+are dropped). Its OS and version are kept short and printable.
+
+**Residual risk.** Someone who can put a skill on your claude.ai account *and* get you to say yes
+to it still gets that machine's usage. The offer names the main machine and its key; if you never
+ran `tokenhog hub invite`, the invite isn't yours. The hook and skills only show names Tokenhog
+cleaned (`sanitize_name`).
+
+**Seeing and undoing it.** The hub logs every request (`tokenhog hub invite` lists the latest)
+and shows a notification when a machine joins. So does the machine, and its next Claude Code
+session says once that it joined and where. `tokenhog leave` stops a machine and keeps it from joining again;
+`tokenhog hub forget <name>` removes a machine on the hub; `--new` replaces the invite, `--off`
+ends it.

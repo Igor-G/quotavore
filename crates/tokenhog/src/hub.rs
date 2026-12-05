@@ -61,12 +61,20 @@ fn reply(req: tiny_http::Request, code: u16, body: Vec<u8>) {
 
 use tokenhog_core::net::sanitize_name;
 
-fn unique_name(conn: &Connection, wanted: &str, local: &str) -> Result<String> {
+/// A short, printable label from another machine (its OS, its version).
+fn short(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(40).collect()
+}
+
+/// A free name for a new machine. `fresh`: also not one a removed machine used, so a machine that
+/// joined with an invite can't take over what an earlier one sent under that name.
+fn unique_name(conn: &Connection, wanted: &str, local: &str, fresh: bool) -> Result<String> {
     let base = sanitize_name(wanted);
     for i in 1..1000 {
         let cand = if i == 1 { base.clone() } else { format!("{base}-{i}") };
         let taken: bool = cand == local
-            || conn.query_row("SELECT 1 FROM machines WHERE name = ?1", [&cand], |_| Ok(())).optional()?.is_some();
+            || conn.query_row("SELECT 1 FROM machines WHERE name = ?1", [&cand], |_| Ok(())).optional()?.is_some()
+            || (fresh && conn.query_row("SELECT 1 FROM requests WHERE machine = ?1 LIMIT 1", [&cand], |_| Ok(())).optional()?.is_some());
         if !taken {
             return Ok(cand);
         }
@@ -135,19 +143,22 @@ pub(crate) fn register(conn: &Connection, ip: Option<String>, hello: &Value, nam
     let id = pairing_id;
     let wanted = name.or_else(|| hello.get("name").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
     {
-        let name = unique_name(conn, &wanted, local)?;
+        let name = unique_name(conn, &wanted, local, id == "invite")?;
         let machine_id = hex(&wire::random_bytes::<8>());
         let mkey: [u8; 32] = wire::random_bytes();
         conn.execute(
             "INSERT INTO machines(machine_id, name, key_hex, os, version, paired_at, last_seen, last_ip)
              VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
             params![machine_id, name, hex(&mkey),
-                    hello.get("os").and_then(Value::as_str), hello.get("version").and_then(Value::as_str),
+                    hello.get("os").and_then(Value::as_str).map(short), hello.get("version").and_then(Value::as_str).map(short),
                     now(), ip],
         )?;
-        conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![now(), id])?;
-        // a short code shown next to this join line has done its job too
-        conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now()])?;
+        // an invite stays usable; a code or join line is spent, and a short code shown next to
+        // this join line has done its job too
+        if id != "invite" {
+            conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![now(), id])?;
+            conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now()])?;
+        }
         eprintln!("tokenhog hub: paired machine '{name}' ({machine_id})");
         // with a relay, the agent registers the new machine's send key there within seconds
         Ok(ack(json!({ "machine_id": machine_id, "key": hex(&mkey), "name": name, "hub": local })))
@@ -200,19 +211,28 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
         }
         tx.execute(
             "UPDATE machines SET last_seen = ?1, version = COALESCE(?2, version), last_ip = COALESCE(?3, last_ip) WHERE machine_id = ?4",
-            params![now(), batch.get("version").and_then(Value::as_str), ip, mid],
+            params![now(), batch.get("version").and_then(Value::as_str).map(short), ip, mid],
         )?;
         tx.commit()?;
 
         // a remote machine's fresher reading lifts the shared meter every local status line shows
         if let Some(rows) = batch.get("tables").and_then(|t| t.get("meter")).and_then(Value::as_array) {
+            let t = now();
+            // only plausible readings: a reading from the future, or a window resetting further
+            // ahead than its length, would stick on every status line
             for r in rows {
+                let ts_ms = r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0);
+                if ts_ms > (t + 300) * 1000 {
+                    continue;
+                }
+                let within = |k: &str, len: i64| r.get(k).and_then(Value::as_i64).filter(|&v| v <= t + len + 300);
+                let pct = |k: &str| r.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
                 let s = meter::MeterSample {
-                    ts_ms: r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0),
-                    five_pct: r.get("five_pct").and_then(Value::as_f64),
-                    five_reset: r.get("five_reset").and_then(Value::as_i64),
-                    week_pct: r.get("week_pct").and_then(Value::as_f64),
-                    week_reset: r.get("week_reset").and_then(Value::as_i64),
+                    ts_ms,
+                    five_pct: pct("five_pct"),
+                    five_reset: within("five_reset", 5 * 3600),
+                    week_pct: pct("week_pct"),
+                    week_reset: within("week_reset", 7 * 86_400),
                     ..Default::default()
                 };
                 meter::Current::update_file(&paths::current_meter(), &s, now());

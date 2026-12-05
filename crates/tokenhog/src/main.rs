@@ -21,6 +21,7 @@
 
 mod actions;
 mod hub;
+mod invite;
 mod relay;
 mod report;
 mod settings;
@@ -70,7 +71,7 @@ enum Cmd {
     },
     /// Other machine: pair with a hub using the line `tokenhog hub pair` printed.
     Join {
-        /// The code the main machine shows (like K7QM-4TZP, same network), or its `tokenhog://host:port/CODE` line.
+        /// The code the main machine shows (like K7QM-4TZP, same network), its `tokenhog://host:port/CODE` line, an invite (tokenhog-invite-v1.…), or `invite`: the one on this Claude account.
         url: String,
         /// Name to show for this machine (default: hostname).
         #[arg(long)]
@@ -85,6 +86,11 @@ enum Cmd {
         #[arg(long)]
         install_agent: bool,
     },
+    /// Other machine: stop sending to the main machine, and don't join by itself again.
+    Leave,
+    /// For the Claude Code plugin: say once that this machine joined, or offer the invite.
+    #[command(hide = true)]
+    HookNotice,
     /// Check connectivity (hub, paired machines, tunnels, firewall) and say what to fix.
     Doctor {
         #[arg(long)]
@@ -307,6 +313,24 @@ enum HubAction {
     },
     /// List paired machines.
     Machines,
+    /// Remove a paired machine: it can't send here any more (what it sent stays).
+    Forget { name: String },
+    /// Let machines on your Claude account join with one yes: makes an invite, as a skill to add
+    /// on claude.ai once. No options: show it (and who used it lately).
+    Invite {
+        /// Replace the invite (the old one stops working).
+        #[arg(long, conflicts_with = "off")]
+        new: bool,
+        /// Turn the invite off.
+        #[arg(long)]
+        off: bool,
+        /// Where to write the skill (default: Downloads/tokenhog-invite.zip).
+        #[arg(long, conflicts_with = "off")]
+        out: Option<std::path::PathBuf>,
+        /// Also print the invite, for `tokenhog join` on a machine not signed in to claude.ai.
+        #[arg(long, conflicts_with = "off")]
+        text: bool,
+    },
 }
 
 use tokenhog_core::config::private;
@@ -431,6 +455,8 @@ fn agent(once: bool) -> Result<()> {
     };
     // the relay: collect what machines on other networks sent, answer codes with a nameplate
     relay::spawn(&cfg, machine.clone());
+    // no main machine yet: join one with the invite from this Claude account, if there is one
+    let auto_joined = invite::spawn_auto(&cfg);
     let mut last_hub_check = Instant::now();
     if let Some(h) = ship::Hub::from_config(&cfg) {
         match tokenhog_core::relay::Sender::from_config(&cfg) {
@@ -550,6 +576,9 @@ fn agent(once: bool) -> Result<()> {
                 }
             }
             last_sweep = Instant::now();
+        }
+        if shipper.is_none() && auto_joined.as_ref().is_some_and(|j| j.load(std::sync::atomic::Ordering::SeqCst)) {
+            shipper = ship::Hub::from_config(&config()).map(ship::Shipper::new);
         }
         if let Some(s) = shipper.as_mut() {
             s.tick(&ing.conn, &machine);
@@ -956,8 +985,15 @@ fn main() {
             HubAction::Pair { name, host, ttl, public, .. } => hub::pair(name, host, ttl, public),
             HubAction::Expose { tool, off } => hub::expose(tool, off),
             HubAction::Machines => hub::machines(),
+            HubAction::Forget { name } => invite::forget(&name),
+            HubAction::Invite { new, off, out, text } =>
+                invite::command(invite::InviteOpts { new, off, out, text }),
         },
+        Cmd::Join { url, name, .. } if url == "invite" => invite::join_found(name),
+        Cmd::Join { url, name, .. } if url.contains(tokenhog_core::enroll::PREFIX) => invite::join(&url, name),
         Cmd::Join { url, name, host, relay, install_agent } => ship::join(&url, name, host, relay, install_agent),
+        Cmd::Leave => invite::leave(),
+        Cmd::HookNotice => invite::hook_notice(),
         Cmd::Relay { action } => match action {
             None => relay::status(),
             Some(RelayAction::Enable { url }) => relay::enable(url),

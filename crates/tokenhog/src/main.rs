@@ -976,7 +976,7 @@ fn main() {
             AgentAction::Install => service::install(),
             AgentAction::Uninstall => service::uninstall(),
             AgentAction::Status => service::status(),
-            AgentAction::Restart => service::restart(),
+            AgentAction::Restart => service::restart().map(|_| println!("agent restarted")),
         },
         Cmd::Hub { action } => match action {
             HubAction::Enable { port, bind } => hub::enable(port, &bind),

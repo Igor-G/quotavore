@@ -199,7 +199,6 @@ pub fn restart() -> Result<()> {
         let _ = run("schtasks", &["/End", "/TN", TASK]);
         ok_or_explain(run("schtasks", &["/Run", "/TN", TASK])?, "schtasks /Run")?;
     }
-    println!("agent restarted");
     Ok(())
 }
 

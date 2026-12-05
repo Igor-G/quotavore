@@ -46,6 +46,13 @@ pub fn spawn(cfg: &Value, local: String) {
     });
 }
 
+/// What the app shows about the relay: live (WebSocket open) or checking on a timer, the last
+/// error, and when it last collected.
+fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
+    tokenhog_core::connect::write_status(&tokenhog_core::connect::hub_status_path(),
+        &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "at": now() }));
+}
+
 fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: String) -> Result<()> {
     let mut conn = db::open(&paths::db_path())?;
     let mut ws: Option<Socket> = None;
@@ -58,6 +65,9 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     // the invite: tell the relay its key (once), then answer requests when the relay says some wait
     let (mut invite_set, mut next_invite) = (invite.is_none(), Instant::now());
     let mut next_answer = Instant::now();
+    let shared = tokenhog_core::connect::invite(&crate::config());
+    let mut collected: Option<i64> = None;
+    report(false, None, None);
     loop {
         if let Some(inv) = invite.as_ref().filter(|_| !invite_set && Instant::now() >= next_invite) {
             match owner.set_enroll(&tokenhog_core::enroll::enroll_key(&inv.secret)) {
@@ -70,6 +80,9 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
         }
         if let Some(inv) = invite.as_ref().filter(|_| invite_set && Instant::now() >= next_answer) {
             next_answer = Instant::now() + POLL;
+            if let Some(i) = &shared {
+                tokenhog_core::connect::tidy_zip(i);
+            }
             if let Err(e) = crate::invite::answer(&conn, &owner, inv, &local) {
                 eprintln!("tokenhog relay: answering join requests: {e:#}");
                 next_answer = Instant::now() + Duration::from_secs(60);
@@ -99,6 +112,7 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
             match Socket::connect(&owner) {
                 Ok(s) => {
                     ws = Some(s);
+                    report(true, None, collected);
                     ws_wait = Duration::from_secs(30);
                     next_collect = Instant::now();
                     last_ping = Instant::now();
@@ -107,6 +121,7 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
                     // the relay is down or blocks WebSockets: check on a timer meanwhile
                     let msg = format!("{e:#}");
                     if last_err.as_deref() != Some(&msg) {
+                        report(false, Some(&msg), collected);
                         eprintln!("tokenhog relay: no live connection ({msg}); checking every 15 minutes");
                         last_err = Some(msg);
                     }
@@ -135,6 +150,7 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
                 }
                 Err(e) => {
                     eprintln!("tokenhog relay: connection closed ({e:#}); reconnecting");
+                    report(false, None, collected);
                     ws = None;
                     next_ws = Instant::now() + Duration::from_secs(5);
                 }
@@ -144,9 +160,15 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
         if Instant::now() >= next_collect {
             next_collect = Instant::now() + POLL;
             match collect(&mut conn, &owner) {
-                Ok(0) => {}
-                Ok(n) => eprintln!("tokenhog relay: imported {n} rows"),
+                Ok(n) => {
+                    collected = Some(now());
+                    report(ws.is_some(), None, collected);
+                    if n > 0 {
+                        eprintln!("tokenhog relay: imported {n} rows");
+                    }
+                }
                 Err(e) => {
+                    report(ws.is_some(), Some(&format!("{e:#}")), collected);
                     eprintln!("tokenhog relay: collecting failed ({e:#}); trying again in a minute");
                     next_collect = Instant::now() + Duration::from_secs(60);
                 }
@@ -402,40 +424,37 @@ impl Socket {
 // ---- commands ----------------------------------------------------------------------------------
 
 pub fn enable(url: Option<String>) -> Result<()> {
-    let mut cfg = crate::config();
-    if let Some(o) = Owner::from_config(&cfg) {
-        println!("already sending through {} (box {}…). `tokenhog relay disable` first to change it.", o.url, &o.box_id[..8]);
-        return Ok(());
+    if let Some(o) = Owner::from_config(&crate::config()) {
+        if url.as_deref().is_some_and(|u| relay::clean_url(u).as_deref() != Some(o.url.as_str())) {
+            println!("already using {} (box {}…). `tokenhog relay disable` first to change it.", o.url, &o.box_id[..8]);
+            return Ok(());
+        }
     }
-    let url = url.unwrap_or_else(|| relay::DEFAULT_URL.to_owned());
-    let owner = Owner::create(&url).with_context(|| format!("could not create a box on {url}"))?;
-    cfg["relay"] = owner.to_config();
-    crate::save_config(&cfg)?;
-    println!("relay on: {} (box {}…).", owner.url, &owner.box_id[..8]);
-    println!("Paired machines learn about it the next time they send, and send through it first from then on.");
-    println!("New pairing codes work across the internet: they get a number in front, like 42-K7QM-4TZP.");
-    restart_agent()
+    let e = tokenhog_core::connect::enable(url.as_deref())?;
+    println!("relay on: {} (box {}…).", e.owner.url, &e.owner.box_id[..8]);
+    println!("Paired machines send through it from their next send. New pairing codes work across the internet (42-K7QM-4TZP).");
+    crate::invite::explain(e.invite.as_ref(), e.zip.as_deref());
+    agent_note(e.restarted);
+    Ok(())
 }
 
 pub fn disable() -> Result<()> {
-    let mut cfg = crate::config();
-    let Some(owner) = Owner::from_config(&cfg) else {
+    if Owner::from_config(&crate::config()).is_none() {
         println!("no relay configured.");
         return Ok(());
-    };
-    if let Err(e) = owner.delete() {
-        eprintln!("the relay didn't delete the box ({e:#}); it expires on its own after 90 days unused.");
     }
-    // the invite lived in the box: it goes with it
-    cfg.as_object_mut().map(|m| {
-        m.remove("relay");
-        m.remove("invite");
-    });
-    crate::save_config(&cfg)?;
-    let conn = db::open(&paths::db_path())?;
-    conn.execute("UPDATE machines SET relay_box = NULL", [])?;
-    println!("relay off. Machines send directly again (when they can reach this one).");
-    restart_agent()
+    let restarted = tokenhog_core::connect::disable()?;
+    println!("relay off, and the invite with it. Machines send directly again (when they can reach this one).");
+    agent_note(restarted);
+    Ok(())
+}
+
+pub(crate) fn agent_note(restarted: bool) {
+    if restarted {
+        println!("agent restarted");
+    } else {
+        println!("start the agent to use it: tokenhog agent install (or run `tokenhog agent` in a terminal)");
+    }
 }
 
 pub fn status() -> Result<()> {
@@ -465,11 +484,6 @@ pub fn status() -> Result<()> {
 }
 
 pub(crate) fn restart_agent() -> Result<()> {
-    if tokenhog_core::service::installed() {
-        tokenhog_core::service::restart()?;
-        println!("agent restarted");
-    } else {
-        println!("start the agent to use it: tokenhog agent install (or run `tokenhog agent` in a terminal)");
-    }
+    agent_note(tokenhog_core::connect::restart_agent()?);
     Ok(())
 }

@@ -20,6 +20,7 @@ const ORIGINS = [
 // tab: now | limit | fixes, or a page under Settings: settings | machines | advanced
 const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
+  relay: null, relayBusy: false, relayConfirm: null, lastJoin: null,
   pair: { mode: "lan", name: "", host: "", custom: false, customHost: "", target: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null, busy: false, log: [], result: null, error: null } };
 
 // ---- formatting -------------------------------------------------------------------
@@ -512,6 +513,20 @@ function prefValue(p) {
   return String(p.value);
 }
 
+// One line for the Machines row: where this Mac's usage goes, or who reports here, and the relay.
+function machinesLine(s, n) {
+  const R = state.relay;
+  if (R && R.sends) {
+    const L = R.sends.last || {};
+    return L.error ? `Sends to ${esc(R.sends.hub || "the main machine")} · ⚠ not getting through` : `Sends to ${esc(R.sends.hub || "the main machine")}${L.sent_at ? " · " + ago(s.now - L.sent_at) : ""}`;
+  }
+  const base = n > 1 ? `${n} machines report here` : s.hub_port || (R && R.relay) ? "Only this Mac so far · ready for others" : "Only this Mac · add another to see its usage here";
+  if (!R || !R.relay) return base;
+  const inv = R.invite;
+  if (inv && inv.on_account === false) return base + " · ⚠ one step left: the invite";
+  return base + (R.relay.live && R.relay.live.live ? " · relay on" : " · relay on (checking)");
+}
+
 // Settings: the two switches people look for, then pages for the rest.
 function renderSettingsHome(s) {
   const n = s.machines.length;
@@ -521,7 +536,7 @@ function renderSettingsHome(s) {
   const go = (label, help, sub) => `<button class="nav-row" data-sub="${sub}"><span class="txt">${label}<small>${help}</small></span><span class="chev">›</span></button>`;
   return `<div class="list">${sw("Warn me before a limit runs out", "A notification, and a line in Claude Code's status bar saying what is using it", s.alerts_on, "data-alerts")}
       ${sw("Apply safe changes by itself", "Only changes that affect cost and nothing else. Each is measured, and undone by itself if it saves nothing.", s.auto_apply, "data-auto")}</div>
-    <div class="list">${go("Machines", n > 1 ? `${n} machines report here` : s.hub_port ? "Only this Mac so far · ready for others" : "Only this Mac · add another to see its usage here", "machines")}
+    <div class="list">${go("Machines", machinesLine(s, n), "machines")}
       ${go("Advanced", `Thresholds, tips and measuring${hidden.length ? ` · ${hidden.length} hidden suggestion${hidden.length > 1 ? "s" : ""}` : ""}`, "advanced")}</div>
     <div class="foot"><span id="updated"></span><button class="link" data-refresh>Refresh</button><button class="link" data-quit>Quit Tokenhog</button></div>`;
 }
@@ -643,7 +658,10 @@ const TUNNELS = [
 ];
 function renderPublic(d) {
   const P = state.pair;
-  if (!d) return `<p class="note">Checking…</p>`;
+  // the relay is the easy way: codes work anywhere, and machines on your account join by themselves
+  if (state.relay && state.relay.relay) return `<p class="note">The relay is on, so codes from Same network work anywhere (they get a number in front, like 42-K7QM-4TZP), and machines signed in to your Claude account join by themselves.</p>`;
+  const easy = `<p class="note">Easiest: turn on <b>Connect my machines anywhere</b> at the top. Or open a public address for this Mac yourself:</p>`;
+  if (!d) return easy + `<p class="note">Checking…</p>`;
   const e = d.expose, st = d.expose_status;
   if (e && st && st.state === "up" && st.url) {
     let h = `<p class="note"><span class="status good">● Public</span> ${esc(st.url)} <span class="sep">·</span> via ${esc(e.tool === "url" ? "your address" : e.tool)}
@@ -667,22 +685,118 @@ function renderPublic(d) {
       ${down ? `<div class="acts"><button class="btn" data-expose="${esc(e.tool === "url" ? e.url : e.tool)}">Retry</button></div>` : ""}`;
   }
   const have = Object.fromEntries((d.tools || []).map((t) => [t.name, t.found]));
-  return `<p class="note">Put this Mac's hub on the internet through a tunnel tool, so machines anywhere can send their usage. Only sealed data passes through it.</p>` +
+  return easy + `<p class="note">Put this Mac's hub on the internet through a tunnel tool, so machines anywhere can send their usage. Only sealed data passes through it.</p>` +
     TUNNELS.map(([t, why]) => `<div class="tunnel-opt"><div><b>${t}</b>${have[t] ? ` <span class="status good">installed</span>` : ""}<small>${esc(why)}</small></div>
       ${have[t] ? `<button class="btn ${t === "ngrok" ? "primary" : ""}" data-expose="${t}">Use</button>` : `<span class="muted">not installed</span>`}</div>`).join("") +
     `<label class="field"><span>Or your own address</span><input id="pub-url" placeholder="https://hub.example.com" value="${esc(P.ownUrl || "")}" spellcheck="false" autocapitalize="off"></label>
      <div class="acts"><button class="btn" data-expose="__own">Use this address</button></div>`;
 }
 
+// The relay: machines anywhere send here, and machines on the user's Claude account join by
+// themselves with the invite (uploaded to claude.ai once).
+function relayLiveLine(r, now) {
+  const L = r.live || {};
+  const host = esc(String(r.url).replace(/^https?:\/\//, ""));
+  const got = L.collected_at ? ` · collected ${ago(now - L.collected_at)}` : "";
+  if (L.error) return `<span class="status warn">● Can't reach the relay</span> ${host}<br>${esc(L.error)}`;
+  if (L.live) return `<span class="status good">● Live</span> ${host}${got}`;
+  return `<span class="status dim">● Connecting…</span> ${host}${got}`;
+}
+
+function renderRelay(s) {
+  const R = state.relay;
+  if (!R) return `<h3>Over the internet</h3><div class="list"><div class="empty">Checking…</div></div>`;
+  const on = !!R.relay;
+  let h = `<h3>Over the internet</h3><div class="list"><div class="toggle"><div class="txt">Connect my machines anywhere<small>${on
+    ? relayLiveLine(R.relay, s.now)
+    : "Off: only machines on this network (or a tunnel) can send here. On: machines signed in to your Claude account join by themselves, on any network, through the Tokenhog relay. It only passes sealed data it can't read."}</small></div>
+    <button class="switch" role="switch" aria-checked="${on}" data-relay ${state.relayBusy ? "disabled" : ""} aria-label="Connect my machines anywhere"></button></div>`;
+  if (on && R.invite) {
+    const inv = R.invite;
+    if (inv.on_account === true) {
+      h += `<div class="check"><span class="mark status good">✓</span><div><div>The invite is on your claude.ai account</div>
+        <div class="cdetail">Any machine signed in to it joins by itself once Tokenhog is installed there. Key ${esc(inv.fingerprint)}.</div></div></div>`;
+    } else {
+      h += `<div class="check"><span class="mark status warn">!</span><div><div>One step, once: add the invite to your claude.ai account</div>
+        <div class="cdetail">1. <button class="link" data-invitefile>Show the file</button> (tokenhog-invite.zip in Downloads)<br>
+        2. <button class="link" data-openclaude>Open claude.ai</button>, go to Skills (Customize › Skills, or Settings › Capabilities) and choose Upload a skill.<br>
+        ${inv.on_account === false ? "This Mac ticks this off when the skill arrives, and deletes the file." : "Claude Code isn't signed in to claude.ai on this Mac, so it can't tell when that's done."}
+        Keep the file to yourself: anyone with it could add a machine here.</div></div></div>`;
+    }
+    if (!inv.account) {
+      h += `<div class="check"><span class="mark status warn">!</span><div><div>Claude Code isn't signed in to claude.ai on this Mac</div>
+        <div class="cdetail">Other machines can't tell the invite is theirs, so they won't join by themselves. Sign in to Claude Code here, then make a new invite.</div></div></div>`;
+    }
+    h += `<div class="check"><span class="mark status dim">·</span><div><div>On machines without Tokenhog</div>
+      <div class="cdetail">Add the Tokenhog plugin on claude.ai too (Plugins › Add marketplace), and Claude Code there offers to install it.</div>
+      <div class="cmd"><code>Igor-G/tokenhog</code><button class="btn" data-copy="Igor-G/tokenhog">Copy</button></div></div></div>`;
+    const confirm = state.relayConfirm === "invitenew";
+    h += `<div class="acts pad">${confirm
+      ? `<span class="note">The current invite stops working; you upload the new one.</span> <button class="btn" data-invitenew>Make a new invite</button> <button class="link" data-relaycancel>Cancel</button>`
+      : `<button class="link quiet" data-invitenew>New invite…</button>`}</div>`;
+  }
+  h += `</div>`;
+  const joins = (R.joins || []).slice(0, 5);
+  if (on && joins.length) {
+    const what = { joined: ["✓", "good", "joined by itself"], busy: ["!", "warn", "turned away: more than 5 joined today"], unreadable: ["·", "dim", "ignored: an old invite"] };
+    h += `<h3>Joined with the invite</h3><div class="list">` + joins.map((j) => {
+      const [m, cls, txt] = what[j.outcome] || ["·", "dim", j.outcome];
+      return `<div class="item"><span class="mark status ${cls}">${m}</span><span class="title">${esc(j.name || "unknown machine")}</span><span class="right" style="grid-row:span 2"><small>${ago(s.now - j.at)}</small></span><span class="meta">${esc(txt)}</span></div>`;
+    }).join("") + `</div>`;
+  }
+  return h;
+}
+
+// This Mac sends its usage to a main machine: where, how, and whether it's getting through.
+function renderSends(s) {
+  const R = state.relay;
+  if (!R) return "";
+  if (R.sends) {
+    const S = R.sends, L = S.last || {};
+    const how = S.relay ? "through the relay" : "directly";
+    const joined = S.joined === "invite" ? `joined by itself${S.joined_at ? " " + ago(s.now - S.joined_at) : ""}` : "paired with a code";
+    const state_ = L.error
+      ? `<span class="status warn">● Not getting through</span> ${esc(L.error)}${S.waiting ? ` · ${S.waiting} waiting` : ""}`
+      : L.sent_at ? `<span class="status good">● Sending</span> last ${ago(s.now - L.sent_at)}${S.waiting ? ` · ${S.waiting} waiting to be collected` : ""}`
+      : `<span class="status dim">● Nothing sent yet</span>`;
+    const confirm = state.relayConfirm === "leave";
+    return `<h3>This Mac's usage goes to</h3><div class="list"><div class="item"><span class="dot ${L.error ? "" : "busy"}"></span>
+      <span class="title">${esc(S.hub || "the main machine")}</span>
+      <span class="right" style="grid-row:span 2">${confirm ? `<button class="btn" data-leave>Leave</button> <button class="link" data-relaycancel>Cancel</button>` : `<button class="link quiet" data-leave>Leave…</button>`}</span>
+      <span class="meta">${how} · ${esc(joined)}</span></div>
+      <div class="check"><span class="mark"></span><div class="cdetail">${state_}${confirm ? "<br>This Mac keeps its usage to itself from now on, and won't join by itself again." : ""}</div></div></div>`;
+  }
+  if (R.found && R.auto_join) {
+    return `<h3>This Mac's usage goes to</h3><div class="list"><div class="item"><span class="dot active"></span><span class="title">${esc(R.found.hub)}</span>
+      <span class="meta">Joining by itself with the invite on your Claude account…</span></div></div>`;
+  }
+  if (R.found && !R.auto_join) {
+    return `<h3>This Mac's usage goes to</h3><div class="list"><div class="item"><span class="dot"></span><span class="title">Nowhere: you left ${esc(R.found.hub)}</span>
+      <span class="right" style="grid-row:span 2"><button class="btn" data-autojoin>Join again</button></span>
+      <span class="meta">The invite on your Claude account is still there.</span></div></div>`;
+  }
+  return "";
+}
+
 const OS = { macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" };
+function viaTag(m) {
+  const v = state.relay && state.relay.machines && state.relay.machines[m.name];
+  if (!v || m.this) return "";
+  return (v.relay ? " · via relay" : "") + (v.invite ? " · joined by itself" : "");
+}
+
 function renderMachines(s) {
   const d = state.doctor;
   const isHub = !!s.hub_port;
-  let h = `<div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
+  const R = state.relay;
+  const member = !!(R && (R.sends || R.found));
+  let h = member ? renderSends(s) : "";
+  if (!member) h += renderRelay(s);
+  h += `<h3>On this network</h3><div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
   h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
       <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2"></span>
-      <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}</span></div>`).join("") + `</div>`;
+      <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span></div>`).join("") + `</div>`;
   if (d && d.tunnels.length) {
     h += `<h3>SSH tunnels</h3><div class="list">` + d.tunnels.map((t) => `<div class="item"><span class="dot ${t.state === "up" ? "busy" : t.state === "connecting" ? "active" : ""}"></span>
       <span class="title">${esc(t.ssh)}</span><span class="right" style="grid-row:span 2"><button class="btn" data-untunnel="${esc(t.ssh)}">Remove</button></span>
@@ -736,6 +850,7 @@ async function load(fresh = false) {
     $("#panel").innerHTML = `<div class="empty">Couldn't read the database: ${esc(e)}</div>`;
   }
   if (state.tab === "machines" && (fresh || Date.now() - state.doctorAt > 15000)) loadDoctor();
+  if (state.tab === "machines" || state.tab === "settings") loadRelay();
   const P = state.pair;
   if ((P.code || P.short) && !P.joined && state.snap) {
     const added = state.snap.machines.find((m) => !m.this && !P.known.includes(m.name));
@@ -747,6 +862,17 @@ async function load(fresh = false) {
   } catch (e) {
     state.recs = { days: 7, total_usd: 0, recs: [], applied: [], usd_per_pt: null };
   }
+}
+
+async function loadRelay() {
+  try {
+    state.relay = await invoke("relay_status");
+    // a machine that just joined by itself: say so
+    const j = (state.relay.joins || []).find((x) => x.outcome === "joined");
+    if (j && state.lastJoin != null && j.at > state.lastJoin) toast(`${j.name} joined by itself`);
+    if (j) state.lastJoin = Math.max(state.lastJoin || 0, j.at); else if (state.lastJoin == null) state.lastJoin = 0;
+    render();
+  } catch (e) { /* the page shows "Checking…" */ }
 }
 
 async function loadDoctor() {
@@ -797,13 +923,39 @@ document.addEventListener("click", async (e) => {
   if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
   const d = t.dataset;
   if (d.tab) { state.tab = d.tab; state.confirm = null; $("#panel").scrollTop = 0; render(); return; }
-  if (d.sub) { state.tab = d.sub; $("#panel").scrollTop = 0; if (d.sub === "machines") { render(); loadDoctor(); } else loadPrefs(); return; }
+  if (d.sub) { state.tab = d.sub; $("#panel").scrollTop = 0; if (d.sub === "machines") { render(); loadDoctor(); loadRelay(); } else loadPrefs(); return; }
   if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
   if ("refresh" in d) { await load(true); toast("Up to date"); return; }
   if (d.pmode) { state.pair.mode = d.pmode; state.pair.error = null; render(); return; }
   if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
+  if ("relaycancel" in d) { state.relayConfirm = null; render(); return; }
+  if ("relay" in d) {
+    const on = !(state.relay && state.relay.relay);
+    state.relayBusy = true; render();
+    try {
+      state.relay = await invoke("relay_set", { on });
+      toast(on ? (state.relay.invite && state.relay.invite.on_account !== true ? "Relay on. One step left: add the invite to claude.ai." : "Relay on: your machines join by themselves.") : "Relay off. Machines send directly again when they can reach this Mac.");
+    } catch (e) { toast(String(e)); }
+    state.relayBusy = false; render();
+    return;
+  }
+  if ("invitefile" in d) { try { state.relay = await invoke("invite_file"); render(); } catch (e) { toast(String(e)); } return; }
+  if ("openclaude" in d) { invoke("open_claude_ai"); return; }
+  if ("invitenew" in d) {
+    if (state.relayConfirm !== "invitenew") { state.relayConfirm = "invitenew"; render(); return; }
+    state.relayConfirm = null;
+    return act(async () => { state.relay = await invoke("invite_new"); toast("New invite in Downloads: upload it on claude.ai, replacing the old one."); });
+  }
+  if ("leave" in d) {
+    if (state.relayConfirm !== "leave") { state.relayConfirm = "leave"; render(); return; }
+    state.relayConfirm = null;
+    return act(async () => { state.relay = await invoke("leave_hub"); toast("This Mac keeps its usage to itself now."); });
+  }
+  if ("autojoin" in d) {
+    return act(async () => { state.relay = await invoke("auto_join_again"); toast("This Mac joins by itself again in a moment."); });
+  }
   if ("hub" in d) {
     return act(async () => {
       const on = !(state.snap && state.snap.hub_port);
@@ -984,7 +1136,7 @@ $("#back").addEventListener("click", () => {
 });
 $("#settings").addEventListener("click", () => {
   if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
-  state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs();
+  state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs(); loadRelay();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") invoke("hide");

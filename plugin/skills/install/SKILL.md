@@ -80,8 +80,8 @@ If `tokenhog` isn't found by name, `~/.local/bin` isn't on PATH yet: a new termi
 it, or use the full path. On macOS, the menu bar app shows the usage. Elsewhere, `tokenhog report`
 and `tokenhog advise`.
 
-If the user said yes to joining with the invite, run `~/.local/bin/tokenhog join invite`. Tell them
-the main machine it joined (the name and key it prints), and that if it isn't theirs,
-`tokenhog leave` stops it. Without that yes, don't run it: the next Claude Code session offers it.
-Otherwise, if the user has another machine with Tokenhog that should collect this one's usage, the
+If the session start said this Claude account has a Tokenhog invite, Tokenhog joins the main machine
+by itself. To have it done now rather than in a few minutes, run `~/.local/bin/tokenhog join invite`.
+Tell the user the main machine it joined (the name and key it prints), and that if it isn't
+theirs, `tokenhog leave` stops it. Otherwise, if the user has another machine with Tokenhog that should collect this one's usage, the
 `join` skill pairs them.

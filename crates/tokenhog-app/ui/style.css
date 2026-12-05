@@ -340,3 +340,4 @@ html.vibrant .av .dot { box-shadow: none; }
 ul.guards { display: flex; flex-wrap: wrap; gap: 4px 10px; list-style: none; padding: 0 !important; margin: 6px 0 0; font-size: 11.5px; color: var(--text-3); }
 .guards li.warn { color: var(--text); font-weight: 600; }
 .guards li.warn::before { content: "! "; }
+.cdetail .link { padding: 0; margin: 0; font-size: inherit; color: var(--accent); }

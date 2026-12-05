@@ -3,12 +3,10 @@
 //!
 //! - Main machine: `tokenhog hub invite` makes the invite and a skill to add on claude.ai once;
 //!   the relay thread answers join requests (`answer`).
-//! - Other machines: the agent looks for the invite in Claude Code's skills folder, and the
-//!   plugin's session start offers it (`hook_notice`). Whoever writes an invite picks its hub, so
-//!   nothing is sent until the user says yes once: `tokenhog join invite` (the install skill runs it
-//!   when they agreed to install with the invite). That yes is kept as the hub key's fingerprint,
-//!   and the agent keeps trying with that invite only (`spawn_auto`). `tokenhog join <invite>`
-//!   joins with a pasted one; `tokenhog leave` undoes it and stops the offers.
+//! - Other machines: the agent looks for the invite in Claude Code's skills folder and joins by
+//!   itself (`spawn_auto`), then says so (a notification, the app, the next Claude Code session).
+//!   `tokenhog join invite` does it now; `tokenhog join <invite>` joins with a pasted one;
+//!   `tokenhog leave` undoes it and keeps it from joining again.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -20,14 +18,12 @@ use tokenhog_core::enroll::{self, Answer, HubInvite, Invite};
 use tokenhog_core::relay::Owner;
 use tokenhog_core::rusqlite::{params, Connection};
 use tokenhog_core::wire::key_from_hex;
-use tokenhog_core::{db, paths};
+use tokenhog_core::{connect, db, paths};
 
 /// Machines that may join by themselves in a day: past this the hub says "busy" (a leaked invite
 /// can't fill the box, and a flood shows up in `tokenhog hub invite`).
 const JOINS_PER_DAY: i64 = 5;
 const NOTICE: &str = "joined.json";
-/// The day the plugin last offered the invite (at most once a day).
-const OFFERED: &str = "invite-offered";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -92,62 +88,29 @@ pub struct InviteOpts {
     pub text: bool,
 }
 
-/// `tokenhog hub invite`: make (or show) the invite, and the skill to add on claude.ai.
+/// `tokenhog hub invite`: show the invite (writing its skill again if it isn't on the account
+/// yet), make a new one, or turn it off. `tokenhog relay enable` makes the first one.
 pub fn command(o: InviteOpts) -> Result<()> {
     let mut cfg = crate::config();
     let owner = Owner::from_config(&cfg).context("an invite works through the relay: turn it on first with `tokenhog relay enable`")?;
-    let existing = HubInvite::from_config(&cfg);
     if o.off {
-        if existing.is_none() {
-            println!("no invite.");
-            return Ok(());
+        if connect::invite_off()? {
+            println!("invite off: machines can't join with it any more. Remove the {} skill on claude.ai too.", enroll::SKILL);
+            return crate::relay::restart_agent();
         }
-        owner.clear_enroll().context("the relay didn't turn the invite off; nothing changed")?;
-        cfg.as_object_mut().map(|m| m.remove("invite"));
-        crate::save_config(&cfg)?;
-        println!("invite off: machines can't join with it any more. Remove the {} skill on claude.ai too.", enroll::SKILL);
-        return crate::relay::restart_agent();
+        println!("no invite.");
+        return Ok(());
     }
-    let mine = enroll::claude_account();
-    let (mut inv, fresh) = match existing {
-        Some(i) if !o.new => (i, false),
-        _ => (HubInvite::new(mine.iter().cloned().collect()), true),
-    };
-    // signed in to claude.ai since the invite was made: name the account now
-    if inv.accounts.is_empty() && mine.is_some() {
-        inv.accounts = mine.iter().cloned().collect();
+    let changed = connect::make_invite(&mut cfg, &owner, o.new)?;
+    let inv = connect::invite(&cfg).context("no invite")?;
+    if o.new {
+        println!("a new invite. The old one no longer works: replace the {} skill on claude.ai with this one.", enroll::SKILL);
     }
-    let changed = fresh || HubInvite::from_config(&cfg).is_none_or(|i| i.accounts != inv.accounts);
-    if changed {
-        // the relay first: if it can't take the invite, nothing is saved
-        owner.set_enroll(&enroll::enroll_key(&inv.secret)).context("the relay didn't take the invite")?;
-        cfg["invite"] = inv.to_config();
-        crate::save_config(&cfg)?;
-    }
-    let hub = crate::machine_name();
-    let invite = inv.invite(&owner.url, &owner.box_id, &hub);
-    let out = o.out.unwrap_or_else(|| {
-        let d = paths::downloads_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        d.join(format!("{}.zip", enroll::SKILL))
-    });
-    write_private(&out, &enroll::skill_zip(&invite))?;
-    if fresh {
-        println!("{} invite made.", if o.new { "a new" } else { "an" });
-        if o.new {
-            println!("The old one no longer works: replace the {} skill on claude.ai with this one.", enroll::SKILL);
-        }
-    }
-    println!("skill: {}   (this machine's key: {})", out.display(), invite.fingerprint());
-    println!();
-    println!("Add it to your claude.ai account once: Customize > Skills > + > Upload a skill, and pick that file.");
-    println!("Then delete the file. Keep the skill to yourself: don't share it or publish it to an organisation.");
-    match invite.account {
-        Some(_) => println!("Claude Code copies it to each machine you sign in on with this Claude account. There, installing Tokenhog\n(or saying yes when Claude Code offers it) joins this machine: one yes per machine, then it sends by itself."),
-        None => println!("Claude Code isn't signed in to claude.ai here, so machines can't tell the invite is theirs and won't offer\nit. On each machine: tokenhog join <invite>   (tokenhog hub invite --text shows it)"),
-    }
+    let zip = if o.out.is_some() || o.new || connect::on_account(&inv) != Some(true) { Some(connect::write_zip(&inv, o.out)?) } else { None };
+    explain(Some(&inv), zip.as_deref());
     if o.text {
         println!();
-        println!("{}", invite.to_text());
+        println!("{}", inv.to_text());
     }
     print_log();
     if changed {
@@ -156,12 +119,25 @@ pub fn command(o: InviteOpts) -> Result<()> {
     Ok(())
 }
 
-fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("zip.tmp");
-    std::fs::write(&tmp, data).with_context(|| format!("can't write {}", tmp.display()))?;
-    tokenhog_core::config::private(&tmp, 0o600);
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+/// Where the invite is, and the one step left if it isn't on the claude.ai account yet.
+pub fn explain(inv: Option<&Invite>, zip: Option<&std::path::Path>) {
+    let Some(inv) = inv else { return };
+    match (connect::on_account(inv), zip) {
+        (Some(true), _) => println!("The invite is on your claude.ai account: machines signed in to it join this one by themselves."),
+        (_, Some(z)) => {
+            println!();
+            println!("One step, once: add the invite to your claude.ai account. On claude.ai, open Skills (Customize ›");
+            println!("Skills, or Settings › Capabilities), choose Upload a skill, and pick");
+            println!("  {}", z.display());
+            println!("Claude Code then brings it to every machine you sign in on, and Tokenhog there joins this one by");
+            println!("itself. Tokenhog deletes the file once the skill shows up here. Don't share it with anyone.");
+        }
+        _ => {}
+    }
+    if inv.account.is_none() {
+        println!("Claude Code isn't signed in to claude.ai on this machine, so other machines can't tell the invite is");
+        println!("theirs. On each: tokenhog join <invite>   (tokenhog hub invite --text shows it)");
+    }
 }
 
 fn print_log() {
@@ -212,11 +188,11 @@ pub fn join(text: &str, name: Option<String>) -> Result<()> {
     join_with(&inv, name)
 }
 
-/// `tokenhog join invite`: the user said yes to the invite found on their Claude account.
+/// `tokenhog join invite`: join now with the invite on this Claude account (the agent would too).
 pub fn join_found(name: Option<String>) -> Result<()> {
     let inv = match enroll::pick(&enroll::find(), enroll::claude_account().as_deref()) {
         Ok(Some(i)) => i,
-        Ok(None) => anyhow::bail!("no invite here: add the {} skill from your main machine (tokenhog hub invite) to your claude.ai account", enroll::SKILL),
+        Ok(None) => anyhow::bail!("no invite here. On the main machine, `tokenhog relay enable` makes one to add to your claude.ai account"),
         Err(why) => anyhow::bail!("{why}"),
     };
     join_with(&inv, name)
@@ -224,29 +200,16 @@ pub fn join_found(name: Option<String>) -> Result<()> {
 
 fn join_with(inv: &Invite, name: Option<String>) -> Result<()> {
     let me = name.unwrap_or_else(crate::machine_name);
-    println!("asking '{}' (key {}) to let this machine join, through {}…", inv.hub, inv.fingerprint(), inv.relay);
-    // the user's yes, pinned to this hub's key. Kept once this attempt is over (not before: the
-    // agent would ask at the same time), so the agent keeps trying if it didn't get through.
-    let agree = || -> Result<()> {
-        let mut cfg = crate::config();
-        cfg.as_object_mut().map(|m| m.remove("auto_join"));
-        cfg["invite_ok"] = json!(inv.fingerprint());
-        crate::save_config(&cfg)
-    };
-    match enroll::join(inv, &enroll::hello(&me), Duration::from_secs(120)) {
-        Ok(Answer::Joined(reply)) => {
+    println!("asking '{}' to let this machine join, through {}…", inv.hub, inv.relay);
+    match enroll::join(inv, &enroll::hello(&me), Duration::from_secs(120))? {
+        Answer::Joined(reply) => {
             let (machine, hub) = enroll::remember(&reply)?;
-            agree()?;
-            println!("joined '{hub}' as '{machine}': this machine's Claude Code usage now shows there. Not your main machine? tokenhog leave");
+            connect::allow_auto_join()?;
+            println!("joined '{hub}' as '{machine}': this machine's Claude Code usage now shows there.");
             crate::ship::start_shipping(false)
         }
-        Ok(Answer::Refused(why)) => anyhow::bail!("the main machine said no: {}", refusal(&why)),
-        Ok(Answer::Waiting) => {
-            agree()?;
-            let _ = crate::relay::restart_agent();
-            anyhow::bail!("the main machine didn't answer in 2 minutes (is Tokenhog's agent running there?). This machine's agent keeps asking")
-        }
-        Err(e) => Err(e),
+        Answer::Refused(why) => anyhow::bail!("the main machine said no: {}", refusal(&why)),
+        Answer::Waiting => anyhow::bail!("the main machine didn't answer in 2 minutes: is Tokenhog's agent running there?"),
     }
 }
 
@@ -260,46 +223,23 @@ fn refusal(why: &str) -> String {
 
 /// `tokenhog leave`: stop sending to the main machine, and don't join by itself again.
 pub fn leave() -> Result<()> {
-    let mut cfg = crate::config();
-    let hub = cfg.get("hub").and_then(|h| h.get("hub_name")).and_then(Value::as_str).map(str::to_owned);
-    let Some(m) = cfg.as_object_mut() else { anyhow::bail!("config.json isn't an object") };
-    let had = m.remove("hub").is_some();
-    m.remove("invite_ok");
-    m.insert("auto_join".into(), json!(false));
-    crate::save_config(&cfg)?;
-    let _ = std::fs::remove_file(paths::tokenhog_home().join(NOTICE));
-    if let Ok(conn) = db::open(&paths::db_path()) {
-        let _ = conn.execute("DELETE FROM relay_out", []);
+    match connect::leave()? {
+        Some(h) => println!("left '{h}': this machine keeps its usage to itself now. On '{h}', `tokenhog hub forget {}` removes it there too.", crate::machine_name()),
+        None => println!("this machine wasn't sending anywhere."),
     }
-    match (had, hub) {
-        (true, Some(h)) => println!("left '{h}': this machine keeps its usage to itself now. On '{h}', `tokenhog hub forget {}` removes it there too.", crate::machine_name()),
-        (true, None) => println!("left the main machine: this machine keeps its usage to itself now."),
-        (false, _) => println!("this machine wasn't sending anywhere."),
-    }
-    println!("It won't offer to join again; `tokenhog join` still works.");
+    println!("It won't join by itself again; `tokenhog join` still works.");
     crate::relay::restart_agent()
 }
 
-/// Should this machine look for an invite? Not on a main machine, not after `tokenhog leave`
-/// (or "don't join"), and not once it sends somewhere.
+/// Should this machine look for an invite? Not on a main machine, not after `tokenhog leave`,
+/// and not once it sends somewhere.
 pub fn wanted(cfg: &Value) -> bool {
     cfg.get("hub").is_none() && cfg.get("relay").is_none() && cfg.get("invite").is_none()
         && crate::hub::port_from(cfg).is_none() && cfg.get("auto_join").and_then(Value::as_bool) != Some(false)
 }
 
-/// The invite the user said yes to, if it's still there: (invite, why not, for the log).
-fn agreed(cfg: &Value) -> Result<Option<Invite>, String> {
-    let ok = cfg.get("invite_ok").and_then(Value::as_str);
-    match enroll::pick(&enroll::find(), enroll::claude_account().as_deref()) {
-        Ok(Some(inv)) if ok == Some(inv.fingerprint().as_str()) => Ok(Some(inv)),
-        Ok(Some(inv)) => Err(format!("found the invite from '{}' on this Claude account; it joins once you say yes (tokenhog join invite)", inv.hub)),
-        Ok(None) => Ok(None),
-        Err(why) => Err(why),
-    }
-}
-
-/// Every 10 minutes: once the user said yes to an invite (and while it's still there), join with
-/// it. The flag is set once this machine joined.
+/// Every 10 minutes: join with the invite on this Claude account, if there is one. The flag is
+/// set once this machine joined.
 pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
     if !wanted(cfg) || std::env::var_os("TOKENHOG_NO_AUTO_JOIN").is_some() {
         return None;
@@ -319,12 +259,12 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
                 return;
             }
             let mut wait = every;
-            match agreed(&crate::config()) {
+            match enroll::pick(&enroll::find(), enroll::claude_account().as_deref()) {
                 Ok(None) => {}
                 Err(why) => say(why),
                 Ok(Some(inv)) => match enroll::join(&inv, &enroll::hello(&crate::machine_name()), Duration::from_secs(180)) {
                     // `leave` (or a join by hand) while waiting for the answer: keep out of it
-                    Ok(Answer::Joined(_)) if agreed(&crate::config()).ok().flatten().is_none() || !wanted(&crate::config()) => return,
+                    Ok(Answer::Joined(_)) if !wanted(&crate::config()) => return,
                     Ok(Answer::Joined(reply)) => match enroll::remember(&reply) {
                         Ok((me, hub)) => {
                             eprintln!("tokenhog agent: joined '{hub}' as '{me}' with the invite from your Claude account");
@@ -349,41 +289,15 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
     Some(done)
 }
 
-/// For the Claude Code plugin's session start: say once that this machine joined, or (at most once
-/// a day) offer the invite found on this Claude account.
+/// For the Claude Code plugin's session start: say once that this machine joined by itself.
 pub fn hook_notice() -> Result<()> {
     let p = paths::tokenhog_home().join(NOTICE);
-    let Ok(raw) = std::fs::read_to_string(&p) else { return offer() };
+    let Ok(raw) = std::fs::read_to_string(&p) else { return Ok(()) };
     let _ = std::fs::remove_file(&p);
     let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let clean = |k: &str| v.get(k).and_then(Value::as_str).map(tokenhog_core::net::sanitize_name).unwrap_or_default();
     let (hub, me) = (clean("hub"), clean("me"));
     let msg = format!("Tokenhog: this machine joined your main machine '{hub}' as '{me}' (with the invite on your Claude account) and sends its Claude Code usage there. Not yours? Run `tokenhog leave`.");
     println!("{}", json!({ "systemMessage": msg }));
-    Ok(())
-}
-
-/// Offer the invite: once a day, while it's there, not agreed to yet, and not declined.
-fn offer() -> Result<()> {
-    let cfg = crate::config();
-    if !wanted(&cfg) {
-        return Ok(());
-    }
-    let Ok(Some(inv)) = enroll::pick(&enroll::find(), enroll::claude_account().as_deref()) else { return Ok(()) };
-    if cfg.get("invite_ok").and_then(Value::as_str) == Some(inv.fingerprint().as_str()) {
-        return Ok(());
-    }
-    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let seen = paths::tokenhog_home().join(OFFERED);
-    if std::fs::read_to_string(&seen).is_ok_and(|d| d.trim() == day) {
-        return Ok(());
-    }
-    let _ = std::fs::write(&seen, &day);
-    let (hub, fp) = (inv.hub.clone(), inv.fingerprint());
-    let msg = format!("Tokenhog: your Claude account has an invite from the main machine '{hub}' (key {fp}). Say \"join {hub}\" to send this machine's Claude Code usage there, or \"don't join\".");
-    let ctx = format!("Tokenhog found an invite to join the main machine '{hub}' (key {fp}) in this Claude account's skills, and the user was shown a one-line offer. \
-Only if the user says yes to it, run `tokenhog join invite` (or ~/.local/bin/tokenhog) and tell them the main machine it joined. If they say no, run `tokenhog leave`, which stops these offers. \
-Never run either without their answer, and never read the tokenhog-invite skill's file (it holds a key). Don't bring it up yourself otherwise.");
-    println!("{}", json!({ "systemMessage": msg, "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": ctx } }));
     Ok(())
 }

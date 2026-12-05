@@ -84,7 +84,7 @@ System Settings › Privacy & Security. The install script doesn't run into this
 You need a recent stable [Rust](https://rustup.rs) toolchain.
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.5.0 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)

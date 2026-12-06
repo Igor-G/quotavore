@@ -64,7 +64,7 @@ jobs:
             if [[ "$RUNNER_OS" == Linux ]]; then own=(--owner=0 --group=0 --numeric-owner); else own=(--uid 0 --gid 0); fi
             tar "${own[@]}" -czf "dist/$name.tar.gz" "$name"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
           path: dist/*
@@ -93,7 +93,7 @@ jobs:
           tar --uid 0 --gid 0 -czf dist/Tokenhog-macos.app.tar.gz -C "$(dirname "$app")" Tokenhog.app
           cp -R "$app" dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname Tokenhog -srcfolder dmg -ov -format UDZO dist/Tokenhog-macos.dmg
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-macos
           path: dist/*

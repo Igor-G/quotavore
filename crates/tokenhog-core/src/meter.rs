@@ -111,17 +111,20 @@ fn merge_window(cur: &mut Option<Window>, pct: Option<f64>, reset: Option<i64>, 
     if reset <= now_s {
         return;
     }
-    let fresh_local = |w: &Window| !w.remote && now_s * 1000 - w.seen_ms < LOCAL_FRESH_S * 1000;
+    let fresh_local = |w: &Window| !w.remote && now_s.saturating_mul(1000).saturating_sub(w.seen_ms) < LOCAL_FRESH_S * 1000;
     match cur {
         None => *cur = Some(Window { pct, resets_at: reset, seen_ms: now_ms, remote }),
-        Some(w) if (reset - w.resets_at).abs() <= SAME_WINDOW_S => {
+        Some(w) if reset.abs_diff(w.resets_at) <= SAME_WINDOW_S as u64 => {
             if pct > w.pct {
                 w.pct = pct;
-                w.seen_ms = now_ms;
+            }
+            // when this machine last read the window is its own to say: another machine's reading
+            // never makes it look older (that would let the next reading replace the window)
+            if !remote || w.remote {
+                w.seen_ms = w.seen_ms.max(now_ms);
             }
             if !remote {
                 w.remote = false;
-                w.seen_ms = w.seen_ms.max(now_ms);
             }
         }
         // another machine disagrees about which window it is: this machine's own fresh reading
@@ -146,10 +149,18 @@ impl Current {
     }
 
     fn merge_from(&mut self, m: &MeterSample, now_s: i64, remote: bool) {
+        let now_ms = now_s.saturating_mul(1000);
+        // another machine's reading from the future (past a little clock skew) is refused, and one
+        // older than a window's length says nothing about that window
+        if remote && m.ts_ms > now_ms.saturating_add(300_000) {
+            return;
+        }
         // a reading's time is the sender's claim: never later than now
-        let ts = m.ts_ms.min(now_s * 1000);
-        merge_window(&mut self.five, m.five_pct, m.five_reset, now_s, ts, remote);
-        merge_window(&mut self.week, m.week_pct, m.week_reset, now_s, ts, remote);
+        let ts = m.ts_ms.min(now_ms);
+        let fits = |len_s: i64| !remote || ts >= now_ms.saturating_sub(len_s * 1000);
+        let (five, week) = (fits(5 * 3600), fits(7 * 86_400));
+        merge_window(&mut self.five, m.five_pct.filter(|_| five), m.five_reset, now_s, ts, remote);
+        merge_window(&mut self.week, m.week_pct.filter(|_| week), m.week_reset, now_s, ts, remote);
     }
 
     /// Overlay the merged truth onto a sample for display.
@@ -282,6 +293,34 @@ mod tests {
         // and this machine's own next reading replaces it, even with an earlier reset
         c.merge(&MeterSample { ts_ms: later * 1000, ..at(40.0, now + 3600) }, later);
         assert_eq!(c.five.map(|w| (w.pct, w.resets_at, w.remote)), Some((40.0, now + 3600, false)));
+    }
+
+    /// Two readings in one batch: the first, in the same window but dated two hours back, used to
+    /// make this machine's own reading look old; the second then replaced the window.
+    #[test]
+    fn another_machines_old_reading_cant_age_this_ones() {
+        let now = 1_000_000;
+        let at = |pct: f64, reset: i64, ts: i64| MeterSample { ts_ms: ts * 1000, five_pct: Some(pct), five_reset: Some(reset), ..Default::default() };
+        let mut c = Current::default();
+        c.merge(&at(20.0, now + 3600, now), now);
+        c.merge_remote(&at(21.0, now + 3600, now - 2 * 3600), now);
+        c.merge_remote(&at(100.0, now + 5 * 3600, now), now);
+        let w = c.five.unwrap();
+        assert_eq!((w.pct, w.resets_at, w.remote, w.seen_ms), (21.0, now + 3600, false, now * 1000));
+        // a reading older than the window's length, or from the future, changes nothing
+        c.merge_remote(&at(60.0, now + 3600, now - 5 * 3600 - 1), now);
+        c.merge_remote(&at(70.0, now + 3600, now + 3600), now);
+        assert_eq!(c.five.unwrap().pct, 21.0);
+        // a window another machine started is kept fresh by its later readings, never made older
+        let mut c = Current::default();
+        c.merge_remote(&at(10.0, now + 3600, now), now);
+        c.merge_remote(&at(11.0, now + 3600, now - 3600), now);
+        assert_eq!(c.five.map(|w| (w.pct, w.seen_ms, w.remote)), Some((11.0, now * 1000, true)));
+        // ends of the range don't overflow
+        let mut c = Current::default();
+        c.merge_remote(&MeterSample { ts_ms: i64::MIN, ..at(1.0, now + 60, now) }, now);
+        c.merge_remote(&MeterSample { ts_ms: i64::MAX, ..at(1.0, now + 60, now) }, now);
+        assert!(c.five.is_none());
     }
 
     #[test]

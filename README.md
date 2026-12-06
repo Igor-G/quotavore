@@ -6,7 +6,8 @@
 
 Tokenhog tracks what your Claude subscription and Claude Code usage costs, shows how close you are to
 your plan limits, and tells you what to change to spend less. It runs on your own machines, needs no
-account and sends nothing to anyone.
+account and sends nothing to anyone unless you pair machines through the relay (end-to-end encrypted) or
+turn on smart trim.
 
 - **Plan meter with pace.** Your 5-hour and weekly limits in the menu bar, with a warning when you're
   on track to hit one before it resets.
@@ -56,6 +57,8 @@ starts there and answers the questions that come next:
 ```
 
 then ask Claude to "install Tokenhog". It says what will change, asks, and runs the installer below.
+The plugin is installed from the latest release's tag, not from the `main` branch, so it only changes
+when a new version is released.
 
 **Every machine you sign in on:** at claude.ai, go to Customize > Plugins > Add > Add marketplace,
 enter `Igor-G/tokenhog`, and turn on the Tokenhog plugin. Claude Code then picks it up on every computer
@@ -75,7 +78,8 @@ curl -fsSL https://github.com/Igor-G/tokenhog/releases/latest/download/install.s
 ```
 
 It installs the `tokenhog` command line in `~/.local/bin` and, on macOS, the menu bar app. Every
-download is checked against the release's checksums. Then it asks before it sets anything up:
+download is checked against the release's checksums (and, with the GitHub CLI signed in, against
+GitHub's build attestation) before anything is installed. Then it asks before it sets anything up:
 
 1. Claude Code's status line runs tokenhog to read your plan limits. Your `~/.claude/settings.json` is
    backed up first, and a status line you already have keeps working.
@@ -83,11 +87,21 @@ download is checked against the release's checksums. Then it asks before it sets
    activity as it happens, at around 0% CPU and a few MB of memory.
 
 Options go after `sh -s --`: `--yes` sets up without asking, `--no-setup` only installs the files,
-`--no-app` skips the menu bar app.
+`--no-app` skips the menu bar app. Run it as yourself, not with `sudo`: it sets Tokenhog up for the user
+who runs it, so under `sudo` it stops unless you pass `--allow-root`. Root on its own (in a container
+or sandbox) is fine.
 
-**Windows:** download `tokenhog-x86_64-pc-windows-msvc.zip` from
-[Releases](https://github.com/Igor-G/tokenhog/releases), put `tokenhog.exe` on your PATH, then run
-`tokenhog setup` and `tokenhog agent install`.
+**Windows** (builds, but not yet tested on real Windows machines): download
+`tokenhog-x86_64-pc-windows-msvc.zip` and `SHA256SUMS` from
+[Releases](https://github.com/Igor-G/tokenhog/releases) into one folder, and check the zip in
+PowerShell there. It should print `True`:
+
+```powershell
+$f = 'tokenhog-x86_64-pc-windows-msvc.zip'
+(Get-FileHash $f).Hash -eq (Select-String -SimpleMatch $f SHA256SUMS).Line.Split(' ')[0]
+```
+
+Then unzip it, put `tokenhog.exe` on your PATH, and run `tokenhog setup` and `tokenhog agent install`.
 
 **Manual download (macOS):** `Tokenhog-macos.dmg` is on the releases page too. The app isn't
 notarized by Apple yet, so the first time you open a downloaded copy, macOS asks you to allow it in
@@ -95,10 +109,11 @@ System Settings › Privacy & Security. The install script doesn't run into this
 
 ### From source
 
-You need a recent stable [Rust](https://rustup.rs) toolchain.
+You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not nightly: on nightly, a
+dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.0 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.1 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)
@@ -167,7 +182,7 @@ This creates a mailbox on [relay.tokenhog.dev](https://github.com/Igor-G/tokenho
 open-source service on Cloudflare. Paired machines then send there first, at most every 30
 minutes, and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
 
-- **What the relay sees:** sealed batches, a random mailbox id, each machine's random id, sizes and
+- **What the relay sees:** sealed batches, a mailbox id that says nothing about you, each machine's random id, sizes and
   times. Batches are encrypted with each machine's own key before they leave it, and the relay
   holds only hashes of the keys that let a machine send or the main machine collect. It can't
   read your usage, and it can't add to it.
@@ -175,6 +190,11 @@ minutes, and the main machine collects whenever it's awake. Nothing needs to be 
   have 1 MB waiting; beyond that it keeps the data itself until there's room. If a batch is
   dropped after 7 days, the machine sends that data again: nothing is skipped. A machine that
   can reach the main machine directly sends there when the relay can't take a batch.
+- **Limits, so nobody can take it down for everyone:** creating a mailbox costs your machine a few
+  seconds of work (a proof of work), and each mailbox has a daily allowance that ordinary use stays
+  far below. When the relay says to wait, machines keep their data and send it later. A mailbox with
+  no paired machine after 48 hours, or that never received anything in 14 days, is deleted. The
+  full list is in the [relay's README](https://github.com/Igor-G/tokenhog-relay#limits).
 - **Pairing across the internet:** with a relay, codes get a number in front, like
   `42-K7QM-4TZP`, and work from any network for 10 minutes. Only the number reaches the relay;
   the code itself is still checked with SPAKE2 between the two machines. A machine that pairs

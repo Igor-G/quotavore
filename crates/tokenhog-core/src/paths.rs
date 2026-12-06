@@ -194,7 +194,7 @@ pub fn open_no_link(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if !before.file_type().is_file() {
         return Err(refuse());
     }
-    let f = std::fs::File::open(path)?;
+    let f = open_nonblocking(path)?;
     let after = f.metadata()?;
     #[cfg(unix)]
     let same = {
@@ -207,6 +207,45 @@ pub fn open_no_link(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         return Err(refuse());
     }
     Ok(f)
+}
+
+/// Opens for reading without waiting: a FIFO swapped in for a file opens at once instead of
+/// blocking until a writer comes (the caller then sees it isn't a regular file).
+fn open_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv64"))))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        open.custom_flags(O_NONBLOCK);
+    }
+    open.open(path)
+}
+
+/// Reads a regular file of at most `max` bytes. Links are followed (a settings.json kept with
+/// your dotfiles), but a FIFO, device or socket is never read: opening a FIFO blocks until a
+/// writer comes, and /dev/zero never ends. The file is opened non-blocking and checked again
+/// once open, so swapping one in after the first check doesn't help. A missing file is NotFound.
+pub fn read_regular(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let refuse = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: {what}", path.display()));
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    let f = open_nonblocking(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(refuse("too big"));
+    }
+    Ok(buf)
 }
 
 /// A path as one word in a hook command (Claude Code runs hooks with a POSIX shell, Git Bash on
@@ -256,6 +295,28 @@ mod shell_arg_tests {
         assert!(super::open_no_link(&d.join("a.jsonl")).is_ok());
         assert!(super::open_no_link(&d.join("b.jsonl")).is_err());
         assert!(super::open_no_link(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_regular_files_only_and_never_waits_on_a_fifo() {
+        let d = std::env::temp_dir().join(format!("th-regular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(d.join("a.json"), d.join("b.json")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(d.join("f.json")).status().unwrap().success());
+        assert_eq!(super::read_regular(&d.join("a.json"), 10).unwrap(), b"{}");
+        assert_eq!(super::read_regular(&d.join("b.json"), 10).unwrap(), b"{}", "links are followed");
+        assert!(super::read_regular(&d.join("a.json"), 1).is_err(), "too big");
+        assert_eq!(super::read_regular(&d.join("none.json"), 10).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo, zero) = (d.join("f.json"), std::path::PathBuf::from("/dev/zero"));
+        std::thread::spawn(move || {
+            let _ = tx.send((super::read_regular(&fifo, 10).is_err(), super::read_regular(&zero, 10).is_err(), super::open_no_link(&fifo).is_err()));
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked on a FIFO"), (true, true, true));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

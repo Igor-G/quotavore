@@ -33,6 +33,66 @@ impl std::ops::AddAssign for Stats {
     }
 }
 
+/// Longest line read. A transcript line is a request or a tool result: far below this. A longer
+/// one (a multi-gigabyte line with no newline, say) is passed over without being held in memory.
+const MAX_LINE: usize = 16 << 20;
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// end of the file, or a line still being written
+    End,
+    /// a whole line (in the buffer), this many bytes with its newline
+    Line(usize),
+    /// a line over the limit: this many bytes passed over (to its newline, or to the end of the
+    /// file if it has none yet; then the next read starts mid-line and skips the rest)
+    Skipped(usize),
+}
+
+/// The next whole line into `buf`, reading at most `max` bytes of it.
+fn next_line(rd: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> std::io::Result<Next> {
+    buf.clear();
+    let n = std::io::Read::take(&mut *rd, max as u64).read_until(b'\n', buf)?;
+    if buf.last() == Some(&b'\n') {
+        return Ok(Next::Line(n));
+    }
+    if n < max {
+        return Ok(Next::End);
+    }
+    buf.clear();
+    buf.shrink_to(64 * 1024);
+    Ok(Next::Skipped(n + skip_line(rd)?))
+}
+
+/// Pass over the rest of a line, newline included, without keeping it. Returns the bytes passed.
+fn skip_line(rd: &mut impl BufRead) -> std::io::Result<usize> {
+    let mut skipped = 0;
+    loop {
+        let avail = rd.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(skipped);
+        }
+        if let Some(i) = memchr::memchr(b'\n', avail) {
+            rd.consume(i + 1);
+            return Ok(skipped + i + 1);
+        }
+        let l = avail.len();
+        rd.consume(l);
+        skipped += l;
+    }
+}
+
+/// Where reading resumes is normally a line start. After an over-long line with no newline yet,
+/// it is in the middle of one: pass over the rest of it rather than read a fragment as a line.
+fn resume(f: &mut File, offset: u64) -> std::io::Result<bool> {
+    if offset == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(offset - 1))?;
+    let mut b = [0u8; 1];
+    std::io::Read::read_exact(f, &mut b)?;
+    Ok(b[0] != b'\n')
+}
+
 pub struct Ingestor {
     pub conn: Connection,
     pub machine: String,
@@ -120,19 +180,26 @@ impl Ingestor {
 
         // and checked again on the file actually opened, so it can't be swapped for a link in between
         let Ok(mut f) = paths::open_no_link(path) else { return Ok(st) };
+        let mid_line = resume(&mut f, offset)?;
         f.seek(SeekFrom::Start(offset))?;
         let mut rd = BufReader::with_capacity(1 << 20, f);
         let tx = self.conn.transaction()?;
         let mut buf = Vec::with_capacity(64 * 1024);
         let mut consumed = offset;
+        if mid_line {
+            consumed += skip_line(&mut rd)? as u64;
+        }
         // skip repeats within this read (last-prompt is rewritten after every turn)
         let mut seen_meta: std::collections::HashMap<&'static str, String> = std::collections::HashMap::new();
         loop {
-            buf.clear();
-            let n = rd.read_until(b'\n', &mut buf)?;
-            if n == 0 || buf.last() != Some(&b'\n') {
-                break; // EOF or a line still being written
-            }
+            let n = match next_line(&mut rd, &mut buf, MAX_LINE)? {
+                Next::End => break, // EOF or a line still being written
+                Next::Skipped(n) => {
+                    consumed += n as u64;
+                    continue;
+                }
+                Next::Line(n) => n,
+            };
             consumed += n as u64;
             match classify(&buf) {
                 Line::Request(r) => {
@@ -200,17 +267,24 @@ impl Ingestor {
             return Ok(st);
         }
         let mut f = File::open(&path)?;
+        let mid_line = resume(&mut f, offset)?;
         f.seek(SeekFrom::Start(offset))?;
         let mut rd = BufReader::new(f);
         let tx = self.conn.transaction()?;
         let mut buf = Vec::new();
         let mut consumed = offset;
+        if mid_line {
+            consumed += skip_line(&mut rd)? as u64;
+        }
         loop {
-            buf.clear();
-            let n = rd.read_until(b'\n', &mut buf)?;
-            if n == 0 || buf.last() != Some(&b'\n') {
-                break;
-            }
+            let n = match next_line(&mut rd, &mut buf, MAX_LINE)? {
+                Next::End => break,
+                Next::Skipped(n) => {
+                    consumed += n as u64;
+                    continue;
+                }
+                Next::Line(n) => n,
+            };
             consumed += n as u64;
             if let Ok(m) = serde_json::from_slice::<MeterSample>(&buf) {
                 db::insert_meter(&tx, &m)?;
@@ -268,5 +342,61 @@ impl Ingestor {
         st += self.ingest_spool()?;
         let _ = self.snapshot_live();
         Ok(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn an_over_long_line_is_passed_over_without_being_kept() {
+        let data = b"{\"a\":1}\nxxxxxxxxxxxxxxxxxxxx\n{\"b\":2}\nyyyyyyyyyyyyyyyyyyyyyyyy";
+        let mut rd = std::io::BufReader::with_capacity(4, &data[..]);
+        let mut buf = Vec::new();
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::Line(8));
+        assert_eq!(buf, b"{\"a\":1}\n");
+        // 21 bytes with its newline: over the limit of 10, passed over, not kept
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::Skipped(21));
+        assert!(buf.is_empty());
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::Line(8));
+        // an over-long line with no newline yet: passed over to the end
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::Skipped(24));
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::End);
+        // a short line still being written waits
+        let mut rd = std::io::BufReader::new(&b"{\"c\""[..]);
+        assert_eq!(next_line(&mut rd, &mut buf, 10).unwrap(), Next::End);
+    }
+
+    #[test]
+    fn a_transcript_line_over_the_limit_is_skipped_and_the_offset_moves_on() {
+        let dir = std::env::temp_dir().join(format!("th-longline-{}", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ing = Ingestor { conn, machine: "m".into(), prompts: false };
+        let path = dir.join("s.jsonl");
+        let meta = r#"{"type":"custom-title","customTitle":"after the long line","sessionId":"s1"}"#;
+        // a line just over the limit, with no newline yet
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(br#"{"type":"user","sessionId":"s1","message":{"content":""#).unwrap();
+        f.write_all(&vec![b'x'; MAX_LINE]).unwrap();
+        f.flush().unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let st = ing.ingest_transcript(&path).unwrap();
+        assert_eq!(st.bytes, len, "the offset moved past it");
+        assert_eq!(db::file_state(&ing.conn, &path.to_string_lossy()).unwrap().0, len);
+        // the rest of that line arrives, then a normal one: the fragment is passed over, the next line is read
+        f.write_all(b"\"}}\n").unwrap();
+        f.write_all(meta.as_bytes()).unwrap();
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+        let st = ing.ingest_transcript(&path).unwrap();
+        assert_eq!(st.bytes, 4 + meta.len() as u64 + 1);
+        let title: String = ing.conn.query_row("SELECT value FROM session_meta WHERE session_id = 's1' AND kind = 'title'", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, "after the long line");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

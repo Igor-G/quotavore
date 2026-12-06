@@ -66,6 +66,38 @@ fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
         &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "at": now() }));
 }
 
+/// When to try again after `e`: when the relay said, if it asked us to wait; else after `default`.
+fn retry_at(e: &anyhow::Error, default: Duration) -> Instant {
+    match relay::waiting(e) {
+        Some(b) => Instant::now() + Duration::from_millis(b.until_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64),
+        None => Instant::now() + default,
+    }
+}
+
+/// Says once that the relay asked us to wait (each wait once, however many calls it stops).
+struct Waits(i64);
+
+impl Waits {
+    /// True if `e` is a wait, logged (and shown in the app) if it's a new one.
+    fn note(&mut self, e: &anyhow::Error, live: bool, collected: Option<i64>) -> bool {
+        let Some(b) = relay::waiting(e) else { return false };
+        if b.until_ms != self.0 {
+            self.0 = b.until_ms;
+            eprintln!("tokenhog relay: {b}");
+            report(live, Some(&b.to_string()), collected);
+        }
+        true
+    }
+}
+
+/// The box is gone from the relay: say so once, where the app shows it, and stop using it.
+fn box_gone(collected: Option<i64>) -> Result<()> {
+    let msg = relay::Gone.to_string();
+    eprintln!("tokenhog relay: {msg}");
+    report(false, Some(&msg), collected);
+    Ok(())
+}
+
 fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: String) -> Result<()> {
     let mut conn = db::open(&paths::db_path())?;
     let mut ws: Option<Socket> = None;
@@ -81,14 +113,18 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     let mut next_answer = Instant::now();
     let shared = tokenhog_core::connect::invite(&crate::config());
     let mut collected: Option<i64> = None;
+    let mut waits = Waits(0);
     report(false, None, None);
     loop {
         if let Some(inv) = invite.as_ref().filter(|_| !invite_set && Instant::now() >= next_invite) {
             match owner.set_enroll(&tokenhog_core::enroll::enroll_key(&inv.secret)) {
                 Ok(()) => invite_set = true,
+                Err(e) if relay::gone(&e) => return box_gone(collected),
                 Err(e) => {
-                    eprintln!("tokenhog relay: the invite: {e:#}");
-                    next_invite = Instant::now() + Duration::from_secs(60);
+                    if !waits.note(&e, ws.is_some(), collected) {
+                        eprintln!("tokenhog relay: the invite: {e:#}");
+                    }
+                    next_invite = retry_at(&e, Duration::from_secs(60));
                 }
             }
         }
@@ -98,16 +134,24 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
                 tokenhog_core::connect::tidy_zip(i);
             }
             if let Err(e) = crate::invite::answer(&conn, &owner, inv, &local) {
-                eprintln!("tokenhog relay: answering join requests: {e:#}");
-                next_answer = Instant::now() + Duration::from_secs(60);
+                if relay::gone(&e) {
+                    return box_gone(collected);
+                }
+                if !waits.note(&e, ws.is_some(), collected) {
+                    eprintln!("tokenhog relay: answering join requests: {e:#}");
+                }
+                next_answer = retry_at(&e, Duration::from_secs(60));
             }
         }
         if Instant::now() >= next_register {
-            next_register = Instant::now() + match register_machines(&conn, &owner) {
-                Ok(()) => TICK,
+            next_register = match register_machines(&conn, &owner) {
+                Ok(()) => Instant::now() + TICK,
+                Err(e) if relay::gone(&e) => return box_gone(collected),
                 Err(e) => {
-                    eprintln!("tokenhog relay: {e:#}");
-                    Duration::from_secs(60)
+                    if !waits.note(&e, ws.is_some(), collected) {
+                        eprintln!("tokenhog relay: {e:#}");
+                    }
+                    retry_at(&e, Duration::from_secs(60))
                 }
             };
         }
@@ -130,6 +174,10 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
                     ws_wait = Duration::from_secs(30);
                     next_collect = Instant::now();
                     last_ping = Instant::now();
+                }
+                Err(e) if relay::gone(&e) => return box_gone(collected),
+                Err(e) if waits.note(&e, false, collected) => {
+                    next_ws = retry_at(&e, ws_wait);
                 }
                 Err(e) => {
                     // the relay is down or blocks WebSockets: check on a timer meanwhile
@@ -187,6 +235,11 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
                         eprintln!("tokenhog relay: imported {n} rows");
                     }
                 }
+                Err(e) if relay::gone(&e) => return box_gone(collected),
+                Err(e) if waits.note(&e, ws.is_some(), collected) => {
+                    // the relay said until when: not a call before then
+                    next_collect = retry_at(&e, Duration::from_secs(60));
+                }
                 Err(e) => {
                     report(ws.is_some(), Some(&format!("{e:#}")), collected);
                     eprintln!("tokenhog relay: collecting failed ({e:#}); trying again in a minute");
@@ -214,14 +267,12 @@ fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
     Ok(())
 }
 
-/// Collect what's waiting (up to MAX_PAGES pages), import it, confirm it. Returns rows imported,
-/// and whether more is waiting.
-///
-/// A batch with marks (from 0.6) is imported only if it follows on from what the hub has from
-/// its machine (see `hub::follows`); one that doesn't is dropped from the relay unimported, and
-/// the machine's receipt tells it where to send from again. A batch from an older machine is
-/// imported if its number is new. Each machine's receipt says how far the hub has everything
-/// (`marks`) and which batches this collection dealt with (`batches`, what 0.5 machines read).
+/// Batches sealed longer ago than this are refused: the relay deletes what waited a week, so an
+/// older one can only be a copy someone kept.
+const MAX_AGE_S: i64 = relay::EXPIRY_S + 86_400;
+
+/// Collect what's waiting (up to MAX_PAGES pages, each cut by size or by number of items), import
+/// it, confirm it. Returns rows imported, and whether more is waiting.
 pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
     let (mut total, mut after) = (0, 0);
     for _ in 0..MAX_PAGES {
@@ -232,82 +283,146 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
         if items.is_empty() {
             return Ok((total, false));
         }
-        // machine -> (its key, the batches it gets a receipt for)
-        let mut got: BTreeMap<String, ([u8; 32], Vec<i64>)> = BTreeMap::new();
-        let mut upto = after;
-        let mut failed = None;
-        for (seq, mid, data) in items {
-            let row: Option<(String, String, i64)> = conn
-                .query_row("SELECT key_hex, name, relay_batch FROM machines WHERE machine_id = ?1", [&mid],
-                           |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-            let Some((key, name, last)) = row.and_then(|(k, n, l)| Some((key_from_hex(&k)?, n, l))) else {
-                upto = seq; // a machine this hub no longer knows: drop it
-                continue;
-            };
-            let Some((_, body)) = open_json_relayed(&key, &aad("ingest", &mid), &data) else {
-                eprintln!("tokenhog relay: a batch from {name} failed authentication; dropped");
-                upto = seq;
-                continue;
-            };
-            let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
-            let size = data.len() as u64;
-            drop(data);
-            let take = match crate::hub::span(&body) {
-                Some((from, to)) => {
-                    let stored = crate::hub::stored_marks(conn, &mid)?;
-                    if !crate::hub::follows(stored.as_ref(), &from) {
-                        eprintln!("tokenhog relay: a batch from {name} comes after one that never arrived; asking for it again");
-                        None
-                    } else if crate::hub::over_daily(&mid, size) {
-                        eprintln!("tokenhog relay: {name} sent its daily limit; the rest waits until tomorrow");
-                        None
-                    } else {
-                        Some(Some((stored, to)))
-                    }
-                }
-                // a batch that isn't newer was imported before (sent twice): just confirm it again
-                None => (batch > last && !crate::hub::over_daily(&mid, size)).then_some(None),
-            };
-            if let Some(marks) = take {
-                match crate::hub::import_batch(conn, &mid, &name, &body, None) {
-                    Ok(n) => total += n,
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-                crate::hub::count_sent(&mid, size);
-                if let Some((stored, to)) = marks {
-                    crate::hub::advance(conn, &mid, stored, &to)?;
-                }
-            }
-            if batch > last {
-                conn.execute("UPDATE machines SET relay_batch = ?1 WHERE machine_id = ?2", params![batch, mid])?;
-            }
-            got.entry(mid).or_insert((key, Vec::new())).1.push(batch);
-            upto = seq;
-        }
+        let page = take_page(conn, items, after, &mut |c, mid, name, body| crate::hub::import_batch(c, mid, name, body, None))?;
+        total += page.total;
         let mut receipts: Vec<(String, Vec<u8>)> = Vec::new();
-        for (mid, (key, batches)) in got {
+        for (mid, (key, batches)) in page.got {
             let mut v = json!({ "ok": true, "batches": batches });
             if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
                 v["marks"] = Value::Object(m);
             }
             receipts.push((mid.clone(), seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(v), now())));
         }
-        if upto > after {
-            owner.done(upto, &receipts)?;
+        if page.upto > after {
+            owner.done(page.upto, &receipts)?;
         }
-        if let Some(e) = failed {
+        if let Some(e) = page.stopped {
             return Err(e);
         }
-        if !more || upto <= after {
+        if !more || page.upto <= after {
             return Ok((total, false));
         }
-        after = upto;
+        after = page.upto;
     }
     Ok((total, true))
+}
+
+/// How a batch is imported (`hub::import_batch`; tests pass their own).
+type Import<'a> = dyn FnMut(&mut Connection, &str, &str, &Value) -> Result<usize> + 'a;
+
+/// One page of collected batches, dealt with.
+struct Page {
+    /// rows imported
+    total: usize,
+    /// the relay may delete up to here
+    upto: i64,
+    /// machine -> (its key, the batches its receipt names)
+    got: BTreeMap<String, ([u8; 32], Vec<i64>)>,
+    /// the database was busy: the rest waits for the next collection
+    stopped: Option<anyhow::Error>,
+}
+
+/// Deal with one page of batches.
+///
+/// A batch with marks (from 0.6) is imported only if it follows on from what the hub has from its
+/// machine (see `hub::follows`) and brings something past it; one that doesn't follow on, or that
+/// can't be imported, is refused: its receipt names it, and as the marks don't cover it the
+/// machine sends again from the marks. One that brings nothing new (a copy: sent twice, or the
+/// relay replaying it) is confirmed without being imported or counted. A batch from an older
+/// machine is imported if its number is new. Batches sealed more than 8 days ago are dropped, as
+/// are batches that don't open.
+///
+/// Every batch is dealt with, so one bad batch can't hold up the rest; only a busy database stops
+/// the page where it is.
+fn take_page(conn: &mut Connection, items: Vec<(i64, String, Vec<u8>)>, after: i64, import: &mut Import) -> Result<Page> {
+    let mut page = Page { total: 0, upto: after, got: BTreeMap::new(), stopped: None };
+    for (seq, mid, data) in items {
+        let row: Option<(String, String, i64)> = conn
+            .query_row("SELECT key_hex, name, relay_batch FROM machines WHERE machine_id = ?1", [&mid],
+                       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((key, name, last)) = row.and_then(|(k, n, l)| Some((key_from_hex(&k)?, n, l))) else {
+            page.upto = seq; // a machine this hub no longer knows: drop it
+            continue;
+        };
+        let Some((sealed_at, body)) = open_json_relayed(&key, &aad("ingest", &mid), &data) else {
+            eprintln!("tokenhog relay: a batch from {name} failed authentication; dropped");
+            page.upto = seq;
+            continue;
+        };
+        if sealed_at < now() - MAX_AGE_S {
+            eprintln!("tokenhog relay: a batch from {name} was sealed more than 8 days ago; dropped");
+            page.upto = seq;
+            continue;
+        }
+        let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
+        let size = data.len() as u64;
+        drop(data);
+        let mut try_import = |conn: &mut Connection| -> Option<Result<usize>> {
+            match import(conn, &mid, &name, &body) {
+                Ok(n) => Some(Ok(n)),
+                Err(e) if crate::hub::transient(&e) => Some(Err(e)),
+                Err(e) => {
+                    eprintln!("tokenhog relay: a batch from {name} couldn't be imported ({e:#}); refused");
+                    None
+                }
+            }
+        };
+        let listed = match crate::hub::span(&body) {
+            Some((from, to)) => {
+                let stored = crate::hub::stored_marks(conn, &mid)?;
+                if crate::hub::nothing_new(stored.as_ref(), &to) {
+                    // the hub has all of it: confirmed again, nothing imported or counted
+                } else if !crate::hub::follows(stored.as_ref(), &from) {
+                    eprintln!("tokenhog relay: a batch from {name} comes after one that never arrived; asking for it again");
+                } else if crate::hub::over_daily(&mid, size) {
+                    eprintln!("tokenhog relay: {name} sent its daily limit; the rest waits until tomorrow");
+                } else {
+                    match try_import(conn) {
+                        Some(Ok(n)) => {
+                            page.total += n;
+                            crate::hub::count_sent(&mid, size);
+                            crate::hub::advance(conn, &mid, stored, &to)?;
+                        }
+                        Some(Err(e)) => {
+                            page.stopped = Some(e);
+                            break;
+                        }
+                        None => {} // refused: the marks stay, so the machine sends it again
+                    }
+                }
+                if batch > last {
+                    conn.execute("UPDATE machines SET relay_batch = ?1 WHERE machine_id = ?2", params![batch, mid])?;
+                }
+                true
+            }
+            // a machine from before 0.6: a batch that isn't newer was imported before (sent
+            // twice), so it's just confirmed again; one it can't take now isn't named, and waits
+            None if batch <= last => true,
+            None if crate::hub::over_daily(&mid, size) => {
+                eprintln!("tokenhog relay: {name} sent its daily limit; the rest waits until tomorrow");
+                false
+            }
+            None => match try_import(conn) {
+                Some(Ok(n)) => {
+                    page.total += n;
+                    crate::hub::count_sent(&mid, size);
+                    conn.execute("UPDATE machines SET relay_batch = ?1 WHERE machine_id = ?2", params![batch, mid])?;
+                    true
+                }
+                Some(Err(e)) => {
+                    page.stopped = Some(e);
+                    break;
+                }
+                None => false,
+            },
+        };
+        if listed {
+            page.got.entry(mid).or_insert((key, Vec::new())).1.push(batch);
+        }
+        page.upto = seq;
+    }
+    Ok(page)
 }
 
 /// The hub's half of pairing through a nameplate. Polls until the exchange ends, or the code is
@@ -321,23 +436,28 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
 fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64, local: &str) {
     let Ok(conn) = db::open(&paths::db_path()) else { return };
     let key = Some(owner.read_key.as_str());
-    let id = n.to_string();
     let send = |to: &str, msg: Value| {
         // a relay from before tags sends none: answer everyone, as then
-        let r = if to.is_empty() { plate_post(&owner.url, n, "hub", key, &msg) } else { relay::plate_post_for(&owner.url, n, key, &msg, to) };
+        let r = if to.is_empty() { plate_post(&owner.url, n, "hub", key, None, &msg) } else { relay::plate_post_for(&owner.url, n, key, &msg, to) };
         if let Err(e) = r {
             eprintln!("tokenhog relay: pairing {n}: {e:#}");
         }
     };
     let mut after: i64 = conn.query_row("SELECT plate_seen FROM pairings WHERE pairing_id = ?1", [pairing_id], |r| r.get(0)).unwrap_or(0);
-    // tag -> the key agreed with it; and tags that guessed wrong
-    let mut agreed: HashMap<String, [u8; 32]> = HashMap::new();
-    let mut spent: HashSet<String> = HashSet::new();
-    while now() < expires && code::open_plate(&conn, now()).is_some_and(|(p, ..)| p == pairing_id) {
+    let mut plate = Plate::new(&conn, pairing_id, code, n);
+    'poll: while now() < expires && plate.open() {
         let msgs = match relay::plate_get_tagged(&owner.url, n, key, after) {
             Ok((404, _)) => break,
             Ok((_, m)) => m,
-            Err(_) => Vec::new(),
+            Err(e) => match relay::waiting(&e) {
+                // the relay asked us to wait: past the code's life there's nothing to wait for
+                Some(b) if b.until_ms / 1000 >= expires => break,
+                Some(b) => {
+                    std::thread::sleep(Duration::from_millis(b.until_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64));
+                    continue;
+                }
+                None => Vec::new(),
+            },
         };
         for (i, from, m) in msgs {
             if i <= after {
@@ -345,33 +465,13 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
             }
             after = i;
             let _ = conn.execute("UPDATE pairings SET plate_seen = ?1 WHERE pairing_id = ?2", params![after, pairing_id]);
-            if spent.contains(&from) {
-                continue;
-            }
-            match (m.get("t").and_then(Value::as_str), agreed.get(&from).copied()) {
-                (Some("pake"), None) => {
-                    match m.get("msg").and_then(Value::as_str).and_then(unhex).and_then(|msg| code::hub_exchange(code, &msg)) {
-                        Some((ours, k)) => {
-                            agreed.insert(from.clone(), k);
-                            send(&from, json!({ "t": "pake", "msg": hex(&ours) }));
-                        }
-                        None => send(&from, json!({ "t": "fail" })),
-                    }
-                }
-                (Some("hello"), Some(k)) => {
-                    let sealed = m.get("sealed").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
-                    let Some(hello) = open_json(&k, &aad("pair", &id), &sealed, now()) else {
-                        // another code: a wrong guess, from this tag only
-                        code::failed(&conn, pairing_id, now());
-                        agreed.remove(&from);
-                        if !from.is_empty() {
-                            spent.insert(from.clone());
-                        }
-                        send(&from, json!({ "t": "fail" }));
-                        continue;
-                    };
+            match plate.step(&from, &m) {
+                PlateStep::Nothing => {}
+                PlateStep::Answer(msg) => send(&from, msg),
+                PlateStep::Stop => break 'poll,
+                PlateStep::Hello(k, hello) => {
                     match pair(&conn, owner, &hello, pairing_id, local) {
-                        Ok(reply) => send(&from, json!({ "t": "reply", "sealed": b64(&seal_json(&k, &aad("pair-ok", &id), &reply, now())) })),
+                        Ok(reply) => send(&from, json!({ "t": "reply", "sealed": b64(&seal_json(&k, &aad("pair-ok", &plate.id), &reply, now())) })),
                         Err(e) => {
                             eprintln!("tokenhog relay: pairing failed: {e:#}");
                             send(&from, json!({ "t": "fail" }));
@@ -380,7 +480,6 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
                     return; // the code is spent; the joiner still has to read the reply, so the
                             // nameplate expires on its own
                 }
-                _ => {}
             }
         }
         std::thread::sleep(TICK);
@@ -388,8 +487,80 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
     owner.release(n);
 }
 
-/// Add the machine, and let it send into the box before it hears back.
+/// One code's exchanges through a nameplate, message by message.
+struct Plate<'a> {
+    conn: &'a Connection,
+    pairing_id: &'a str,
+    code: &'a str,
+    /// the nameplate, as the AAD names it
+    id: String,
+    /// tag -> the key agreed with it
+    agreed: HashMap<String, [u8; 32]>,
+    /// tags that guessed wrong
+    spent: HashSet<String>,
+}
+
+enum PlateStep {
+    Nothing,
+    /// answer the tag that sent the message
+    Answer(Value),
+    /// the code was used, cancelled or expired: stop serving it
+    Stop,
+    /// a hello that opened: pair it (with the key agreed with its tag)
+    Hello([u8; 32], Value),
+}
+
+impl<'a> Plate<'a> {
+    fn new(conn: &'a Connection, pairing_id: &'a str, code: &'a str, n: u32) -> Self {
+        Self { conn, pairing_id, code, id: n.to_string(), agreed: HashMap::new(), spent: HashSet::new() }
+    }
+
+    /// Is this code still the open one?
+    fn open(&self) -> bool {
+        code::open_plate(self.conn, now()).is_some_and(|(p, ..)| p == self.pairing_id)
+    }
+
+    fn step(&mut self, from: &str, m: &Value) -> PlateStep {
+        if self.spent.contains(from) {
+            return PlateStep::Nothing;
+        }
+        match (m.get("t").and_then(Value::as_str), self.agreed.get(from).copied()) {
+            (Some("pake"), None) => match m.get("msg").and_then(Value::as_str).and_then(unhex).and_then(|msg| code::hub_exchange(self.code, &msg)) {
+                Some((ours, k)) => {
+                    self.agreed.insert(from.to_owned(), k);
+                    PlateStep::Answer(json!({ "t": "pake", "msg": hex(&ours) }))
+                }
+                None => PlateStep::Answer(json!({ "t": "fail" })),
+            },
+            (Some("hello"), Some(k)) => {
+                // checked before every guess, not once a poll: one poll can bring many, and the
+                // tenth wrong one cancels the code
+                if !self.open() {
+                    return PlateStep::Stop;
+                }
+                let sealed = m.get("sealed").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
+                match open_json(&k, &aad("pair", &self.id), &sealed, now()) {
+                    Some(hello) => PlateStep::Hello(k, hello),
+                    None => {
+                        // another code: a wrong guess, from this tag only
+                        code::failed(self.conn, self.pairing_id, now());
+                        self.agreed.remove(from);
+                        if !from.is_empty() {
+                            self.spent.insert(from.to_owned());
+                        }
+                        PlateStep::Answer(json!({ "t": "fail" }))
+                    }
+                }
+            }
+            _ => PlateStep::Nothing,
+        }
+    }
+}
+
+/// Add the machine, and let it send into the box before it hears back. Only while the code is
+/// still the open one: it may have been used, cancelled or expired since the hello arrived.
 fn pair(conn: &Connection, owner: &Owner, hello: &Value, pairing_id: &str, local: &str) -> Result<Value> {
+    anyhow::ensure!(code::open_plate(conn, now()).is_some_and(|(p, ..)| p == pairing_id), "the code was used, cancelled or expired");
     let name: Option<String> = conn.query_row("SELECT name FROM pairings WHERE pairing_id = ?1", [pairing_id], |r| r.get(0)).optional()?.flatten();
     let reply = crate::hub::register(conn, None, hello, name, pairing_id, local)?;
     if let (Some(mid), Some(key)) = (reply.get("machine_id").and_then(Value::as_str), reply.get("key").and_then(Value::as_str).and_then(key_from_hex)) {
@@ -445,6 +616,9 @@ struct Socket(tungstenite::WebSocket<Stream>);
 impl Socket {
     fn connect(owner: &Owner) -> Result<Self> {
         use tungstenite::client::IntoClientRequest;
+        if let Some(b) = relay::blocked(&owner.url) {
+            return Err(b.into()); // asked to wait: not even a request until then
+        }
         let (url, auth) = owner.ws();
         let (tls, rest) = match url.split_once("://") {
             Some(("wss", r)) => (true, r),
@@ -474,7 +648,17 @@ impl Socket {
         let mut req = url.as_str().into_client_request()?;
         req.headers_mut().insert("Authorization", auth.parse()?);
         let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(WS_MAX)).max_frame_size(Some(WS_MAX));
-        let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(limits)).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(limits)).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 404 => relay::Gone.into(),
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 429 => {
+                let body: Value = r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
+                let after = r.headers().get("retry-after").and_then(|v| v.to_str().ok());
+                let b = relay::busy_from(&body, after, chrono::Utc::now().timestamp_millis());
+                relay::note_busy(&owner.url, &b);
+                b.into()
+            }
+            e => anyhow::anyhow!("{e}"),
+        })?;
         ws.get_ref().tcp().set_read_timeout(Some(TICK))?;
         Ok(Self(ws))
     }
@@ -506,7 +690,11 @@ impl Socket {
 
 pub fn enable(url: Option<String>) -> Result<()> {
     if let Some(o) = Owner::from_config(&crate::config()) {
-        if url.as_deref().is_some_and(|u| relay::clean_url(u).as_deref() != Some(o.url.as_str())) {
+        // a box the relay no longer has (made before 0.6.1, or expired): start over with a new one
+        if o.check().err().is_some_and(|e| relay::gone(&e)) {
+            println!("the relay box {}… no longer exists; making a new one. Paired machines that send through the relay need to pair again.", &o.box_id[..8]);
+            tokenhog_core::connect::disable()?;
+        } else if url.as_deref().is_some_and(|u| relay::clean_url(u).as_deref() != Some(o.url.as_str())) {
             println!("already using {} (box {}…). `tokenhog relay disable` first to change it.", o.url, &o.box_id[..8]);
             return Ok(());
         }
@@ -567,4 +755,183 @@ pub fn status() -> Result<()> {
 pub(crate) fn restart_agent() -> Result<()> {
     agent_note(tokenhog_core::connect::restart_agent()?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokenhog_core::wire::{random_bytes, seal_json_z};
+
+    fn temp_db(tag: &str) -> Connection {
+        let dir = std::env::temp_dir().join(format!("tokenhog-relaytest-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        db::open(&dir.join("t.db")).unwrap()
+    }
+
+    /// A paired machine with its key; `marks`: '{}' (paired from 0.6) or NULL (before).
+    fn machine(conn: &Connection, mid: &str, name: &str, marks: Option<&str>) -> [u8; 32] {
+        let key: [u8; 32] = random_bytes();
+        conn.execute("INSERT INTO machines(machine_id, name, key_hex, ship_marks, last_seen) VALUES (?1, ?2, ?3, ?4, 1)",
+                     params![mid, name, hex(&key), marks]).unwrap();
+        key
+    }
+
+    /// limit_hits rows, under a session named after the machine (the table has no machine column)
+    fn hits(mid: &str, from: i64, to: i64) -> Value {
+        Value::Array((from + 1..=to).map(|i| json!({ "ts": format!("2026-01-01T00:00:{i:02}"), "session_id": mid, "kind": "five" })).collect())
+    }
+
+    /// A batch with marks: limit_hits rows after `from` up to `to`.
+    fn batch(key: &[u8; 32], mid: &str, n: i64, from: i64, to: i64, sealed_at: i64) -> Vec<u8> {
+        let from_m = if from == 0 { json!({}) } else { json!({ "limit_hits": from }) };
+        let body = json!({ "batch": n, "from": from_m, "to": { "limit_hits": to }, "tables": { "limit_hits": hits(mid, from, to) }, "live": [] });
+        seal_json_z(key, &aad("ingest", mid), &body, sealed_at)
+    }
+
+    fn count(conn: &Connection, mid: &str) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM limit_hits WHERE session_id = ?1", [mid], |r| r.get(0)).unwrap()
+    }
+
+    fn real(c: &mut Connection, mid: &str, name: &str, body: &Value) -> Result<usize> {
+        crate::hub::import_batch(c, mid, name, body, None)
+    }
+
+    /// A batch that can't be imported doesn't hold up the batches after it: it is refused, named in
+    /// its machine's receipt with the marks unmoved, and the machine sends again from there. Only
+    /// a busy database stops the page.
+    #[test]
+    fn a_batch_that_cant_be_imported_doesnt_block_the_rest() {
+        let mut hub = temp_db("poison");
+        let k1 = machine(&hub, "a1a1a1a1a1a1a1a1", "laptop", Some("{}"));
+        let k2 = machine(&hub, "b2b2b2b2b2b2b2b2", "desktop", Some("{}"));
+        let t = now();
+        let items = vec![
+            (1, "a1a1a1a1a1a1a1a1".to_owned(), batch(&k1, "a1a1a1a1a1a1a1a1", 1, 0, 2, t)),
+            (2, "b2b2b2b2b2b2b2b2".to_owned(), batch(&k2, "b2b2b2b2b2b2b2b2", 1, 0, 3, t)),
+            (3, "a1a1a1a1a1a1a1a1".to_owned(), batch(&k1, "a1a1a1a1a1a1a1a1", 2, 2, 4, t)),
+        ];
+        // laptop's first batch fails to import, as a batch that breaks the database would
+        let mut import = |c: &mut Connection, mid: &str, name: &str, body: &Value| -> Result<usize> {
+            if name == "laptop" && body["batch"] == 1 {
+                anyhow::bail!("NOT NULL constraint failed");
+            }
+            real(c, mid, name, body)
+        };
+        let page = take_page(&mut hub, items.clone(), 0, &mut import).unwrap();
+        assert!(page.stopped.is_none());
+        assert_eq!(page.upto, 3, "every batch dealt with");
+        assert_eq!(count(&hub, "b2b2b2b2b2b2b2b2"), 3, "the other machine's batch went in");
+        assert_eq!(count(&hub, "a1a1a1a1a1a1a1a1"), 0, "nothing from after the refused batch either");
+        assert_eq!(page.got["a1a1a1a1a1a1a1a1"].1, vec![1, 2]);
+        let marks = crate::hub::stored_marks(&hub, "a1a1a1a1a1a1a1a1").unwrap().unwrap();
+        assert!(marks.is_empty(), "the marks didn't move: {marks:?}");
+
+        // the laptop reads that receipt: batches 1 and 2 dealt with, marks not covering them, so
+        // everything waiting goes again from the marks
+        let member = temp_db("poison-member");
+        for i in 0..4 {
+            member.execute("INSERT INTO limit_hits(ts, session_id, kind) VALUES (?1, 's', 'five')", [format!("2026-01-01T00:00:{i:02}")]).unwrap();
+        }
+        member.execute("INSERT INTO relay_out(batch, marks, sent_at) VALUES (1, '{\"limit_hits\":2}', ?1), (2, '{\"limit_hits\":4}', ?1)", [t]).unwrap();
+        db::set_ship_watermark(&member, "limit_hits", 0).unwrap();
+        crate::ship::settle_marks(&member, &marks, Some(2)).unwrap();
+        let left: i64 = member.query_row("SELECT COUNT(*) FROM relay_out", [], |r| r.get(0)).unwrap();
+        assert_eq!((left, db::ship_watermark(&member, "limit_hits").unwrap()), (0, 0), "sent again from the start");
+
+        // a busy database stops the page where it is: nothing past it is deleted from the relay
+        let mut hub = temp_db("busy");
+        let k1 = machine(&hub, "a1a1a1a1a1a1a1a1", "laptop", Some("{}"));
+        let mut busy = |_: &mut Connection, _: &str, _: &str, _: &Value| -> Result<usize> {
+            Err(tokenhog_core::rusqlite::Error::SqliteFailure(tokenhog_core::rusqlite::ffi::Error::new(5), None).into())
+        };
+        let page = take_page(&mut hub, vec![(7, "a1a1a1a1a1a1a1a1".to_owned(), batch(&k1, "a1a1a1a1a1a1a1a1", 1, 0, 2, t))], 6, &mut busy).unwrap();
+        assert!(page.stopped.is_some() && page.upto == 6 && page.got.is_empty());
+    }
+
+    /// The batch from the report: `{"from":{},"to":{},"live":[{}]}`, which used to fail the import.
+    #[test]
+    fn the_empty_live_row_batch_is_harmless() {
+        let mut hub = temp_db("live");
+        let k = machine(&hub, "c3c3c3c3c3c3c3c3", "old-box", None);
+        let poison = seal_json_z(&k, &aad("ingest", "c3c3c3c3c3c3c3c3"), &json!({ "batch": 1, "from": {}, "to": {}, "live": [{}] }), now());
+        let items = vec![(1, "c3c3c3c3c3c3c3c3".to_owned(), poison), (2, "c3c3c3c3c3c3c3c3".to_owned(), batch(&k, "c3c3c3c3c3c3c3c3", 2, 0, 2, now()))];
+        let page = take_page(&mut hub, items, 0, &mut real).unwrap();
+        assert!(page.stopped.is_none());
+        assert_eq!((page.upto, count(&hub, "c3c3c3c3c3c3c3c3")), (2, 2));
+        assert_eq!(page.got["c3c3c3c3c3c3c3c3"].1, vec![1, 2]);
+    }
+
+    /// The relay keeps a copy of a batch and hands it over again (or later): it brings nothing past
+    /// the marks, so it's confirmed without being imported, counted or touching the machine's
+    /// state. One sealed more than 8 days ago is dropped.
+    #[test]
+    fn a_replayed_batch_is_confirmed_not_imported() {
+        let mut hub = temp_db("replay");
+        let mid = "d4d4d4d4d4d4d4d4";
+        let k = machine(&hub, mid, "replayed", Some("{}"));
+        let b1 = batch(&k, mid, 1, 0, 2, now());
+        let page = take_page(&mut hub, vec![(1, mid.to_owned(), b1.clone())], 0, &mut real).unwrap();
+        assert_eq!((page.total, count(&hub, mid)), (2, 2));
+        let sent = crate::hub::sent_today(mid);
+        assert_eq!(sent, b1.len() as u64);
+        hub.execute("UPDATE machines SET last_seen = 1, version = 'v' WHERE machine_id = ?1", [mid]).unwrap();
+        hub.execute("DELETE FROM limit_hits", []).unwrap();
+
+        let old = batch(&k, mid, 2, 2, 3, now() - 9 * 86_400);
+        let page = take_page(&mut hub, vec![(5, mid.to_owned(), b1), (6, mid.to_owned(), old)], 4, &mut real).unwrap();
+        assert_eq!(page.total, 0);
+        assert_eq!(page.upto, 6);
+        assert_eq!(page.got[mid].1, vec![1], "the copy is confirmed; the old one isn't named");
+        assert_eq!(count(&hub, mid), 0, "nothing imported again");
+        assert_eq!(crate::hub::sent_today(mid), sent, "nor counted");
+        let (seen, ver): (i64, String) = hub.query_row("SELECT last_seen, version FROM machines WHERE machine_id = ?1", [mid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((seen, ver.as_str()), (1, "v"));
+        assert_eq!(crate::hub::stored_marks(&hub, mid).unwrap().unwrap()["limit_hits"], json!(2));
+    }
+
+    /// A machine from before 0.6 (no marks) over its daily limit: its batch isn't named as dealt
+    /// with and its number isn't taken, so it comes again tomorrow.
+    #[test]
+    fn an_old_machine_over_its_limit_isnt_confirmed() {
+        let mut hub = temp_db("limit");
+        let mid = "e5e5e5e5e5e5e5e5";
+        let k = machine(&hub, mid, "busy-box", None);
+        crate::hub::count_sent(mid, crate::hub::DAILY_BYTES);
+        let body = json!({ "batch": 4, "tables": { "limit_hits": hits(mid, 0, 1) } });
+        let page = take_page(&mut hub, vec![(1, mid.to_owned(), seal_json_z(&k, &aad("ingest", mid), &body, now()))], 0, &mut real).unwrap();
+        assert!(page.got.is_empty());
+        assert_eq!(page.upto, 1);
+        let last: i64 = hub.query_row("SELECT relay_batch FROM machines WHERE machine_id = ?1", [mid], |r| r.get(0)).unwrap();
+        assert_eq!((last, count(&hub, mid)), (0, 0));
+    }
+
+    /// Ten wrong guesses cancel a code even when they all arrive in one poll; nothing pairs after.
+    #[test]
+    fn a_nameplate_takes_no_more_than_ten_wrong_guesses() {
+        let conn = temp_db("plate");
+        let t = now();
+        conn.execute("INSERT INTO pairings(pairing_id, key_hex, created_at, expires_at, code, failures, nameplate) VALUES ('code-p', '', ?1, ?2, 'K7QM-4TZP', 0, 42)",
+                     params![t, t + 600]).unwrap();
+        let mut plate = Plate::new(&conn, "code-p", "K7QM-4TZP", 42);
+        let mut stopped = 0;
+        for i in 0..12 {
+            let tag = format!("{i:016x}");
+            let (_, msg) = code::JoinerPake::start("AAAA-AAAA");
+            assert!(matches!(plate.step(&tag, &json!({ "t": "pake", "msg": hex(&msg) })), PlateStep::Answer(_)));
+            let hello = seal_json(&random_bytes(), &aad("pair", "42"), &json!({ "name": "x" }), t);
+            match plate.step(&tag, &json!({ "t": "hello", "sealed": b64(&hello) })) {
+                PlateStep::Answer(a) => assert_eq!(a["t"], "fail"),
+                PlateStep::Stop => stopped += 1,
+                _ => panic!("a wrong code paired"),
+            }
+        }
+        let fails: i64 = conn.query_row("SELECT failures FROM pairings WHERE pairing_id = 'code-p'", [], |r| r.get(0)).unwrap();
+        assert_eq!((fails, stopped), (code::MAX_FAILURES, 2));
+        // and a hello that opened after that still doesn't pair
+        let owner = Owner { url: "http://127.0.0.1:9".into(), box_id: "0".repeat(32), read_key: "k".into() };
+        assert!(pair(&conn, &owner, &json!({ "name": "late" }), "code-p", "hub").is_err());
+        let machines: i64 = conn.query_row("SELECT COUNT(*) FROM machines", [], |r| r.get(0)).unwrap();
+        assert_eq!(machines, 0);
+    }
 }

@@ -14,7 +14,7 @@ use chrono::{Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::advise::{self, Change, Finding, Metric, Op, Target, Tier};
 use crate::config::{backup, read_json, write_json_atomic};
@@ -82,16 +82,20 @@ fn only_machine(conn: &Connection, machine: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// On a hub, which machines' own sessions show each recommendation. A fix changes files on the
-/// machine where it is applied, so one that comes from another machine's sessions belongs there.
-/// None when the window holds one machine.
+/// Which machines' own sessions show each recommendation. A fix changes files on the machine
+/// where it is applied, so one that comes from another machine's sessions belongs there. With
+/// one machine in the window, everything comes from it: on a hub that may be another machine
+/// (the hub itself idle), whose project paths must not decide where this one writes. None only
+/// when no request in the window names a machine.
 fn scope(conn: &Connection, ctx: &advise::Context, w: &advise::Window, findings: &[Finding]) -> Result<Option<HashMap<String, Vec<String>>>> {
     let machines: Vec<String> = conn
         .prepare("SELECT DISTINCT machine FROM requests WHERE ts >= ?1 AND ts < ?2 AND machine IS NOT NULL ORDER BY 1")?
         .query_map([w.from, w.to], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    if machines.len() < 2 {
-        return Ok(None);
+    match machines.as_slice() {
+        [] => return Ok(None),
+        [one] => return Ok(Some(findings.iter().map(|f| (f.id.clone(), vec![one.clone()])).collect())),
+        _ => {}
     }
     let mut on: HashMap<String, Vec<String>> = findings.iter().map(|f| (f.id.clone(), Vec::new())).collect();
     for m in &machines {
@@ -118,6 +122,11 @@ pub fn elsewhere(f: &Finding, scope: Option<&HashMap<String, Vec<String>>>, me: 
     } else {
         Some(on)
     }
+}
+
+/// Did this machine's own sessions run in `dir`?
+pub fn ran_here(conn: &Connection, dir: &str, me: &str) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT 1 FROM requests WHERE project = ?1 AND machine = ?2 LIMIT 1")?.exists([dir, me])?)
 }
 
 fn load_scope() -> Option<HashMap<String, Vec<String>>> {
@@ -147,12 +156,32 @@ pub fn project_dir_ok(dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// The file a change writes, after checking a project folder (see `project_dir_ok`).
+/// The file a change writes, after checking a project folder (see `project_dir_ok`). A cloned
+/// repository decides what its `.claude` is: a link to another folder (or a settings file that
+/// is a link) would have the change land there, so both must be what they look like.
 fn checked_file(t: &Target) -> Result<PathBuf> {
+    let file = settings_file(t);
     if let Target::Project(dir) = t {
         project_dir_ok(dir)?;
+        project_claude_ok(Path::new(dir), &file)?;
     }
-    Ok(settings_file(t))
+    Ok(file)
+}
+
+/// `<project>/.claude` is a real folder right inside the project (or not there yet), and the
+/// settings file in it isn't a link.
+fn project_claude_ok(dir: &Path, file: &Path) -> Result<()> {
+    let claude = dir.join(".claude");
+    let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if std::fs::symlink_metadata(&claude).is_ok() {
+        let real = std::fs::canonicalize(&claude).ok();
+        let want = std::fs::canonicalize(dir).ok().map(|d| d.join(".claude"));
+        let parent = file.parent().and_then(|p| std::fs::canonicalize(p).ok());
+        anyhow::ensure!(!link(&claude) && real.is_some() && real == want && parent == want,
+                        "{} is a link to another folder; not writing there", claude.display());
+    }
+    anyhow::ensure!(!link(file), "{} is a link to another file; not writing through it", file.display());
+    Ok(())
 }
 
 pub fn settings_file(t: &Target) -> PathBuf {
@@ -222,7 +251,7 @@ pub fn apply_change(c: &Change, dry_run: bool, log: &mut Vec<String>) -> Result<
 /// A whole file: written only if it still holds what the change was worked out from.
 fn write_file(c: &Change, content: &str, expect: Option<&str>, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Applied>> {
     let file = checked_file(&c.target)?;
-    let cur = std::fs::read_to_string(&file).ok();
+    let cur = read_text(&file)?;
     if cur.as_deref() == Some(content) {
         return Ok(None);
     }
@@ -243,6 +272,16 @@ fn write_file(c: &Change, content: &str, expect: Option<&str>, dry_run: bool, lo
         file: file.display().to_string(), path: vec![], op: c.op.clone(),
         before: cur.map(Value::String), after: Value::String(content.to_owned()), backup: None,
     }))
+}
+
+/// A whole file a change rewrites (an agent, a SKILL.md): None if missing. Never a FIFO or a
+/// device, and not more than such a file could be.
+fn read_text(file: &Path) -> Result<Option<String>> {
+    match paths::read_regular(file, 4 << 20) {
+        Ok(b) => Ok(Some(String::from_utf8(b).with_context(|| format!("{} isn't text; not touching it", file.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("can't read {}; not touching it", file.display())),
+    }
 }
 
 /// "adds `model: sonnet`": the lines a small edit adds.
@@ -277,7 +316,7 @@ fn prune_empty(root: &mut Map<String, Value>, path: &[String]) {
 pub fn undo_change(a: &Applied, force: bool, log: &mut Vec<String>) -> Result<bool> {
     let file = PathBuf::from(&a.file);
     if matches!(a.op, Op::Write { .. }) {
-        let cur = std::fs::read_to_string(&file).ok();
+        let cur = read_text(&file)?;
         if cur.as_deref() != a.after.as_str() && !force {
             log.push(format!("{} was changed since; left alone. Force to restore anyway", a.file));
             return Ok(false);
@@ -381,10 +420,22 @@ pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> 
     if f.changes.is_empty() {
         bail!("`{}` is advice: there is no setting to change (`tokenhog track {}` measures it while you change the habit)", f.id, f.id);
     }
-    if let Some(on) = elsewhere(f, load_scope().as_ref(), &crate::config::machine_name()) {
+    let me = crate::config::machine_name();
+    if let Some(on) = elsewhere(f, load_scope().as_ref(), &me) {
         match on.as_slice() {
             [] => bail!("`{}` comes from other machines' sessions: apply it on each of them", f.id),
             _ => bail!("`{}` comes from sessions on {}: apply it there (`tokenhog apply {}` on that machine)", f.id, on.join(", "), f.id),
+        }
+    }
+    // and whatever the saved scope says: a project folder is written into only if this
+    // machine's own sessions ran in it (the path in another machine's rows is theirs)
+    if f.changes.iter().any(|c| matches!(c.target, Target::Project(_))) {
+        let conn = db::open(&paths::db_path())?;
+        for c in &f.changes {
+            if let Target::Project(dir) = &c.target {
+                anyhow::ensure!(ran_here(&conn, dir, &me)?,
+                    "`{}` is for {dir}, where no session on this machine ran: apply it on the machine it comes from", f.id);
+            }
         }
     }
     let mut applied = Vec::new();
@@ -653,14 +704,30 @@ mod tests {
         let ctx = advise::Context::default();
         let findings = advise::run(&conn, &ctx, &w).unwrap();
         let f = findings.iter().find(|f| f.id == "mcp:docs@/srv/proj").expect("the project finding");
-        let scope = scope(&conn, &ctx, &w, &findings).unwrap();
-        assert_eq!(scope.as_ref().unwrap()[&f.id], ["b"]);
-        assert_eq!(elsewhere(f, scope.as_ref(), "a"), Some(vec!["b".to_owned()]));
-        assert_eq!(elsewhere(f, scope.as_ref(), "b"), None);
-        assert_eq!(elsewhere(f, None, "a"), None, "one machine: apply here");
+        let sc = scope(&conn, &ctx, &w, &findings).unwrap();
+        assert_eq!(sc.as_ref().unwrap()[&f.id], ["b"]);
+        assert_eq!(elsewhere(f, sc.as_ref(), "a"), Some(vec!["b".to_owned()]));
+        assert_eq!(elsewhere(f, sc.as_ref(), "b"), None);
+        assert_eq!(elsewhere(f, None, "a"), None, "no machine named: apply here");
+        assert!(ran_here(&conn, "/srv/proj", "b").unwrap() && !ran_here(&conn, "/srv/proj", "a").unwrap());
         // the connection sees every machine again afterwards
         let n: i64 = conn.query_row("SELECT COUNT(DISTINCT machine) FROM requests", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
+
+        // a hub whose own sessions are idle this week: everything comes from b, and its
+        // project path is b's, not a place for the hub to write into
+        conn.execute("DELETE FROM requests WHERE machine = 'a'", []).unwrap();
+        let findings = advise::run(&conn, &ctx, &w).unwrap();
+        let f = findings.iter().find(|f| f.id == "mcp:docs@/srv/proj").expect("the project finding");
+        let sc = scope(&conn, &ctx, &w, &findings).unwrap();
+        assert_eq!(sc.as_ref().unwrap()[&f.id], ["b"]);
+        assert_eq!(elsewhere(f, sc.as_ref(), "a"), Some(vec!["b".to_owned()]), "not applicable on the hub");
+        assert_eq!(elsewhere(f, sc.as_ref(), "b"), None, "applicable on b itself");
+        // a change to the user's own settings is fine anywhere
+        let user = Finding { changes: vec![Change { target: Target::User, path: vec!["x".into()], op: Op::Set(json!(1)) }], ..f.clone() };
+        let named: HashMap<String, Vec<String>> = [(f.id.clone(), vec![])].into();
+        assert_eq!(elsewhere(&user, Some(&named), "a"), None);
+        assert_eq!(elsewhere(f, Some(&named), "a"), Some(vec![]));
     }
 
     #[test]
@@ -756,6 +823,36 @@ mod tests {
         assert_eq!(settings, json!({}), "the setting is gone again");
         assert!(revert_failures(&conn, Some(10.0)).is_empty(), "once");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A cloned repository's `.claude` that is a link to another folder (or a settings file that
+    /// is a link) must not move the write there.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_project_claude_folder_is_refused() {
+        let base = std::env::temp_dir().join(format!("tokenhog-test-link-{}", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+        let (project, elsewhere_dir) = (base.join("repo"), base.join("victim"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&elsewhere_dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere_dir, project.join(".claude")).unwrap();
+        let c = Change { target: Target::Project(project.display().to_string()), path: vec!["env".into(), "K".into()], op: Op::Set(json!("1")) };
+        let err = apply_change(&c, false, &mut Vec::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("is a link to another folder"), "{err:#}");
+        assert!(apply_change(&c, true, &mut Vec::new()).is_err(), "not even previewed");
+        assert!(!elsewhere_dir.join("settings.local.json").exists());
+
+        // a real .claude whose settings file links out
+        std::fs::remove_file(project.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::write(elsewhere_dir.join("x.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(elsewhere_dir.join("x.json"), project.join(".claude/settings.local.json")).unwrap();
+        assert!(apply_change(&c, false, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(elsewhere_dir.join("x.json")).unwrap(), "{}");
+
+        // the plain case still works
+        std::fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
+        assert!(apply_change(&c, false, &mut Vec::new()).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

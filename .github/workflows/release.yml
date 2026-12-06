@@ -2,6 +2,14 @@ name: Release
 
 # Push a tag like v0.1.0 to build everything and publish a GitHub release.
 # Run it by hand (Actions → Release → Run workflow) to build the files without publishing.
+#
+# Before tagging, the release commit must also move the plugin's marketplace entry
+# (.claude-plugin/marketplace.json, plugins[0].source.ref) to the new tag: Claude Code installs and
+# updates the plugin from that ref, not from main. The publish job refuses a tag it doesn't match.
+# Push the commit and the tag together (git push origin main vX.Y.Z), since the marketplace file on
+# main names a tag that has to exist.
+#
+# No build cache here: release builds start clean, so nothing cached by other runs can reach them.
 on:
   push:
     tags: ["v*"]
@@ -38,9 +46,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - run: cargo build --locked --release -p tokenhog --target ${{ matrix.target }}
@@ -55,7 +60,9 @@ jobs:
             7z a "dist/$name.zip" "$name" > /dev/null
           else
             cp "target/${{ matrix.target }}/release/tokenhog" "$name"/
-            tar -czf "dist/$name.tar.gz" "$name"
+            # files owned by root (uid/gid 0), not the runner's user: GNU tar on Linux, bsdtar on macOS
+            if [[ "$RUNNER_OS" == Linux ]]; then own=(--owner=0 --group=0 --numeric-owner); else own=(--uid 0 --gid 0); fi
+            tar "${own[@]}" -czf "dist/$name.tar.gz" "$name"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -73,9 +80,6 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: app
       - run: cargo install tauri-cli --version "=2.13.0" --locked
       - working-directory: crates/tokenhog-app
         run: cargo tauri build --target universal-apple-darwin --bundles app
@@ -86,7 +90,7 @@ jobs:
           # refuses the app's notifications
           codesign --force --deep --sign - "$app"
           mkdir -p dist dmg
-          tar -czf dist/Tokenhog-macos.app.tar.gz -C "$(dirname "$app")" Tokenhog.app
+          tar --uid 0 --gid 0 -czf dist/Tokenhog-macos.app.tar.gz -C "$(dirname "$app")" Tokenhog.app
           cp -R "$app" dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname Tokenhog -srcfolder dmg -ov -format UDZO dist/Tokenhog-macos.dmg
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -111,6 +115,10 @@ jobs:
         run: |
           want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
+      - name: Plugin marketplace points at this tag
+        run: |
+          ref=$(jq -r '.plugins[] | select(.name == "tokenhog") | .source.ref' .claude-plugin/marketplace.json)
+          [ "$ref" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but .claude-plugin/marketplace.json says ref $ref"; exit 1; }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist

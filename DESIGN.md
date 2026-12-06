@@ -71,7 +71,7 @@ The hub is a small HTTPS server inside `tokenhog hub` on the main machine. Agent
    user already runs). Optional automatic port mapping via UPnP-IGD / NAT-PMP / PCP, **off by default**
    (opening an internet port on a laptop must be a conscious choice).
 3. **Reverse (pull)** — when the *agent* is the reachable side (a server with a public IP, like a
-   trading box), the hub connects to the agent instead. Same protocol, same auth.
+   cloud VM), the hub connects to the agent instead. Same protocol, same auth.
 4. **Tunnel** — *(removed in 0.5: the relay covers other networks; see below)* built-in **SSH** (`ssh -R` / `-L`) to any box the user can already SSH into (often the
    remote machine itself); SSH is on every OS and needs no provider. Tunnel tools the user already has
    installed (cloudflared, ngrok, bore, …) are detected and *offered*, never required.
@@ -182,11 +182,19 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   later can't open a recording of the pairing. Older joiners and hubs fall back to the line alone.
 - **The hub's server limits.** Head within 10 s however slowly it trickles in; 32 connections, 4
   per address (IPv6 by its /64); a direct batch up to 16 MiB (machines keep theirs to 8 MiB);
-  48 MiB of bodies held at once in all; 2 GiB a day per machine, direct and relayed together. A
-  short code allows 3 wrong tries per address, checked at both steps, and 4 open exchanges per
-  address. A machine's authenticated ping carries a nonce the hub echoes. Another machine's
+  48 MiB of bodies held at once in all, and 16 MiB from one address, so one address can't hold
+  up ingest, pings and pairing for the others; a body slower than 32 KiB/s after its first 5 s
+  is cut off; 2 GiB a day per machine, direct and relayed together. A short code allows 3 wrong
+  tries per address, checked at both steps, and 4 open exchanges per address; an exchange's
+  second step must come within 60 s of its first. A machine's authenticated ping carries a nonce
+  the hub echoes. A direct batch replayed within its freshness window is refused by (machine,
+  nonce); the hub remembers the last 100,000 and forgets the oldest first. Another machine's
   meter reading can raise the current window but not replace the window the hub read itself in
-  the last 30 minutes.
+  the last 30 minutes: it never changes when the hub last read that window, and a reading from
+  the future or older than the window's length is dropped.
+- **A bad row doesn't hold up a batch.** A row that breaks a constraint (a missing key) is
+  skipped. Anything else that fails an import fails the whole batch, and the hub's marks don't
+  move past it.
 - Store-and-forward without a spool: the agent's SQLite is the buffer; per-table rowid watermarks only
   advance after the hub's sealed ack. Retries never double count (meter has a unique index).
 - Hub import validates column names against its schema and overwrites `machine` with the authenticated
@@ -196,10 +204,16 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   broadcast address and loopback); a hub answers with its port and name only while a code is open.
   Then SPAKE2 (`/v1/pake`, the hub keeps the derived key for 60 s), and the usual sealed hello on
   `/v1/pair` with the session in `X-Tokenhog-Pake`. A hello that doesn't open is a wrong guess: 3
-  cancel the code. One open code per hub, so the hub knows which password to use. Nothing in the
+  from one address lock that address out, 10 in all cancel the code. One open code per hub, so the hub knows which password to use. Nothing in the
   broadcast or the exchange lets a listener test guesses offline; a fake hub that answers the
   broadcast gets one guess per joiner attempt and never sees usage, because the joiner saves a hub
-  only after the hub's reply opens with the agreed key.
+  only after the hub's reply opens with the agreed key. It saves the address it reached only if
+  that sealed reply lists it; otherwise the first address the reply lists (anything on the
+  network can answer the broadcast and pass the exchange on to the real hub). Using a code
+  expires the join line `hub pair` showed with it, and using that join line expires the code.
+  Strangers can spend a code's 10 wrong guesses in all, or fill the 32 open exchanges, and so
+  cancel or stall pairing for a while. We accept that: it costs them nothing they can use, and a
+  new code takes a second.
 - **No unsealed source can set where a machine sends usage.** Hub addresses are saved from the
   sealed pairing reply and updated only from sealed acknowledgements, and `wire::clean_urls` keeps
   only plain `http(s)://host[:port]` values (no credentials, paths or other schemes, at most 8).
@@ -599,17 +613,22 @@ Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe o
 - **The lever:** the Agent tool's `model` input outranks the agent file and the env var. A PreToolUse hook on `Agent|Task` can set it with `updatedInput`.
   - Checked on 2.1.335: it works without `permissionDecision`, so the hook never touches permissions.
   - A subagent starts a fresh context, so its model costs no cache.
-- **Classifier (`classify`):** uses the description plus the first 300 characters of the prompt, because later text is context and mentions words like "review" or "security" in passing.
-  - review (review, audit, debug, diagnose, design…) wins over build (edit, fix, implement, write, synthesise, run tests…), which wins over gather (research, search, look up, find, collect, summarise…).
+- **Classifier (`classify`):** the short description decides when it names a kind ("Docs lookup", "Fix: cache layer", "Price scan"); otherwise the instructions in the first 400 characters of the prompt do.
+  - review (review, audit, debug, diagnose, design…) wins over build (edit, fix, implement, write, synthesise, run tests…), which wins over gather (research, search, scan, survey, census, compare, analyse, look up, find, collect, summarise…).
+  - In the prompt a verb counts only as an instruction: opening its clause, after nothing but lead-in words ("Please fix", "Your task is to build", "then edit"). Clauses split at punctuation and at "and", "then", "or". Verbs that describe the world don't count: "for an owner who writes Python", "tools they can use to build a forecast", "the menu rules create a gap". An "-ing" word opening a list item names a topic, not an order.
+  - "Write your notes/findings to …" is how a lookup hands back its work, not an edit.
   - Words after a negation don't count ("do not edit anything").
-  - Gather also needs no edit asked for anywhere in the prompt.
+  - Gather also needs no edit asked for anywhere in the prompt (as an instruction).
   - Anything else is unclear.
+  - Fixed in 0.6.1: the first version matched verbs anywhere in the opening, so research prompts that described who the work was for ("an owner who writes Python", "tools to build a forecast") read as building, and the old default then moved them up to the main model.
   - Tested by classifying several hundred real launch prompts from transcripts, compared with what each agent then did (its tool mix). Nothing that edited code was sent to the cheaper model.
 - **Decision (`decide`):**
-  - gather goes to `advise.cheaper_model`, never above the main conversation's model;
-  - build and review go to the main conversation's model, even when `CLAUDE_CODE_SUBAGENT_MODEL` would move them down (`route.keep_work_on_main`);
+  - gather goes to `advise.cheaper_model`, never above the model the subagent would get anyway (the env var, else the main conversation's);
+  - build and review keep that model. Routing only ever moves a subagent down. `route.keep_work_on_main` (off by default since 0.6.1) moves them up to the main model when the env var sets a cheaper one;
   - unclear tasks are left alone.
-- **Never touched:** a launch that names a model, forks, built-in and plugin agents, and agents whose file sets `model:`.
+- **A launch that names a model:** a clear lookup on a pricier model than `advise.cheaper_model` moves down (`route.lower_named`, on by default); nothing named is moved up, and other named launches are left alone. Claude often names a model out of habit, and once a session has seen a hook rewrite a launch it keeps writing the model itself.
+- **Never touched:** forks (they always run on the parent's model), built-in and plugin agents, and agents whose file sets `model:`.
+- **Auto mode:** a hook's `updatedInput` without a permission decision is denied once ("a hook changed this call's input after auto mode reviewed it") and Claude re-issues the call with the hook's input, model included. The hook never grants permissions, so this round trip stays.
 - **The main conversation's model:** read from the message that launches the agent, found by `tool_use_id` in the transcript. Claude Code can write that message a moment after the hook starts, so the hook waits up to 0.5 s for it.
 - **Settings:**
   - `route.by_task`: on | dry-run | off. Dry-run only records what it would do.
@@ -618,12 +637,12 @@ Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe o
   - Each decision goes to `taskmodel.jsonl` (no prompt text). The agent copies it into `hook_events` (kind `taskmodel`), and tracking counts it.
   - At ingest every subagent gets `agents.task_kind` from its first prompt (schema v7 re-reads subagent transcripts once). That's the basis for the `route:by-task` recommendation and its metric (`TopTierShare gather_subagents`).
 - **The recommendation (`route:by-task`):**
-  - Without the env var, it's a saving: lookups and research on the top model, repriced.
-  - With the env var set to a cheaper model, it's a quality fix with no saving shown. It says what keeping building and reviewing on the main model costs over the env var alone.
+  - A saving: lookups and research that ran on the top model, repriced on the cheaper one. With the env var set, those are the launches where Claude named the top model.
+  - Before 0.6.1 it was offered with the env var set as a "quality fix" that kept building and reviewing on the main model. That raised spend, so it's gone.
   - When the hook is installed, `subagent-model` (the env var) isn't offered.
 - **Checked end to end:** `claude -p --model opus` in a scratch project with the hook.
   - A lookup with no env var ran on Sonnet.
-  - A bug fix with `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` ran on Opus.
+  - A bug fix with `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` ran on Opus (with `route.keep_work_on_main` on, the default then).
 - **Found on the way:** Claude Code re-reads settings.json in open sessions. A session opened before `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` was applied ran its next subagent on Sonnet, and its shell had the variable.
   - Tracking therefore counts use in any session as a change working.
   - "Not working" is judged only on sessions opened after the change, since not every setting may apply mid-session.
@@ -704,18 +723,18 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
   - Candidates are numbered. A candidate is a fetchable tool's output (Read, Grep, Glob, Bash, Web*, MCP) of at least 400 tokens, from before the last two prompts. It carries a `superseded` flag (same file re-read or edited later, same command re-run).
   - Other big outputs are listed as "kept".
 - **Picker:** `claude -p --model haiku --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json`, with the digest on stdin. Running with no settings means no hooks fire. It times out after 3 minutes.
-  - The reply is parsed for `drop[n, why]`, `dead_ends`, `compact` and `compact_short`. Only numbered candidates can be dropped, each once.
+  - The reply is parsed for `drop[n, why]` and `dead_ends`. Only numbered candidates can be dropped, each once. A dead end's turns must be `T<n>` or `T<n>-T<m>` within the digest. Its reasons stay data: they are shown quoted as Haiku's words, on one line without control characters, and never become a command or text in the session.
   - The picks are saved to `smarttrim/<id>.json` and stay valid until the session sends another request. Each call is logged to `smarttrim.jsonl` (cost, tokens, ms, picks).
 - **When:**
   - The agent's minute sweep makes one call at a time, for the biggest conversation of at least `smarttrim.min_tokens` (100k) whose cache expires within 10 minutes or has expired (last request within 2 days), with no compaction since and no current picks.
   - At most `smarttrim.max_per_day` (30) calls in 24 hours. A failed call waits 6 hours.
   - `tokenhog trim --smart` asks on demand, whether the setting is on or off.
 - **Use:**
-  - Picked outputs join the plan as `picked` (with Haiku's reason). Its `compact` and `compact_short` replace the rule-based `/compact` wording.
+  - Picked outputs join the plan as `picked` (with Haiku's reason). The `/compact` line is built by Tokenhog from what was picked (file names and commands, stripped of quotes and shell characters), never from the model's text.
   - The gate adds "or keep the conversation word for word without N stale tool outputs: `! tokenhog trim --fork`, then /resume" when 10k+ tokens are picked.
 - **Fork (`tokenhog trim --fork`):** writes a copy next to the original under a new id, using the smart picks, or else the rule-based stale outputs. Each is re-checked against the candidates.
   - The copy drops `NOT_COPIED` lines: titles, the remote bridge, frame links, artifact monitors, the cost total, and `api-request*` records.
-  - It rewrites `sessionId` and every uuid field (the chain stays intact) and replaces each picked `tool_result` with a stub. The stub names the output, its size and why, plus the stash path `trimmed/<new>/<tool_use_id>.json`.
+  - It rewrites `sessionId` and every uuid field (the chain stays intact) and replaces each picked `tool_result` with a stub. The stub is fixed wording: the output's tool and target, its size and the stash path `trimmed/<new>/<tool_use_id>.json`.
   - Its `toolUseResult` is replaced, and it gets a "✂ <title>" `custom-title`. `file-history/<id>` is copied, and the file is written via a temp file and rename.
 - **When a copy can be made (`trim::fork_hold`):** only when nothing has run in the session for a minute (no request, and Claude Code's session registry doesn't say busy) and its cache has expired.
   - A copy starts without a cache, so making it while the cache is warm re-sends the whole conversation early. The CLI refuses that unless `--force` is passed.
@@ -727,7 +746,7 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
   - Without Terminal.app, the command is copied to the clipboard instead.
   - Nothing can switch a running Claude Code window to another session, so the old window stays open, and the user is told to close it.
 - **Checked end to end (2.1.335):** a three-turn Haiku session was picked ($0.0003), forked and resumed. Claude said the output was gone and re-ran the command; the resume read 38k from the cache and wrote 9k.
-- **On one real 350k session:** 17 picks with reasons, 2 dead ends and a specific `/compact` line, for $0.0026 in 11 s. It picked only 14k, because most of that context was conversation and system prompt rather than tool output.
+- **On one real 350k session:** 17 picks with reasons and 2 dead ends, for $0.0026 in 11 s. It picked only 14k, because most of that context was conversation and system prompt rather than tool output.
 
 ## Install and releases (built, 2026-12-02)
 
@@ -818,9 +837,31 @@ relay from the transport list above.
   paired from 0.6 starts with empty marks, so even its first batch can't be skipped; one paired
   earlier takes its first batch with marks as the start. Direct sends carry the same marks and
   move them when they follow on; their watermarks still move on the reply.
+- **One bad batch doesn't hold up the rest.** A relayed batch that can't be imported is refused
+  like one that doesn't follow on: the hub logs it, the relay may delete it, the marks stay, and
+  the receipt makes its machine send again from them. The batches after it, from every machine,
+  are collected as usual. Only a busy database stops a collection where it is.
+- **Replays bring nothing.** The relay could hand over a stored batch again, any time. A batch
+  whose `to` is at or below the hub's marks for every table brings nothing new: its receipt
+  confirms it, but it isn't imported or counted against the daily allowance, and it doesn't
+  touch the machine's live sessions, last seen or version. A batch sealed more than 8 days ago
+  is dropped (the relay deletes what waited 7). For machines from before 0.6 the batch number
+  rule stays; one of their batches over the daily limit isn't confirmed and waits.
 - **Batch numbers.** Each batch also carries `batch`, a per-machine counter stored before the
   batch leaves (never reused after a crash). The hub keeps the highest (`machines.relay_batch`).
   For machines from before 0.6, whose batches carry no marks, it imports only newer numbers.
+- **A new box costs a little work.** `GET /v1` gives `pow: {bits, day}`. Before `POST /v1/box`
+  the hub finds a nonce (lowercase hex) such that
+  `sha256("tokenhog-box:" + read_hash + ":" + day + ":" + nonce)` starts with that many zero
+  bits, on all cores. It refuses more than 32 bits. If the day changed meanwhile (403 `pow`), it
+  tries once more with the new values.
+- **When the relay says wait.** A 429 carries `{"error": "quota"|"busy"|"rate_limited",
+  "until"}` and/or `Retry-After`. Until then (a day at most) no call goes to that relay: the hub
+  collects and registers after it, a machine sends directly meanwhile where it can. Each wait is
+  logged once and shown in the app (`relay-status.json`, `send-status.json`).
+- **A box the relay doesn't know** (404: it expired, or was made before 0.6.1): the hub says so
+  once, in its log and the app, and stops using it. `tokenhog relay enable` then makes a new
+  one; machines that send only through the relay pair again.
 - **Compressed.** Relayed batches are zstd-compressed before sealing (the caps count bytes).
   Readers tell the two kinds apart by the first byte of the plaintext. Direct sends stay plain
   JSON, so older hubs keep working.
@@ -831,7 +872,8 @@ relay from the transport list above.
   and doesn't bill a hibernating socket. A ping every 50 s keeps proxies from closing it; the relay
   answers without waking. Without the socket the hub checks every 15 minutes; with it, every
   6 hours in case a notice was missed. It reads at most 8 pages per collection and messages of at
-  most 64 KiB.
+  most 64 KiB. A page ends at a size or a number of items, whichever comes first; with more
+  waiting, the hub collects again a minute later.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `tokenhog relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.tokenhog.dev.** The Worker has no workers.dev or preview address, so every
@@ -840,7 +882,9 @@ relay from the transport list above.
   small number; the code becomes `42-K7QM-4TZP`. The two machines run the same SPAKE2 exchange as
   on a network, with the relay passing the messages: only the number reaches it. A nameplate
   lasts 10 minutes and carries one attempt. The hub's agent answers it (`code::open_plate`), so
-  a code made in the app works too.
+  a code made in the app works too. The joiner sends a random tag (`X-Joiner`, 16 hex) with
+  every call of one attempt. The hub checks the code is still open before each hello, and again
+  before it adds the machine, so one poll full of guesses can't go past 10.
 - **The last 3 days.** A machine that pairs with a hub that has a relay records `hub.since`, and
   sends only rows from after it through the relay: by `ts` or `ts_ms`, or by the time of the
   session's requests. Older history stays on that machine.

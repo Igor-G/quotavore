@@ -730,8 +730,11 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
         .into_iter()
         .enumerate()
         .map(|(i, f)| {
+            // a fix that belongs to another machine isn't previewed here: its paths are that
+            // machine's, and nothing on this one should be read for it
+            let elsewhere = actions::elsewhere(&f, run.scope.as_ref(), &me);
             let mut preview = Vec::new();
-            for c in &f.changes {
+            for c in f.changes.iter().filter(|_| elsewhere.is_none()) {
                 let _ = actions::apply_change(c, true, &mut preview);
             }
             Rec {
@@ -740,7 +743,7 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
                 applied: journal.iter().rev().find(|a| a.finding == f.id && a.undone_at.is_none()).map(|a| a.id.clone()),
                 saving_pts: f.saving_usd_week.zip(run.usd_per_pt).map(|(s, p)| s / p),
                 preview,
-                elsewhere: actions::elsewhere(&f, run.scope.as_ref(), &me),
+                elsewhere,
                 finding: f,
             }
         })

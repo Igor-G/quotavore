@@ -7,7 +7,12 @@
   "plugins": [
     {
       "name": "tokenhog",
-      "source": "./plugin",
+      "source": {
+        "source": "git-subdir",
+        "url": "Igor-G/tokenhog",
+        "path": "plugin",
+        "ref": "v0.6.1"
+      },
       "description": "Install Tokenhog (where your Claude tokens go) and pair this machine with your main one using a short code."
     }
   ]

@@ -109,7 +109,7 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
         let _ = tokenhog_core::config::write_json_atomic(&tokenhog_core::paths::tokenhog_home().join("update.json"), &s);
     }
     if !no_restart && tokenhog_core::service::installed() {
-        tokenhog_core::service::restart()?;
+        tokenhog_core::service::reload()?;
         println!("The agent restarted on {target}.");
     }
     println!("Updated to Tokenhog {target}.");
@@ -142,10 +142,19 @@ pub fn auto_tick() -> bool {
     let _ = tokenhog_core::config::write_json_atomic(&tokenhog_core::paths::tokenhog_home().join("update.json"), &s);
     eprintln!("tokenhog agent: installing Tokenhog {target} (update.auto)");
     let Ok(exe) = std::env::current_exe() else { return false };
-    match Command::new(exe).args(["update", "--yes", "--no-restart"]).status() {
+    // in a process group of its own: the installer reloads the login service, which stops this agent
+    // and everything in its group
+    let mut cmd = Command::new(exe);
+    cmd.args(["update", "--yes", "--no-restart"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    match cmd.status() {
         Ok(st) if st.success() => {
             eprintln!("tokenhog agent: updated to {target}; restarting");
-            if let Err(e) = tokenhog_core::service::restart() {
+            if let Err(e) = tokenhog_core::service::reload_detached() {
                 eprintln!("tokenhog agent: restarting: {e:#}");
             }
             true

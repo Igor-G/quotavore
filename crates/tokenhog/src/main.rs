@@ -260,6 +260,9 @@ enum AgentAction {
     Status,
     /// Restart the service (e.g. after changing config).
     Restart,
+    /// Load the service again, so it starts on a replaced binary (macOS needs this after an update).
+    #[command(hide = true)]
+    Reload,
 }
 
 #[derive(Subcommand)]
@@ -1004,6 +1007,7 @@ fn main() {
             AgentAction::Uninstall => service::uninstall(),
             AgentAction::Status => service::status(),
             AgentAction::Restart => service::restart().map(|_| println!("agent restarted")),
+            AgentAction::Reload => service::reload().map(|_| println!("agent restarted")),
         },
         Cmd::Hub { action } => match action {
             HubAction::Enable { port, bind } => hub::enable(port, &bind),

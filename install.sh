@@ -58,6 +58,23 @@ unpack() { # archive dir: -o keeps the files owned by whoever runs this (GNU tar
   tar -xzof "$1" -C "$2" || die "couldn't unpack $(basename "$1"); nothing was installed"
 }
 
+# macOS: an agent already running as a login item is loaded again, so it starts on the new binary.
+# launchd ties a login item loaded at login to the binary it was loaded with, and won't restart it
+# on a replaced one. Run in a process group of its own (set -m): when the agent itself runs this
+# update, unloading it stops everything in its group.
+reload_agent() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  plist="$HOME/Library/LaunchAgents/dev.tokenhog.agent.plist"
+  dom="gui/$(id -u)"
+  [ -f "$plist" ] && launchctl print "$dom/dev.tokenhog.agent" > /dev/null 2>&1 || return 0
+  set -m
+  sh -c 'launchctl bootout "$1/dev.tokenhog.agent" 2> /dev/null
+         i=0; until launchctl bootstrap "$1" "$2" 2> /dev/null; do i=$((i + 1)); [ $i -ge 10 ] && exit 1; sleep 1; done' \
+    _ "$dom" "$plist" < /dev/null > /dev/null 2>&1 &
+  if wait $! 2> /dev/null; then say "  agent: restarted"; else say "  agent: couldn't restart it; run: tokenhog agent install"; fi
+  set +m
+}
+
 main() {
   REPO="Igor-G/tokenhog"
   ASSUME_YES=0 SETUP=1 APP=1 VERSION="" ALLOW_ROOT=0
@@ -178,6 +195,9 @@ main() {
       exec 3<&-
       case "$answer" in ""|y|Y|yes|Yes) setup_now=1 ;; esac
     fi
+  fi
+  if [ "$setup_now" != 1 ]; then
+    reload_agent
   fi
   if [ "$setup_now" = 1 ]; then
     [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || say "  (Claude Code's folder doesn't exist yet; Tokenhog starts tracking once you use Claude Code)"

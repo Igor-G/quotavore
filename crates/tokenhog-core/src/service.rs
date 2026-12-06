@@ -202,6 +202,48 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
+/// After the binary was replaced: start the agent on the new one. On macOS a plain restart isn't
+/// enough: a login item loaded at login carries a launch constraint for the binary it was loaded
+/// with, and launchd refuses a different one ("OS_REASON_CODESIGNING") until the job is loaded again.
+pub fn reload() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if !installed() {
+            anyhow::bail!("the agent service is not installed: run `tokenhog agent install`");
+        }
+        let (dom, p) = (gui_domain()?, plist_path().display().to_string());
+        let _ = run("launchctl", &["bootout", &format!("{dom}/{LABEL}")]);
+        // bootout returns before the job is gone: a bootstrap right after can fail once or twice
+        let mut last = None;
+        for _ in 0..10 {
+            let out = run("launchctl", &["bootstrap", &dom, &p])?;
+            if out.status.success() {
+                return Ok(());
+            }
+            last = Some(out);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        ok_or_explain(last.expect("tried"), "launchctl bootstrap")
+    }
+    #[cfg(not(target_os = "macos"))]
+    restart()
+}
+
+/// `reload` from inside the agent: in a process of its own, which outlives the agent it stops.
+pub fn reload_detached() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe()?;
+        std::process::Command::new(exe).args(["agent", "reload"])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .process_group(0).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    restart()
+}
+
 pub fn status() -> Result<()> {
     println!("service installed: {}", if installed() { "yes" } else { "no (run `tokenhog agent install`)" });
     #[cfg(target_os = "macos")]

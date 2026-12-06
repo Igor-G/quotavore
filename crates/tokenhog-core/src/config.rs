@@ -39,17 +39,21 @@ pub fn save(cfg: &Value) -> Result<()> {
 /// - `p` itself being a link is followed only inside Claude's or Tokenhog's own folders (a
 ///   settings.json kept with your dotfiles); anywhere else it could point outside the project,
 ///   so the write is refused;
+/// - the folder it goes into being a link (a repository's `.claude` pointing at another folder)
+///   is likewise refused outside those folders;
 /// - the file keeps its permissions (`mode` for a new one, else the usual).
 pub fn write_atomic(p: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     use std::io::Write;
+    let real = |d: &Path| fs::canonicalize(d).ok();
+    let ours = |at: &Path| [paths::claude_dir(), paths::tokenhog_home()].iter().filter_map(|d| real(d)).any(|d| at.starts_with(d));
+    anyhow::ensure!(parent_in_place(p) || p.parent().and_then(real).is_some_and(|d| ours(&d)),
+                    "{} is in a folder that is a link to another one; not writing there", p.display());
     let mut target = p.to_path_buf();
     if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
         // judged by where the link really sits: `~/.claude/../x` or a linked parent folder
         // only looks like it's inside
-        let real = |d: &Path| fs::canonicalize(d).ok();
         let at = p.parent().and_then(real).zip(p.file_name()).map(|(d, n)| d.join(n));
-        let ours = at.is_some_and(|at| [paths::claude_dir(), paths::tokenhog_home()].iter().filter_map(|d| real(d)).any(|d| at.starts_with(d)));
-        anyhow::ensure!(ours, "{} is a link to another file; not writing through it", p.display());
+        anyhow::ensure!(at.is_some_and(|at| ours(&at)), "{} is a link to another file; not writing through it", p.display());
         target = fs::canonicalize(p).with_context(|| format!("{} is a link to a missing file", p.display()))?;
     }
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -80,15 +84,37 @@ pub fn write_atomic(p: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     written
 }
 
+/// Is the folder `p` goes into where its path says, not a link to somewhere else? Its own
+/// real path must be its parent's real path plus its name: `.claude` that is a link (or `..`)
+/// fails. Links further up (macOS's /var, a linked code folder) don't matter here. A folder that
+/// doesn't exist yet is created where the path says, so it is in place.
+pub fn parent_in_place(p: &Path) -> bool {
+    let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else { return true };
+    if fs::symlink_metadata(dir).is_err() {
+        return parent_in_place(dir); // made later, inside its parent: that one must be in place
+    }
+    let (Some(name), Some(up)) = (dir.file_name(), dir.parent()) else { return fs::canonicalize(dir).is_ok() };
+    let up = if up.as_os_str().is_empty() { Path::new(".") } else { up };
+    match (fs::canonicalize(dir), fs::canonicalize(up)) {
+        (Ok(d), Ok(u)) => d == u.join(name),
+        _ => false,
+    }
+}
+
+/// Settings files are small: anything bigger, or not a regular file (a FIFO would block), is refused.
+const MAX_SETTINGS: u64 = 16 << 20;
+
 pub fn read_json(p: &Path) -> Result<Map<String, Value>> {
-    match fs::read(p) {
+    match paths::read_regular(p, MAX_SETTINGS) {
         Ok(b) if !b.is_empty() => match serde_json::from_slice::<Value>(&b)
             .with_context(|| format!("{} is not valid JSON; not touching it", p.display()))?
         {
             Value::Object(m) => Ok(m),
             _ => anyhow::bail!("{} is not a JSON object; not touching it", p.display()),
         },
-        _ => Ok(Map::new()),
+        Ok(_) => Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e).with_context(|| format!("can't read {}; not touching it", p.display())),
     }
 }
 
@@ -159,6 +185,23 @@ mod tests {
         write_atomic(&d.join("CLAUDE.md"), b"hi", None).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert_eq!(fs::read_to_string(d.join("CLAUDE.md")).unwrap(), "hi");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_linked_folder_outside_our_folders_is_refused() {
+        let d = dir();
+        let victim = d.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::create_dir_all(d.join("repo")).unwrap();
+        symlink(&victim, d.join("repo/.claude")).unwrap();
+        assert!(!parent_in_place(&d.join("repo/.claude/settings.local.json")));
+        assert!(write_atomic(&d.join("repo/.claude/settings.local.json"), b"{}", None).is_err());
+        assert!(write_atomic(&d.join("repo/.claude/new/x.md"), b"x", None).is_err(), "nor below it");
+        assert!(fs::read_dir(&victim).unwrap().next().is_none());
+        // a real folder (even under a linked temp dir, as on macOS) and one still to be made are fine
+        assert!(parent_in_place(&d.join("repo/settings.json")) && parent_in_place(&d.join("repo/a/b/c.json")));
+        write_atomic(&d.join("repo/a/b/c.json"), b"{}", None).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 

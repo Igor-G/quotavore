@@ -36,6 +36,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use tokenhog_core::transcript::{printable, printable_line};
 use tokenhog_core::{ingest::Ingestor, meter, paths, service};
 
 #[derive(Parser)]
@@ -497,7 +498,7 @@ fn agent(once: bool) -> Result<()> {
                     live_changed = true;
                 } else if p.extension().is_some_and(|x| x == "jsonl") {
                     if let Err(e) = ing.ingest_transcript(&p) {
-                        eprintln!("tokenhog agent: {}: {e}", p.display());
+                        eprintln!("tokenhog agent: {}: {}", printable_line(&p.display().to_string()), printable_line(&e.to_string()));
                     }
                 }
             }
@@ -572,7 +573,7 @@ fn doctor(json: bool) -> Result<()> {
     }
     let color = std::env::var_os("NO_COLOR").is_none();
     let paint = |code: &str, s: &str| if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_owned() };
-    println!("TOKENHOG DOCTOR · {} · {}", r.machine, match r.role { "hub" => "main machine (hub)", "member" => "paired with a hub", _ => "standalone" });
+    println!("TOKENHOG DOCTOR · {} · {}", printable_line(&r.machine), match r.role { "hub" => "main machine (hub)", "member" => "paired with a hub", _ => "standalone" });
     for c in &r.checks {
         let mark = match c.level {
             Level::Ok => paint("32", "✓"),
@@ -580,12 +581,13 @@ fn doctor(json: bool) -> Result<()> {
             Level::Fail => paint("31", "✗"),
             Level::Info => paint("2", "·"),
         };
-        println!("  {mark} {}", c.title);
+        // checks quote machine names, addresses and errors from the hub or the relay
+        println!("  {mark} {}", printable_line(&c.title));
         for l in c.detail.iter().flat_map(|d| d.lines()) {
-            println!("      {l}");
+            println!("      {}", printable_line(l));
         }
         if let Some(f) = &c.fix {
-            println!("      fix: {f}");
+            println!("      fix: {}", printable_line(f));
         }
     }
     if r.role != "member" && tokenhog_core::relay::Owner::from_config(&config()).is_none() {
@@ -649,7 +651,7 @@ fn alerts(state: Option<&str>) -> Result<()> {
             println!("limit warnings {}", if guard::alerts_on() { "on" } else { "off" });
             let now = chrono::Utc::now().timestamp();
             match guard::current(now) {
-                Some(a) => println!("now: {} {}", a.title, a.body),
+                Some(a) => println!("now: {} {}", printable_line(&a.title), printable_line(&a.body)),
                 None => println!("now: nothing close to a limit"),
             }
         }
@@ -671,7 +673,7 @@ fn subagents(days: i64) -> Result<()> {
     for (title, groups) in [("by type", &p.by_type), ("by what they did", &p.by_purpose)] {
         println!("\n  {title:<22} {:>5} {:>9} {:>9} {:>9} {:>6}", "runs", "spend", "median", "p90", "Opus");
         for g in groups.iter() {
-            println!("  {:<22} {:>5} {:>9} {:>9} {:>9} {:>5.0}%", g.name, g.runs, m(g.usd), m(g.median_usd), m(g.p90_usd), (g.top_tier_share * 100.0).round().abs());
+            println!("  {:<22} {:>5} {:>9} {:>9} {:>9} {:>5.0}%", cell(&g.name, 40), g.runs, m(g.usd), m(g.median_usd), m(g.p90_usd), (g.top_tier_share * 100.0).round().abs());
         }
     }
     println!("\n  context: peaks at {}k tokens at the median, {}k for the biggest tenth; re-reading past 100k cost {}",
@@ -680,10 +682,44 @@ fn subagents(days: i64) -> Result<()> {
     println!("  setup: each run's first request (system prompt, tools, task) cost {} in all", m(p.spawn_usd));
     println!("\n  costliest runs:");
     for r in &p.top {
-        println!("    {:>7}  {} ({}, {}): {} requests, peak {}k", m(r.usd), r.description.as_deref().unwrap_or(&r.agent_type),
-                 r.agent_type, r.purpose, r.requests, r.peak_ctx / 1000);
+        println!("{}", run_row(r, &m(r.usd)));
     }
     Ok(())
+}
+
+/// A table cell from a transcript or another machine: one line, no control characters, at
+/// most `n` characters.
+fn cell(s: &str, n: usize) -> String {
+    printable_line(s).chars().take(n).collect()
+}
+
+/// One of the costliest subagent runs: its description and type are whatever the transcript says.
+fn run_row(r: &tokenhog_core::subagents::Run, usd: &str) -> String {
+    format!("    {usd:>7}  {} ({}, {}): {} requests, peak {}k", cell(r.description.as_deref().unwrap_or(&r.agent_type), 120),
+            cell(&r.agent_type, 60), r.purpose, r.requests, r.peak_ctx / 1000)
+}
+
+/// What `tokenhog trim --fork` says it wrote: the title comes from the session's own title.
+fn fork_message(f: &tokenhog_core::smarttrim::Forked) -> String {
+    let title = cell(&f.title, 100);
+    format!("Wrote \"{title}\": {} outputs replaced by a note, ≈{:.0}k tokens fewer. The original session is unchanged.\n\
+             In Claude Code: /resume and pick \"{title}\", or run: claude --resume {}", f.dropped, f.tokens / 1000.0, cell(&f.id, 64))
+}
+
+/// One stale output in `tokenhog trim`: the file name or command comes from the transcript,
+/// the note (if Haiku picked it) from the model, shown quoted as its words.
+fn item_rows(i: &tokenhog_core::trim::Item, k: impl Fn(f64) -> String) -> Vec<String> {
+    let what = format!("{} {}", i.tool, i.target.as_deref().map(|t| t.rsplit('/').next().unwrap_or(t)).unwrap_or(""));
+    let mut out = vec![format!("  {:>6}  {:<11} {:<40} {} after it", k(i.tokens), format!("{:?}", i.why).to_lowercase(), cell(&what, 40), k(i.after))];
+    if let Some(r) = i.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        out.push(format!("          Haiku: \u{201c}{}\u{201d}", cell(r, 100)));
+    }
+    out
+}
+
+/// A stretch Haiku thinks went nowhere: its turn range is checked, its reason quoted.
+fn dead_end_row(d: &tokenhog_core::smarttrim::DeadEnd) -> String {
+    format!("  dead end {} (Haiku: \u{201c}{}\u{201d})", cell(&d.turns, 16), cell(&d.why, 160))
 }
 
 fn week(back: usize) -> Result<()> {
@@ -693,7 +729,7 @@ fn week(back: usize) -> Result<()> {
             let d = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b").to_string()).unwrap_or_default();
             println!("Plan week {} – {}", d(w.start), d(w.end));
             for l in &w.lines {
-                println!("  {l}");
+                println!("  {}", printable_line(l)); // names sessions
             }
         }
         None => println!("no plan week on record that far back"),
@@ -724,7 +760,7 @@ fn calibration() -> Result<()> {
         } else {
             "shared price (never ran alone long enough)".to_owned()
         };
-        println!("  {:<32} {:>9} {:>10} {:>6.0}%  {basis}", s.label, format!("${:.2}", s.usd_per_pct),
+        println!("  {:<32} {:>9} {:>10} {:>6.0}%  {basis}", cell(&s.label, 60), format!("${:.2}", s.usd_per_pct),
                  s.week_usd_per_pct.map(|w| format!("${w:.2}")).unwrap_or_else(|| "–".into()), s.share * 100.0);
     }
     println!("\nA stretch is 5+ meter points where one kind of work was 80%+ of the spend.");
@@ -828,9 +864,7 @@ fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool, force: bool)
         if json {
             println!("{}", serde_json::to_string_pretty(&f)?);
         } else {
-            println!("Wrote \"{}\": {} outputs replaced by a note, ≈{:.0}k tokens fewer. The original session is unchanged.",
-                     f.title, f.dropped, f.tokens / 1000.0);
-            println!("In Claude Code: /resume and pick \"{}\", or run: claude --resume {}", f.title, f.id);
+            println!("{}", fork_message(&f));
         }
         return Ok(());
     }
@@ -854,7 +888,7 @@ fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool, force: bool)
         return Ok(());
     }
     let k = |t: f64| format!("{:.0}k", t / 1000.0);
-    println!("session {}  ·  {}  ·  context {}  ·  cache {} ({} TTL, idle {}m)", &sid[..8.min(sid.len())], plan.model, k(plan.ctx),
+    println!("session {}  ·  {}  ·  context {}  ·  cache {} ({} TTL, idle {}m)", cell(&sid, 8), cell(&plan.model, 60), k(plan.ctx),
              if warm { "warm" } else { "cold" }, if plan.cache_1h { "1h" } else { "5m" }, idle / 60);
     match plan.forecast.more_requests {
         Some(m) if plan.forecast.from_history => println!("forecast: {} requests so far; sessions that got this far made ~{m:.0} more (median of {}; savings counted over at most {:.0})",
@@ -869,16 +903,14 @@ fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool, force: bool)
     if let Some(sm) = &plan.smart {
         println!("  smart trim: Haiku picked {} outputs (≈{}) for ${:.4}", sm.drop.len(), k(sm.tokens()), sm.cost_usd);
         for d in sm.dead_ends.iter().take(3) {
-            println!("  dead end {}: {}", d["turns"].as_str().unwrap_or("?"), d["why"].as_str().unwrap_or(""));
+            println!("{}", dead_end_row(d));
         }
     }
     let mut items = plan.items.clone();
     items.sort_by(|a, b| b.tokens.total_cmp(&a.tokens));
     for i in items.iter().take(12) {
-        let what = format!("{} {}", i.tool, i.target.as_deref().map(|t| t.rsplit('/').next().unwrap_or(t)).unwrap_or(""));
-        println!("  {:>6}  {:<11} {:<40} {} after it", k(i.tokens), format!("{:?}", i.why).to_lowercase(), what.chars().take(40).collect::<String>(), k(i.after));
-        if let Some(r) = &i.reason {
-            println!("          {}", r.chars().take(100).collect::<String>());
+        for row in item_rows(i, k) {
+            println!("{row}");
         }
     }
     if items.len() > 12 {
@@ -895,9 +927,9 @@ fn trim(session: Option<&str>, json: bool, smart: bool, fork: bool, force: bool)
     let more = plan.forecast.more_requests.map(|m| m.min(prefs.num("coldtrim.horizon_requests")));
     let pays = more.is_none_or(|m| trim::cold_compact_pays(plan.ctx, &plan.model, plan.cache_1h, m, &prefs));
     println!("{}: {}", if warm { "when the cache goes cold" } else { "now (cold)" },
-             if pays { plan.compact_cmd(false) } else { "compacting won't pay back over the forecast; a new topic? /clear".into() });
+             if pays { printable_line(&plan.compact_cmd(false)) } else { "compacting won't pay back over the forecast; a new topic? /clear".into() });
     if plan.stale >= 10_000.0 {
-        println!("  or, word for word without the stale outputs: tokenhog trim --fork {}", &sid[..8.min(sid.len())]);
+        println!("  or, word for word without the stale outputs: tokenhog trim --fork {}", cell(&sid, 8));
     }
     let (n, usd) = smarttrim::spent(now - 30 * 86_400);
     if n > 0 || prefs.bool("smarttrim.enabled") {
@@ -1020,7 +1052,54 @@ fn main() {
         }
     };
     if let Err(e) = res {
-        eprintln!("tokenhog: {e:#}");
+        eprintln!("tokenhog: {}", printable(&format!("{e:#}")));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ESC: &str = "\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}31m\r\n";
+
+    fn plain(s: &str) -> bool {
+        !s.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn subagent_descriptions_and_types_print_plain() {
+        let r = tokenhog_core::subagents::Run {
+            session_id: "s".into(), agent_id: "a".into(), agent_type: format!("helper{ESC}"), description: Some(format!("Find{ESC}it")),
+            purpose: "research", model: "m".into(), depth: 1, usd: 1.0, requests: 3, peak_ctx: 12_000, over_100k_usd: 0.0, spawn_usd: 0.0,
+        };
+        let row = run_row(&r, "$1.00");
+        assert!(plain(&row), "{row:?}");
+        assert!(row.contains("Find]0;owned[2J31m  it (helper]0;owned[2J31m  , research): 3 requests, peak 12k"), "{row:?}");
+    }
+
+    #[test]
+    fn a_forks_title_prints_plain() {
+        let f = tokenhog_core::smarttrim::Forked {
+            id: "0000-1111".into(), path: "/x".into(), title: format!("✂ Fix{ESC}"), dropped: 2, tokens: 12_000.0,
+        };
+        let m = fork_message(&f);
+        assert!(m.lines().all(plain) && m.lines().count() == 2, "{m:?}");
+        assert!(m.contains("pick \"✂ Fix]0;owned[2J31m  \", or run: claude --resume 0000-1111"), "{m:?}");
+    }
+
+    #[test]
+    fn trim_items_and_dead_ends_print_plain_with_haikus_words_quoted() {
+        let i = tokenhog_core::trim::Item {
+            id: "t".into(), ts: "t".into(), tool: "Read".into(), target: Some(format!("/src/a{ESC}.rs")), tokens: 9_000.0,
+            why: tokenhog_core::trim::Why::Picked, after: 1_000.0, reason: Some(format!("done{ESC}; run /compact")),
+        };
+        let rows = item_rows(&i, |t| format!("{:.0}k", t / 1000.0));
+        assert!(rows.iter().all(|r| plain(r)), "{rows:?}");
+        assert!(rows[0].contains("Read a]0;owned[2J31m  .rs"), "{rows:?}");
+        assert_eq!(rows[1], "          Haiku: \u{201c}done]0;owned[2J31m  ; run /compact\u{201d}");
+        let d: tokenhog_core::smarttrim::DeadEnd = serde_json::from_value(serde_json::json!({"turns": "T2-T3", "why": format!("x{ESC}")})).unwrap();
+        let row = dead_end_row(&d);
+        assert!(plain(&row) && row.starts_with("  dead end T2-T3 (Haiku: \u{201c}x]0;owned"), "{row:?}");
     }
 }

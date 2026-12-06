@@ -74,7 +74,16 @@ fn hhmm(t: i64, now: i64) -> String {
     if (t - now).abs() < 20 * 3600 { d.format("%H:%M").to_string() } else { d.format("%a %H:%M").to_string() }
 }
 
+/// A session's name as the notification and status line show it: from a transcript (a title,
+/// a prompt) or another machine, so one plain line without control characters.
 fn label(conn: &Connection, sid: &str) -> String {
+    let raw = raw_label(conn, sid);
+    let one = crate::transcript::printable_line(&raw);
+    let one = one.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 { one.chars().take(59).collect::<String>() + "…" } else { one }
+}
+
+fn raw_label(conn: &Connection, sid: &str) -> String {
     crate::dash::session_name(conn, sid)
         .or_else(|| {
             conn.query_row("SELECT project FROM requests WHERE session_id = ?1 AND project IS NOT NULL LIMIT 1", [sid], |r| r.get::<_, String>(0))
@@ -252,7 +261,8 @@ impl From<AlertIn> for Alert {
 /// notify-send when present. Elsewhere nothing (the app's banner and the status line still
 /// show alerts). The handle says which way it went, for `tokenhog alerts test`.
 pub fn notify(title: &str, body: &str) -> std::thread::JoinHandle<Sent> {
-    let (title, body) = (title.to_owned(), body.to_owned());
+    // session names in it come from transcripts or other machines: no control characters
+    let (title, body) = (crate::transcript::printable_line(title), crate::transcript::printable_line(body));
     std::thread::spawn(move || send(&title, &body))
 }
 
@@ -383,5 +393,16 @@ mod tests {
         // nothing tracked burning: say where it likely comes from
         let quiet = assess(&db(), &[meter("5h", 95.0, None, None)], &[], now).unwrap();
         assert!(quiet.body.contains("claude.ai chat or another machine"), "{}", quiet.body);
+    }
+
+    #[test]
+    fn session_names_in_a_warning_are_one_plain_line() {
+        let c = db();
+        let now = 1_000_000;
+        req(&c, "a", "s1", now - 500, 8.0, 0);
+        c.execute("INSERT INTO session_meta VALUES ('s1', 'title', ?1, 'other')", ["fix it\u{1b}]0;owned\u{7}\nnow\u{9b}31m"]).unwrap();
+        let a = assess(&c, &[meter("5h", 95.0, None, None)], &[], now).unwrap();
+        assert_eq!(a.culprits[0].label, "fix it]0;owned now31m");
+        assert!(!a.body.chars().any(char::is_control), "{:?}", a.body);
     }
 }

@@ -118,6 +118,9 @@ pub struct ContextItem {
     /// file path, skill name(s), server or hook name
     pub name: String,
     pub chars: i64,
+    /// lines of an instruction file, counted from the text the transcript carries (the file
+    /// itself is never opened for this: its path may come from a container or another machine)
+    pub lines: Option<i64>,
 }
 
 fn chars(v: Option<&Value>) -> i64 {
@@ -134,7 +137,8 @@ fn context_line(line: &[u8]) -> Option<Line> {
     let session_id = v.get("sessionId").and_then(Value::as_str)?.to_owned();
     let ts = v.get("timestamp").and_then(Value::as_str)?.to_owned();
     let sidechain = v.get("isSidechain").and_then(Value::as_bool).unwrap_or(false);
-    let item = |kind: &'static str, name: String, chars: i64| ContextItem { session_id: session_id.clone(), ts: ts.clone(), sidechain, kind, name, chars };
+    let item = |kind: &'static str, name: String, chars: i64| ContextItem { session_id: session_id.clone(), ts: ts.clone(), sidechain, kind, name, chars, lines: None };
+    let lines = |v: Option<&Value>| v.and_then(Value::as_str).map(|t| t.lines().count() as i64);
     let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
     let mut out = Vec::new();
     match a.get("type").and_then(Value::as_str)? {
@@ -142,12 +146,13 @@ fn context_line(line: &[u8]) -> Option<Line> {
             for f in a.get("files").and_then(Value::as_array).into_iter().flatten() {
                 let path = s(f.get("path"));
                 let kind = if path.ends_with("MEMORY.md") && path.contains("/memory/") { "memory" } else { "claude_md" };
-                out.push(item(kind, path, chars(f.get("content"))));
+                out.push(ContextItem { lines: lines(f.get("content")), ..item(kind, path, chars(f.get("content"))) });
             }
         }
         "nested_memory" => {
             let c = a.get("content");
-            out.push(item("nested_rule", s(c.and_then(|c| c.get("path")).or(a.get("path"))), chars(c.and_then(|c| c.get("content")))));
+            let body = c.and_then(|c| c.get("content"));
+            out.push(ContextItem { lines: lines(body), ..item("nested_rule", s(c.and_then(|c| c.get("path")).or(a.get("path"))), chars(body)) });
         }
         "skill_listing" => {
             let names: Vec<&str> = a.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -401,6 +406,16 @@ pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The same on one line: newlines and tabs become spaces too. For table cells, titles, labels
+/// and anything else printed inside a line (the status line, a notification).
+pub fn printable_line(s: &str) -> String {
+    s.chars().filter_map(|c| match c {
+        '\n' | '\r' | '\t' => Some(' '),
+        c if c.is_control() => None,
+        c => Some(c),
+    }).collect()
+}
+
 impl Line {
     /// Its session ID, if it names one: missing is allowed (older rows), malformed isn't.
     fn session_ok(&self) -> bool {
@@ -643,6 +658,11 @@ mod tests {
         let Line::Context(items) = classify(l.as_bytes()) else { panic!() };
         assert_eq!(items.iter().map(|i| (i.kind, i.name.as_str(), i.chars)).collect::<Vec<_>>(),
                    vec![("claude_md", "/p/CLAUDE.md", 4), ("memory", "/h/.claude/projects/x/memory/MEMORY.md", 2)]);
+        // line counts come from the text in the transcript, not from the file
+        assert_eq!(items.iter().map(|i| i.lines).collect::<Vec<_>>(), [Some(1), Some(1)]);
+        let l = r#"{"type":"attachment","sessionId":"s","timestamp":"t","attachment":{"type":"nested_memory","path":"/p/a/CLAUDE.md","content":{"path":"/p/a/CLAUDE.md","content":"one\ntwo\nthree"}}}"#;
+        let Line::Context(items) = classify(l.as_bytes()) else { panic!() };
+        assert_eq!((items[0].kind, items[0].lines), ("nested_rule", Some(3)));
         let l = r#"{"type":"attachment","sessionId":"s","timestamp":"t","attachment":{"type":"skill_listing","content":"0123456789","names":["a","b"]}}"#;
         let Line::Context(items) = classify(l.as_bytes()) else { panic!() };
         assert_eq!((items[0].kind, items[0].name.as_str(), items[0].chars), ("skill_listing", "a,b", 10));

@@ -4,7 +4,7 @@
 //! anyway:
 //!
 //! - **a read-only agent** (`~/.claude/agents/researcher.md`, `model: sonnet`): Claude hands
-//!   research and code-reading to it; building and debugging stay on the main model;
+//!   research and code-reading to it; building and debugging keep the model they had;
 //! - **a skill's `model:`** for your own skills whose work is read-only and that mostly start
 //!   their own session (scheduled searches, reports), so the switch costs nothing;
 //! - **headless and scheduled runs** (`claude -p`, scheduled tasks): advice to pass `--model`.
@@ -127,11 +127,8 @@ fn by_task(conn: &Connection, ctx: &Context, w: &Window, cheap: &str, min: f64, 
     let work = |k: &str| k == "build" || k == "review";
     let (gather_top, gather_n) = sum(&|k, m| k == "gather" && top_tier(m));
     let (work_top, work_n) = sum(&|k, m| work(k) && top_tier(m));
-    let (work_cheap, _) = sum(&|k, m| work(k) && !top_tier(m));
     let (unclear, _) = sum(&|k, _| k.is_empty());
     let saving: f64 = rows.iter().filter(|(k, m, _, _)| k == "gather" && top_tier(m)).map(|r| r.2 * ratio(cheap, &r.1)).sum();
-    let env = ctx.env("CLAUDE_CODE_SUBAGENT_MODEL").and_then(|v| v.as_str().map(str::to_owned));
-    let moved_down = env.as_deref().is_some_and(|m| !top_tier(m));
     let examples = |kind: &str| -> Vec<String> {
         conn.prepare(
             "SELECT a.description FROM agents a JOIN requests r ON a.session_id = r.session_id AND a.agent_id = r.agent_id
@@ -151,25 +148,13 @@ fn by_task(conn: &Connection, ctx: &Context, w: &Window, cheap: &str, min: f64, 
     ev.push("the kind comes from each task's description and the opening of its prompt; an edit asked for anywhere keeps a task off the cheaper model".into());
     let cmd = crate::taskmodel::command();
     let mut fix = format!(
-        "Add a hook that picks each subagent's model from its task when Claude doesn't name one: lookups and research \
-         on {cheap}, building, fixing and reviewing on your main model, anything unclear left alone. It never changes \
-         forks, built-in agents or agents whose file sets a model, and says in one line when it changes one. A subagent \
-         starts a fresh context, so the model costs no cache. `tokenhog config route.by_task dry-run` only records what \
-         it would do.");
-    let (title, saving_week, impact) = if moved_down {
-        let m = env.clone().unwrap_or_default();
-        let extra: f64 = rows.iter().filter(|(k, mm, _, _)| work(k) && top_tier(mm)).map(|r| r.2 * ratio(&m, &r.1)).sum();
-        fix.push_str(&format!(
-            " CLAUDE_CODE_SUBAGENT_MODEL={m} also moves building and reviewing to {m}; with the hook, that work stays \
-             on your main model (≈{}/week more than {m} alone) while lookups keep the saving.",
-            money(w.weekly(extra))));
-        let name = m[..1].to_uppercase() + &m[1..];
-        (format!("Subagents that build and review run on {name}: keep them on your main model"), None, w.weekly(work_top + work_cheap))
-    } else {
-        (format!("Subagent lookups and research run on your top model: ≈{}/week", money(w.weekly(gather_top))),
-         Some(w.weekly(saving)), w.weekly(gather_top))
-    };
-    if impact < min || (!moved_down && w.weekly(saving) < min.min(3.0)) {
+        "Add a hook that picks each subagent's model from its task: lookups and research on {cheap}, even when Claude \
+         asks for a pricier model for them; everything else keeps the model it would get anyway. It only ever moves a \
+         subagent down, never up, and leaves forks, built-in agents and agents whose file sets a model alone. It says in \
+         one line when it changes one. A subagent starts a fresh context, so the model costs no cache. \
+         `tokenhog config route.by_task dry-run` only records what it would do.");
+    let title = format!("Subagent lookups and research run on your top model: ≈{}/week", money(w.weekly(gather_top)));
+    if w.weekly(gather_top) < min || w.weekly(saving) < min.min(3.0) {
         return Ok(());
     }
     let changes = match cmd {
@@ -188,8 +173,8 @@ fn by_task(conn: &Connection, ctx: &Context, w: &Window, cheap: &str, min: f64, 
         tier: Tier::Review,
         title,
         evidence: ev,
-        impact_usd_week: impact,
-        saving_usd_week: saving_week,
+        impact_usd_week: w.weekly(gather_top),
+        saving_usd_week: Some(w.weekly(saving)),
         fix,
         changes,
         basis: Basis::Modelled,
@@ -296,7 +281,7 @@ fn skills(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out: 
         // the name comes from transcripts (maybe another machine's): only a plain folder name
         // may point at a file to edit
         let mine = valid_skill_name(&skill) && path.exists();
-        let current = if mine { std::fs::read_to_string(&path).ok() } else { None };
+        let current = if mine { crate::paths::read_regular(&path, 4 << 20).ok().and_then(|b| String::from_utf8(b).ok()) } else { None };
         let edited = current.as_deref().and_then(|c| with_model(c, cheap));
         let ev = vec![
             format!("{skill} ran on your top model: ≈{}/week", money(w.weekly(usd))),

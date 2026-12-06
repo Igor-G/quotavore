@@ -394,7 +394,7 @@ pub fn run(conn: &Connection, ctx: &Context, w: &Window) -> anyhow::Result<Vec<F
     let mut out = Vec::new();
     let carry = carried(conn, w.from, w.to)?;
     let roots = session_roots(conn, w.from)?;
-    // sessions by the name the app shows ("Glotbee (~/IdeaProjects/translator)")
+    // sessions by the name the app shows ("Fernway (~/code/notes-app)")
     let root = |s: &str| {
         let dir = ctx.short(roots.get(s).map(String::as_str).unwrap_or("?"));
         let name = crate::dash::session_name(conn, s).unwrap_or_else(|| s[..s.len().min(8)].to_owned());
@@ -1257,6 +1257,8 @@ pub struct ContextCost {
     pub usd: f64,
     /// its largest size seen
     pub chars: i64,
+    /// an instruction file's most lines seen, as the transcripts carried it
+    pub lines: Option<i64>,
     pub sessions: usize,
     pub requests: i64,
 }
@@ -1269,15 +1271,16 @@ const CHARS_PER_TOKEN: f64 = 4.0;
 /// cache writes it again at 1.25-2x input, and subagents that load it aren't counted.
 pub fn context_costs(conn: &Connection, from: &str, to: &str) -> anyhow::Result<Vec<ContextCost>> {
     let mut q = conn.prepare(
-        "SELECT session_id, kind, CASE WHEN kind IN ('skill_listing', 'agent_listing') THEN '' ELSE name END, MIN(ts), MAX(chars)
+        "SELECT session_id, kind, CASE WHEN kind IN ('skill_listing', 'agent_listing') THEN '' ELSE name END, MIN(ts), MAX(chars), MAX(lines)
          FROM context_items WHERE sidechain = 0 AND session_id IN (SELECT DISTINCT session_id FROM requests WHERE ts >= ?1 AND ts < ?2)
          GROUP BY 1, 2, 3")?;
-    let items: Vec<(String, String, String, String, i64)> =
-        q.query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?;
+    type Row = (String, String, String, String, i64, Option<i64>);
+    let items: Vec<Row> =
+        q.query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?;
     let mut reqs = conn.prepare_cached(
         "SELECT model, COUNT(*) FROM requests WHERE session_id = ?1 AND sidechain = 0 AND ts >= ?2 AND ts >= ?3 AND ts < ?4 GROUP BY model")?;
     let mut by: HashMap<(String, String), ContextCost> = HashMap::new();
-    for (sid, kind, name, first, chars) in items {
+    for (sid, kind, name, first, chars, lines) in items {
         let mut usd = 0.0;
         let mut n = 0;
         for r in reqs.query_map(rusqlite::params![sid, first, from, to], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))? {
@@ -1288,9 +1291,10 @@ pub fn context_costs(conn: &Connection, from: &str, to: &str) -> anyhow::Result<
         if n == 0 {
             continue;
         }
-        let e = by.entry((kind.clone(), name.clone())).or_insert(ContextCost { kind, name, usd: 0.0, chars: 0, sessions: 0, requests: 0 });
+        let e = by.entry((kind.clone(), name.clone())).or_insert(ContextCost { kind, name, usd: 0.0, chars: 0, lines: None, sessions: 0, requests: 0 });
         e.usd += usd;
         e.chars = e.chars.max(chars);
+        e.lines = e.lines.max(lines);
         e.sessions += 1;
         e.requests += n;
     }
@@ -1403,10 +1407,11 @@ fn attached_context(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<
         .collect();
     let total: f64 = files.iter().map(|c| c.usd).sum();
     if w.weekly(total) >= 3.0 {
-        let lines = |p: &str| std::fs::read_to_string(p).ok().map(|t| t.lines().count());
+        // the line count the transcripts carried: the file itself is never opened here, since the
+        // path may come from a container or another machine (a FIFO there would hang this)
         let ev = files.iter().take(6).map(|c| {
             let what = match c.kind.as_str() {
-                "claude_md" | "nested_rule" => format!("{}{}", ctx.short(&c.name), lines(&c.name).map(|n| format!(" ({n} lines)")).unwrap_or_default()),
+                "claude_md" | "nested_rule" => format!("{}{}", ctx.short(&c.name), c.lines.map(|n| format!(" ({n} lines)")).unwrap_or_default()),
                 "memory" => format!("memory index {}", ctx.short(&c.name)),
                 "agent_listing" => "the subagent descriptions".into(),
                 "mcp_instructions" => format!("{} server instructions", c.name),
@@ -1999,7 +2004,7 @@ mod tests {
         let c = db();
         let ci = |sid: &str, ts: &str, kind: &'static str, name: &str, chars: i64| {
             crate::db::insert_context_item(&c, &crate::transcript::ContextItem {
-                session_id: sid.into(), ts: ts.into(), sidechain: false, kind, name: name.into(), chars }, "m").unwrap();
+                session_id: sid.into(), ts: ts.into(), sidechain: false, kind, name: name.into(), chars, lines: Some(chars / 100) }, "m").unwrap();
         };
         // a 40,000-char CLAUDE.md attached at 10:00; 100 requests after it, 50 before
         ci("s", "2026-11-30T10:00:00Z", "claude_md", "/p/CLAUDE.md", 40_000);
@@ -2014,5 +2019,40 @@ mod tests {
         assert!((v[0].usd - 10_000.0 * 100.0 * read / 1e6).abs() < 1e-9, "10k tokens × 100 re-reads");
         let share = measure(&c, &Metric::ContextShare { source: "claude_md".into() }, "2026-11-30T00:00:00Z", "2026-12-01T00:00:00Z").unwrap().unwrap();
         assert!((share - v[0].usd / 150.0).abs() < 1e-12);
+    }
+
+    /// The path in a context row may come from a container or another machine: advise never
+    /// opens it. A FIFO there would block a reader forever (and /dev/zero would never end).
+    #[cfg(unix)]
+    #[test]
+    fn instruction_files_are_never_opened_at_advice_time() {
+        let dir = std::env::temp_dir().join(format!("th-fifo-{}", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("CLAUDE.md");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let name = fifo.display().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let n2 = name.clone();
+        std::thread::spawn(move || {
+            let c = db();
+            for (i, p) in [n2.as_str(), "/dev/zero"].iter().enumerate() {
+                crate::db::insert_context_item(&c, &crate::transcript::ContextItem {
+                    session_id: format!("s{i}"), ts: "2026-11-30T10:00:00Z".into(), sidechain: false, kind: "claude_md",
+                    name: (*p).into(), chars: 400_000, lines: Some(4_000) }, "m").unwrap();
+                for j in 0..100 {
+                    c.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, model, sidechain, cost) VALUES (?1, ?1, 'm', ?2, ?3, 'claude-opus-5-5', 0, 1.0)",
+                              rusqlite::params![format!("r{i}-{j}"), format!("s{i}"), format!("2026-11-30T11:{:02}:{:02}Z", j / 60, j % 60)]).unwrap();
+                }
+            }
+            let w = Window { from: "2026-11-30T00:00:00Z", to: "2026-12-01T00:00:00Z", days: 1.0 };
+            let mut out = Vec::new();
+            attached_context(&c, &Context::default(), &w, &mut out).unwrap();
+            let _ = tx.send(out);
+        });
+        let out = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("advise blocked on a FIFO or a special file");
+        let f = out.iter().find(|f| f.id == "instruction-files").expect("the finding");
+        // the count comes from the transcript
+        assert!(f.evidence.iter().any(|e| e.starts_with(&format!("{name} (4000 lines)"))), "{:?}", f.evidence);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

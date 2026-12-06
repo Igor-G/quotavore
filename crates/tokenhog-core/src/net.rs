@@ -270,7 +270,7 @@ pub fn create_pairing(conn: &Connection, name: Option<&str>, host_port: &str, tt
     let p = Pairing::new();
     conn.execute(
         "INSERT INTO pairings(pairing_id, key_hex, name, created_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
-        params![p.id(), hex(&p.key()), name.map(sanitize_name), now, now + ttl_min * 60],
+        params![p.id(), hex(&p.key()), name.map(sanitize_name), now, now.saturating_add(ttl_min.saturating_mul(60))],
     )?;
     Ok(p.join_url(host_port))
 }

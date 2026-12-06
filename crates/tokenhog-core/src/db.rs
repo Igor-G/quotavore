@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS turns (
 -- Insert-only (REPLACE moves a repeated value to the end), latest = highest rowid.
 CREATE TABLE IF NOT EXISTS context_items (
     session_id TEXT NOT NULL, ts TEXT NOT NULL, sidechain INTEGER, kind TEXT NOT NULL, name TEXT NOT NULL,
-    chars INTEGER, machine TEXT,
+    chars INTEGER, machine TEXT, lines INTEGER,
     PRIMARY KEY (session_id, ts, kind, name)
 );
 CREATE INDEX IF NOT EXISTS context_items_ts ON context_items(ts);
@@ -221,6 +221,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch("ALTER TABLE machines ADD COLUMN ship_marks TEXT;")?;
         }
         conn.execute_batch("PRAGMA user_version = 11;")?;
+    }
+    // an instruction file's line count, from the text the transcript carries (advise used to
+    // open the file by the path in the row, which may come from a container or another
+    // machine). Added outside the version ladder: older rows just have none.
+    if !conn.prepare("SELECT 1 FROM pragma_table_info('context_items') WHERE name = 'lines'")?.exists([])? {
+        conn.execute_batch("ALTER TABLE context_items ADD COLUMN lines INTEGER;")?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)
@@ -378,6 +384,7 @@ pub fn plausible_meter(obj: &serde_json::Map<String, serde_json::Value>, now_s: 
 /// Import rows into `table`. Column names are validated against the real
 /// schema (no SQL injection from a paired machine), and any `machine` column
 /// is overwritten with the authenticated machine's name (no impersonation).
+/// Rows that break a constraint are skipped; other errors fail the import.
 pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], machine: &str) -> Result<usize> {
     anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not an importable table: {table}");
     let valid = columns(conn, table)?;
@@ -445,7 +452,13 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
         }
         let ph: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
         let sql = format!("{verb} INTO {table} ({}) VALUES ({})", cols.join(", "), ph.join(", "));
-        n += conn.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(vals))?;
+        match conn.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(vals)) {
+            Ok(k) => n += k,
+            // a row that breaks a constraint (a missing key, say) is skipped, not the whole batch:
+            // one bad row must not keep the rest of the machine's batch, or other machines', out
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(n)
 }
@@ -512,8 +525,9 @@ pub fn insert_turn(conn: &Connection, t: &crate::transcript::Turn, machine: &str
 }
 
 pub fn insert_context_item(conn: &Connection, i: &crate::transcript::ContextItem, machine: &str) -> Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO context_items VALUES (?1,?2,?3,?4,?5,?6,?7)")?
-        .execute(params![i.session_id, i.ts, i.sidechain, i.kind, i.name, i.chars, machine])?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO context_items (session_id, ts, sidechain, kind, name, chars, machine, lines) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![i.session_id, i.ts, i.sidechain, i.kind, i.name, i.chars, machine, i.lines])?;
     Ok(())
 }
 
@@ -652,6 +666,15 @@ mod tests {
         hub.execute("INSERT INTO tool_outputs(tool_use_id, session_id) VALUES ('t1','s1')", []).unwrap();
         assert_eq!(import_rows(&hub, "tool_outputs", &[json!({"tool_use_id": "t1", "session_id": "s2"})], "intruder").unwrap(), 0);
         assert_eq!(hub.query_row("SELECT session_id FROM tool_outputs WHERE tool_use_id = 't1'", [], |r| r.get::<_, String>(0)).unwrap(), "s1");
+    }
+
+    #[test]
+    fn a_row_that_breaks_a_constraint_is_skipped_not_the_batch() {
+        let hub = mem();
+        // `live.pid` is NOT NULL: the empty row is skipped, the good one kept
+        let n = import_rows(&hub, "live", &[json!({}), json!({"pid": 7, "session_id": "s"})], "laptop").unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(hub.query_row("SELECT machine FROM live", [], |r| r.get::<_, String>(0)).unwrap(), "laptop");
     }
 
     #[test]

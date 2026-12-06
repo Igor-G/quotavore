@@ -341,8 +341,11 @@ fn tips(conn: Option<&Connection>, live: &Live, now: i64, prefs: &crate::prefs::
 /// One status-line row: `▸ text · action`, fitted to `width` columns.
 pub fn render(t: &Tip, width: usize, color: bool) -> String {
     let (dim, cyan, off) = if color { ("\x1b[2m", "\x1b[36m", "\x1b[0m") } else { ("", "", "") };
-    let mut plain = format!("▸ {}", t.text);
-    let mut act = t.action.clone().unwrap_or_default();
+    // tips quote file names, commands and server names from transcripts: no control characters
+    // (an escape sequence would rewrite the terminal), and one line
+    let line = crate::transcript::printable_line;
+    let mut plain = format!("▸ {}", line(&t.text));
+    let mut act = t.action.as_deref().map(line).unwrap_or_default();
     let room = width.saturating_sub(4);
     if !act.is_empty() && plain.chars().count() + 3 + act.chars().count() > room {
         act.clear(); // the command doesn't fit: keep the finding, the app has the rest
@@ -382,6 +385,11 @@ mod tests {
         let narrow = render(&t, 40, false);
         assert!(!narrow.contains("apply") && narrow.chars().count() <= 36, "{narrow}");
         assert!(render(&t, 20, false).ends_with('…'));
+        // a file name or command from a transcript can't move the cursor or set the title
+        let t = Tip { id: "x", usd: 1.0, text: "drop app\u{1b}[2J.rs\nnext".into(), action: Some("/compact drop \u{1b}]0;hi\u{7}x".into()) };
+        let r = render(&t, 200, true);
+        assert_eq!(r.matches('\u{1b}').count(), 4, "only our own colours: {r:?}");
+        assert!(!r.contains('\n') && !r.contains('\u{7}') && r.contains("app[2J.rs next"), "{r:?}");
     }
 
     #[test]

@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ const MAX_BODY: u64 = 16 * 1024 * 1024;
 const MAX_PAIR_BODY: u64 = 64 * 1024;
 /// What one machine may send in a day. A month of heavy history is well under it; it stops one
 /// machine (or its stolen key) from filling the main machine's disk.
-const DAILY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const DAILY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Short-code key exchanges between their two steps: session -> (key, pairing id, started, source).
 type Pending = HashMap<String, ([u8; 32], String, Instant, String)>;
@@ -46,7 +46,14 @@ static SENT: Mutex<Option<HashMap<String, (i64, u64)>>> = Mutex::new(None);
 /// Would `n` more bytes take this machine past its daily allowance?
 pub(crate) fn over_daily(mid: &str, n: u64) -> bool {
     let sent = SENT.lock().unwrap_or_else(|p| p.into_inner());
-    sent.as_ref().and_then(|m| m.get(mid)).is_some_and(|&(day, used)| day == now() / 86_400 && used + n > DAILY_BYTES)
+    sent.as_ref().and_then(|m| m.get(mid)).is_some_and(|&(day, used)| day == now() / 86_400 && used.saturating_add(n) > DAILY_BYTES)
+}
+
+/// Bytes a machine sent today.
+#[cfg(test)]
+pub(crate) fn sent_today(mid: &str) -> u64 {
+    let sent = SENT.lock().unwrap_or_else(|p| p.into_inner());
+    sent.as_ref().and_then(|m| m.get(mid)).filter(|&&(day, _)| day == now() / 86_400).map_or(0, |&(_, n)| n)
 }
 
 /// Counts `n` bytes a machine sent (only batches that opened with its key are counted).
@@ -56,7 +63,7 @@ pub(crate) fn count_sent(mid: &str, n: u64) {
     let m = sent.get_or_insert_with(HashMap::new);
     m.retain(|_, (d, _)| *d == day);
     let e = m.entry(mid.to_owned()).or_insert((day, 0));
-    e.1 += n;
+    e.1 = e.1.saturating_add(n);
 }
 
 // ---- how far the hub has everything from a machine ----
@@ -91,6 +98,20 @@ pub(crate) fn stored_marks(conn: &Connection, mid: &str) -> Result<Option<Map<St
 /// Does a batch starting at `from` follow on from what the hub has? Always, before the first.
 pub(crate) fn follows(stored: Option<&Map<String, Value>>, from: &Map<String, Value>) -> bool {
     stored.is_none_or(|s| from.iter().all(|(t, v)| v.as_i64().unwrap_or(0) <= mark(s, t)))
+}
+
+/// Does a batch reaching `to` bring nothing the hub doesn't have? (A copy of a batch it took
+/// before: sent twice, or replayed by the relay.)
+pub(crate) fn nothing_new(stored: Option<&Map<String, Value>>, to: &Map<String, Value>) -> bool {
+    stored.is_some_and(|s| to.iter().all(|(t, v)| v.as_i64().unwrap_or(0) <= mark(s, t)))
+}
+
+/// Did an import fail only because the database was busy? (Worth trying again; anything else
+/// would fail again the same way.)
+pub(crate) fn transient(e: &anyhow::Error) -> bool {
+    use tokenhog_core::rusqlite::{Error, ErrorCode};
+    e.chain().any(|c| matches!(c.downcast_ref::<Error>(),
+        Some(Error::SqliteFailure(f, _)) if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)))
 }
 
 /// Moves the machine's marks on to `to` (never back). Returns the new marks.
@@ -180,8 +201,12 @@ fn handle_pair(conn: &Connection, req: &Head, body: &[u8], local: &str) -> (u16,
     let Some(hello) = open_json(&key, &aad("pair", &id), body, now()) else { return (403, b"bad pairing message".to_vec()) };
 
     // a joiner from 0.6 offers a one-time key: the machine key then goes sealed with it too, so
-    // a copy of the join line found later can't open a recording of this
+    // a copy of the join line found later can't open a recording of this. A bad one is refused
+    // before the machine is added or the line spent.
     let offer = hello.get("epk").and_then(Value::as_str).map(str::to_owned);
+    if offer.as_deref().is_some_and(|o| !wire::fs_check(o)) {
+        return (400, b"bad one-time key".to_vec());
+    }
     match register(conn, req.remote.map(|a| a.ip().to_string()), &hello, name, &id, local) {
         Ok(mut v) => {
             if let Some(offer) = offer {
@@ -223,7 +248,10 @@ fn handle_pake(conn: &Connection, req: &Head, body: &[u8], pending: &mut Pending
 /// joiner had another code: that counts as a wrong guess.
 fn handle_pake_pair(conn: &Connection, req: &Head, body: &[u8], local: &str, pending: &mut Pending, guesses: &mut Guesses) -> (u16, Vec<u8>) {
     let Some(session) = header(req, "X-Tokenhog-Pake") else { return (400, vec![]) };
-    let Some((key, pairing_id, _, _)) = pending.remove(&session) else { return (403, b"unknown session".to_vec()) };
+    let Some((key, pairing_id, started, _)) = pending.remove(&session) else { return (403, b"unknown session".to_vec()) };
+    if started.elapsed() >= PENDING_TTL {
+        return (403, b"the key exchange expired: try again".to_vec());
+    }
     // checked again here: an address may have opened several exchanges before its first wrong guess
     if guesses.get(&(pairing_id.clone(), source(req))).is_some_and(|&n| n >= tokenhog_core::code::MAX_FAILURES_PER_SOURCE) {
         return (429, b"too many wrong tries from this machine: create a new code on the main machine".to_vec());
@@ -264,16 +292,32 @@ pub(crate) fn register(conn: &Connection, ip: Option<String>, hello: &Value, nam
                     hello.get("os").and_then(Value::as_str).map(short), hello.get("version").and_then(Value::as_str).map(short),
                     now(), ip],
         )?;
-        // an invite stays usable; a code or join line is spent, and a short code shown next to
-        // this join line has done its job too
+        // an invite stays usable; a code or join line is spent, and the other one `hub pair`
+        // showed with it (a short code next to a join line) has done its job too
         if id != "invite" {
-            conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![now(), id])?;
-            conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [now()])?;
+            spend(conn, id, now())?;
         }
         eprintln!("tokenhog hub: paired machine '{name}' ({machine_id})");
         // with a relay, the agent registers the new machine's send key there within seconds
         Ok(ack(json!({ "machine_id": machine_id, "key": hex(&mkey), "name": name, "hub": local })))
     }
+}
+
+/// Mark a code or join line used, and expire what was offered with it: a join line spends every
+/// open short code; a short code spends the join lines made in the same second or so (`hub pair`
+/// makes both, and the app's add-a-machine too).
+pub(crate) fn spend(conn: &Connection, id: &str, t: i64) -> Result<()> {
+    let row: Option<(Option<String>, Option<i64>)> = conn
+        .query_row("SELECT code, created_at FROM pairings WHERE pairing_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    conn.execute("UPDATE pairings SET used_at = ?1 WHERE pairing_id = ?2", params![t, id])?;
+    match row {
+        Some((Some(_), Some(made))) => conn.execute(
+            "UPDATE pairings SET expires_at = ?1 WHERE code IS NULL AND used_at IS NULL AND expires_at > ?1 AND created_at BETWEEN ?2 - 5 AND ?2 + 5",
+            params![t, made])?,
+        _ => conn.execute("UPDATE pairings SET expires_at = ?1 WHERE code IS NOT NULL AND used_at IS NULL AND expires_at > ?1", [t])?,
+    };
+    Ok(())
 }
 
 fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8>) {
@@ -324,15 +368,18 @@ pub(crate) fn ack(mut v: Value) -> Value {
     v
 }
 
-/// Import one machine's batch (from a direct send or from the relay), in one transaction.
+/// Import one machine's batch (from a direct send or from the relay), in one transaction: all of
+/// it or nothing, so marks never move past rows that weren't imported. Rows that break a
+/// constraint are skipped (`import_rows`); a table this hub doesn't ship (from a newer machine)
+/// is left out, and its marks aren't counted either (`span`).
 pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: &Value, ip: Option<String>) -> Result<usize> {
     {
         let tx = conn.transaction()?;
         let mut n = 0;
         if let Some(tables) = batch.get("tables").and_then(Value::as_object) {
             for (t, rows) in tables {
-                if let Some(rows) = rows.as_array() {
-                    n += db::import_rows(&tx, t, rows, name).unwrap_or(0);
+                if let Some(rows) = rows.as_array().filter(|_| db::SHIP_TABLES.contains(&t.as_str())) {
+                    n += db::import_rows(&tx, t, rows, name).with_context(|| format!("importing {t}"))?;
                 }
             }
         }
@@ -349,21 +396,15 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
         // a remote machine's fresher reading lifts the shared meter every local status line shows
         if let Some(rows) = batch.get("tables").and_then(|t| t.get("meter")).and_then(Value::as_array) {
             let t = now();
-            // only plausible readings: a reading from the future, or a window resetting further
-            // ahead than its length, would stick on every status line
-            for r in rows {
-                let ts_ms = r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0);
-                if ts_ms > (t + 300) * 1000 {
-                    continue;
-                }
-                let within = |k: &str, len: i64| r.get(k).and_then(Value::as_i64).filter(|&v| v <= t + len + 300);
-                let pct = |k: &str| r.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+            // only plausible readings (the same check as the import): a reading from the future, or
+            // a window resetting further ahead than its length, would stick on every status line
+            for r in rows.iter().filter_map(Value::as_object).filter_map(|r| db::plausible_meter(r, t)) {
                 let s = meter::MeterSample {
-                    ts_ms,
-                    five_pct: pct("five_pct"),
-                    five_reset: within("five_reset", 5 * 3600),
-                    week_pct: pct("week_pct"),
-                    week_reset: within("week_reset", 7 * 86_400),
+                    ts_ms: r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0),
+                    five_pct: r.get("five_pct").and_then(Value::as_f64),
+                    five_reset: r.get("five_reset").and_then(Value::as_i64),
+                    week_pct: r.get("week_pct").and_then(Value::as_f64),
+                    week_reset: r.get("week_reset").and_then(Value::as_i64),
                     ..Default::default()
                 };
                 meter::Current::update_file_remote(&paths::current_meter(), &s, now());
@@ -417,13 +458,56 @@ struct Hub {
     local_name: String,
     pending: Pending,
     guesses: Guesses,
-    /// batches received in the last minutes, by their random nonce: a copy someone replays
-    /// within the freshness window is neither imported again nor counted against the machine
-    seen: HashMap<Vec<u8>, Instant>,
+    /// batches received in the last minutes: a copy someone replays within the freshness window
+    /// is neither imported again nor counted against the machine
+    seen: Seen,
 }
 
 /// How long a batch's nonce is remembered: longer than a sealed message stays fresh.
 const SEEN_TTL: Duration = Duration::from_secs(2 * wire::MAX_SKEW_S as u64 + 60);
+/// Nonces remembered at most (a few MiB); past it the oldest is forgotten first.
+const SEEN_MAX: usize = 100_000;
+
+/// Batches received lately, by (machine, the seal's random nonce), oldest first.
+struct Seen {
+    keys: std::collections::HashSet<(String, Vec<u8>)>,
+    order: VecDeque<((String, Vec<u8>), Instant)>,
+    max: usize,
+}
+
+impl Seen {
+    fn new(max: usize) -> Self {
+        Self { keys: Default::default(), order: VecDeque::new(), max }
+    }
+
+    fn forget_old(&mut self) {
+        while self.order.front().is_some_and(|(_, at)| at.elapsed() >= SEEN_TTL) {
+            if let Some((k, _)) = self.order.pop_front() {
+                self.keys.remove(&k);
+            }
+        }
+    }
+
+    fn contains(&mut self, mid: &str, nonce: &[u8]) -> bool {
+        self.forget_old();
+        self.keys.contains(&(mid.to_owned(), nonce.to_vec()))
+    }
+
+    /// Always records: when full, the oldest is forgotten instead.
+    fn insert(&mut self, mid: &str, nonce: Vec<u8>) {
+        self.forget_old();
+        let k = (mid.to_owned(), nonce);
+        if !self.keys.insert(k.clone()) {
+            return;
+        }
+        self.order.push_back((k, Instant::now()));
+        while self.order.len() > self.max {
+            if let Some((old, _)) = self.order.pop_front() {
+                self.keys.remove(&old);
+            }
+        }
+    }
+}
 
 impl httpd::Handler for Hub {
     fn admit(&mut self, req: &Head) -> Result<u64, (u16, Vec<u8>)> {
@@ -455,16 +539,14 @@ impl httpd::Handler for Hub {
             ("POST", "/v1/pair") => handle_pair(conn, req, body, local_name),
             ("POST", "/v1/ingest") => {
                 let nonce = body.get(..24).map(<[u8]>::to_vec).unwrap_or_default();
-                self.seen.retain(|_, at| at.elapsed() < SEEN_TTL);
-                if self.seen.contains_key(&nonce) {
+                let mid = header(req, "X-Tokenhog-Machine").unwrap_or_default();
+                if self.seen.contains(&mid, &nonce) {
                     return (409, b"this batch was already received".to_vec());
                 }
                 let out = handle_ingest(conn, req, body);
                 if out.0 == 200 {
-                    count_sent(&header(req, "X-Tokenhog-Machine").unwrap_or_default(), body.len() as u64);
-                    if self.seen.len() < 100_000 {
-                        self.seen.insert(nonce, Instant::now());
-                    }
+                    count_sent(&mid, body.len() as u64);
+                    self.seen.insert(&mid, nonce);
                 }
                 out
             }
@@ -491,7 +573,7 @@ pub fn spawn(bind: &str, port: u16, local_name: String) -> Result<Running> {
             None
         }
     };
-    let server = match httpd::Server::start(bind, port, Hub { conn, local_name, pending: HashMap::new(), guesses: HashMap::new(), seen: HashMap::new() }) {
+    let server = match httpd::Server::start(bind, port, Hub { conn, local_name, pending: HashMap::new(), guesses: HashMap::new(), seen: Seen::new(SEEN_MAX) }) {
         Ok(s) => s,
         Err(e) => {
             if let Some((stop, t)) = finder {
@@ -596,6 +678,44 @@ pub fn machines() -> Result<()> {
 mod tests {
     use super::*;
     use tokenhog_core::code::{self, Attempt};
+
+    /// The replay cache keeps recording when full: the oldest is forgotten, never the newest.
+    #[test]
+    fn the_replay_cache_forgets_the_oldest_when_full() {
+        let mut seen = Seen::new(3);
+        for i in 0..5u8 {
+            seen.insert("m1", vec![i; 24]);
+        }
+        assert!(!seen.contains("m1", &[0; 24]) && !seen.contains("m1", &[1; 24]));
+        assert!((2..5u8).all(|i| seen.contains("m1", &[i; 24])), "the latest are all remembered");
+        // by machine and nonce: the same nonce from another machine is another batch
+        assert!(!seen.contains("m2", &[4; 24]));
+        seen.insert("m1", vec![4; 24]); // again: still one entry
+        assert_eq!((seen.keys.len(), seen.order.len()), (3, 3));
+    }
+
+    /// A short code used spends the join line `hub pair` showed with it; a join line used spends
+    /// open short codes. A join line made at another time is left alone.
+    #[test]
+    fn a_code_and_its_join_line_are_spent_together() {
+        let conn = db::open(&std::env::temp_dir().join(format!("tokenhog-spend-{}.db", std::process::id()))).unwrap();
+        conn.execute_batch("DELETE FROM pairings").unwrap();
+        let t = now();
+        let add = |id: &str, code: Option<&str>, made: i64| {
+            conn.execute("INSERT INTO pairings(pairing_id, key_hex, created_at, expires_at, code, failures) VALUES (?1, '', ?2, ?3, ?4, 0)",
+                         params![id, made, t + 900, code]).unwrap();
+        };
+        add("line", None, t);
+        add("code-1", Some("K7QM-4TZP"), t + 1);
+        add("older-line", None, t - 600);
+        spend(&conn, "code-1", t + 10).unwrap();
+        let exp = |id: &str| conn.query_row("SELECT expires_at FROM pairings WHERE pairing_id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(exp("line"), t + 10);
+        assert_eq!(exp("older-line"), t + 900);
+        add("code-2", Some("ABCD-EFGH"), t + 20);
+        spend(&conn, "older-line", t + 30).unwrap();
+        assert_eq!(exp("code-2"), t + 30);
+    }
 
     /// A real hub on loopback, in a home of its own: find it, guess wrong, pair, and the code is spent.
     #[test]

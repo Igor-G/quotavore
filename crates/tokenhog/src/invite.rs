@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokenhog_core::enroll::{self, Answer, HubInvite, Invite};
 use tokenhog_core::relay::Owner;
 use tokenhog_core::rusqlite::{params, Connection};
+use tokenhog_core::transcript::printable_line;
 use tokenhog_core::wire::key_from_hex;
 use tokenhog_core::{connect, db, paths};
 
@@ -54,7 +55,7 @@ pub fn answer(conn: &Connection, owner: &Owner, inv: &HubInvite, local: &str) ->
         if today >= JOINS_PER_DAY {
             owner.enroll_reply(&id, &o.answer(&json!({ "refused": "busy" }), t))?;
             log(conn, name.as_deref(), "busy", None);
-            eprintln!("tokenhog relay: refused '{}' joining with the invite (busy)", name.as_deref().unwrap_or("?"));
+            eprintln!("tokenhog relay: refused '{}' joining with the invite (busy)", printable_line(name.as_deref().unwrap_or("?")));
             continue;
         }
         let reply = crate::hub::register(conn, None, &o.hello, None, "invite", local)?;
@@ -67,7 +68,7 @@ pub fn answer(conn: &Connection, owner: &Owner, inv: &HubInvite, local: &str) ->
             conn.execute("UPDATE machines SET relay_box = ?1 WHERE machine_id = ?2", params![owner.box_id, mid])?;
         }
         owner.enroll_reply(&id, &o.answer(&reply, t))?;
-        eprintln!("tokenhog relay: '{shown}' joined with the invite");
+        eprintln!("tokenhog relay: '{}' joined with the invite", printable_line(&shown));
         tokenhog_core::guard::notify("Tokenhog: a machine joined", &format!("'{shown}' joined with your invite. Not yours? tokenhog hub forget {shown}"));
         joined += 1;
     }
@@ -129,7 +130,7 @@ fn joined_note() {
         .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
         .unwrap_or_default();
     if !names.is_empty() {
-        println!("machines that already joined stay: {}. Remove any you don't recognise with `tokenhog hub forget <name>`.", names.join(", "));
+        println!("machines that already joined stay: {}. Remove any you don't recognise with `tokenhog hub forget <name>`.", printable_line(&names.join(", ")));
     }
 }
 
@@ -172,7 +173,7 @@ fn print_log() {
             "unreadable" => "ignored: not made with this invite, or too old",
             o => o,
         };
-        println!("  {when}  {:<20} {what}", name.unwrap_or_else(|| "?".into()));
+        println!("  {when}  {:<20} {}", printable_line(&name.unwrap_or_else(|| "?".into())), printable_line(what));
     }
 }
 
@@ -214,12 +215,12 @@ pub fn join_found(name: Option<String>) -> Result<()> {
 
 fn join_with(inv: &Invite, name: Option<String>) -> Result<()> {
     let me = name.unwrap_or_else(crate::machine_name);
-    println!("asking '{}' to let this machine join, through {}…", inv.hub, inv.relay);
+    println!("asking '{}' to let this machine join, through {}…", printable_line(&inv.hub), printable_line(&inv.relay));
     match enroll::join(inv, &enroll::hello(&me), Duration::from_secs(120))? {
         Answer::Joined(reply) => {
             let (machine, hub) = enroll::remember(&reply)?;
             connect::allow_auto_join()?;
-            println!("joined '{hub}' as '{machine}': this machine's Claude Code usage now shows there.");
+            println!("joined '{}' as '{}': this machine's Claude Code usage now shows there.", printable_line(&hub), printable_line(&machine));
             crate::ship::start_shipping(false)
         }
         Answer::Refused(why) => anyhow::bail!("the main machine said no: {}", refusal(&why)),
@@ -238,7 +239,11 @@ fn refusal(why: &str) -> String {
 /// `tokenhog leave`: stop sending to the main machine, and don't join by itself again.
 pub fn leave() -> Result<()> {
     match connect::leave()? {
-        Some(h) => println!("left '{h}': this machine keeps its usage to itself now. On '{h}', `tokenhog hub forget {}` removes it there too.", crate::machine_name()),
+        Some(h) => {
+            let h = printable_line(&h);
+            println!("left '{h}': this machine keeps its usage to itself now. On '{h}', `tokenhog hub forget {}` removes it there too.",
+                     printable_line(&crate::machine_name()))
+        }
         None => println!("this machine wasn't sending anywhere."),
     }
     println!("It won't join by itself again; `tokenhog join` still works.");
@@ -264,7 +269,7 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
     std::thread::Builder::new().name("tokenhog-invite".into()).spawn(move || {
         let mut said = String::new();
         let mut say = |m: String| if m != said {
-            eprintln!("tokenhog agent: {m}");
+            eprintln!("tokenhog agent: {}", printable_line(&m));
             said = m;
         };
         loop {
@@ -281,7 +286,7 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
                     Ok(Answer::Joined(_)) if !wanted(&crate::config()) => return,
                     Ok(Answer::Joined(reply)) => match enroll::remember(&reply) {
                         Ok((me, hub)) => {
-                            eprintln!("tokenhog agent: joined '{hub}' as '{me}' with the invite from your Claude account");
+                            eprintln!("tokenhog agent: joined '{}' as '{}' with the invite from your Claude account", printable_line(&hub), printable_line(&me));
                             let _ = std::fs::write(paths::tokenhog_home().join(NOTICE), json!({ "hub": hub, "me": me, "at": now() }).to_string());
                             tokenhog_core::guard::notify("Tokenhog joined your main machine", &format!("This machine now sends its Claude Code usage to '{hub}'. Not yours? tokenhog leave"));
                             flag.store(true, Ordering::SeqCst);

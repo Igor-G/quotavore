@@ -15,8 +15,9 @@
 //! machine (`marks`); only then do the watermarks move, to exactly there. A batch the hub didn't
 //! take (one before it never arrived, say, because the relay dropped it after a week) is sent
 //! again from the hub's marks, never skipped. If the relay is full or can't be reached, the batch
-//! goes directly instead; if neither works it stays here. A machine paired through the relay
-//! starts with its last 3 days (`hub.since`).
+//! goes directly instead; if neither works it stays here. If the relay asks us to wait (429), no
+//! call goes to it until the time it gave (a day at most), and batches go directly meanwhile. A
+//! machine paired through the relay starts with its last 3 days (`hub.since`).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -89,6 +90,8 @@ pub struct Shipper {
     next_relay: Instant,
     last_receipts: Instant,
     relay_error: Option<String>,
+    /// batches go directly until then: the relay refused or asked us to wait
+    direct_until: Option<Instant>,
     /// when something last reached the main machine (or the relay for it)
     sent_at: Option<i64>,
 }
@@ -108,7 +111,7 @@ impl Shipper {
         let since = cfg.get("hub").and_then(|h| h.get("since")).and_then(Value::as_i64);
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
                relay: Sender::from_config(&cfg), since, next_relay: Instant::now(),
-               last_receipts: Instant::now() - relay_every(), relay_error: None,
+               last_receipts: Instant::now() - relay_every(), relay_error: None, direct_until: None,
                sent_at: tokenhog_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64) }
     }
 
@@ -123,12 +126,16 @@ impl Shipper {
 
     /// Ship whatever is new. Cheap when idle: a few indexed `rowid >` lookups.
     pub fn tick(&mut self, conn: &Connection, machine: &str) {
-        if self.relay.is_some() {
+        // after the relay refused, was full or asked us to wait, batches go directly until it's
+        // tried again
+        let direct = self.direct_until.is_some_and(|t| Instant::now() < t);
+        if self.relay.is_some() && !(direct && Instant::now() < self.next_relay) {
             if Instant::now() < self.next_relay {
                 return;
             }
             match self.ship_relay(conn, machine) {
                 Ok(Relayed::Sent(n, more)) => {
+                    self.direct_until = None;
                     if self.relay_error.take().is_some() {
                         eprintln!("tokenhog agent: the relay takes batches again");
                     }
@@ -145,8 +152,14 @@ impl Shipper {
                     self.next_relay = Instant::now() + Duration::from_secs(10);
                     return;
                 }
-                Ok(Relayed::Refused(why)) => self.relay_down(why),
-                Err(e) => self.relay_down(format!("{e:#}")),
+                Ok(Relayed::Refused(why)) => self.relay_down(why, None),
+                Err(e) => match relay::waiting(&e) {
+                    Some(b) => {
+                        let wait = Duration::from_millis(b.until_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64);
+                        self.relay_down(b.to_string(), Some(wait));
+                    }
+                    None => self.relay_down(format!("{e:#}"), None),
+                },
             }
         }
         if self.hub.url.is_empty() && self.hub.urls.is_empty() {
@@ -185,13 +198,16 @@ impl Shipper {
         }
     }
 
-    fn relay_down(&mut self, why: String) {
+    /// The relay didn't take a batch: say so once, and try it again in 30 minutes, or when it
+    /// said (`wait`, a day at most). Meanwhile batches go directly.
+    fn relay_down(&mut self, why: String, wait: Option<Duration>) {
         if self.relay_error.as_deref() != Some(&why) {
             eprintln!("tokenhog agent: relay: {why}; sending directly when the hub can be reached");
             self.report("relay", false, Some(&why));
             self.relay_error = Some(why);
         }
-        self.next_relay = Instant::now() + relay_every();
+        self.next_relay = Instant::now() + wait.map_or(relay_every(), |w| w.min(Duration::from_millis(relay::MAX_WAIT_MS as u64)));
+        self.direct_until = Some(self.next_relay);
     }
 
     /// One relay round: settle receipts, then send the next batch if there's something new.
@@ -416,7 +432,7 @@ fn export(conn: &Connection, machine: &str, from: &[(&str, i64)], limit: usize, 
 /// with every batch numbered up to `top`. A batch it dealt with that those marks don't cover was
 /// refused (something before it never arrived): everything waiting is sent again from the hub's
 /// marks. Otherwise the watermarks move up to the marks and the confirmed batches are forgotten.
-fn settle_marks(conn: &Connection, hub: &Map<String, Value>, top: Option<i64>) -> Result<()> {
+pub(crate) fn settle_marks(conn: &Connection, hub: &Map<String, Value>, top: Option<i64>) -> Result<()> {
     let mark = |m: &Map<String, Value>, t: &str| m.get(t).and_then(Value::as_i64).unwrap_or(0);
     let dealt: Vec<String> = match top {
         Some(top) => conn.prepare("SELECT marks FROM relay_out WHERE batch <= ?1")?

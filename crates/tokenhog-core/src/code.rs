@@ -101,7 +101,7 @@ pub fn create(conn: &Connection, name: Option<&str>, ttl_min: i64) -> Result<Str
     let ttl_min = if plate.is_some() { ttl_min.min(10) } else { ttl_min };
     conn.execute(
         "INSERT INTO pairings(pairing_id, key_hex, name, created_at, expires_at, code, failures, nameplate) VALUES (?1,'',?2,?3,?4,?5,0,?6)",
-        params![format!("code-{}", hex(&wire::random_bytes::<8>())), name.map(crate::net::sanitize_name), now, now + ttl_min * 60, code, plate],
+        params![format!("code-{}", hex(&wire::random_bytes::<8>())), name.map(crate::net::sanitize_name), now, now.saturating_add(ttl_min.saturating_mul(60)), code, plate],
     )?;
     Ok(match plate {
         Some(n) => format!("{n}-{code}"),
@@ -143,6 +143,20 @@ pub fn hub_exchange(code: &str, joiner_msg: &[u8]) -> Option<(Vec<u8>, [u8; 32])
     let (state, msg) = Spake2::<Ed25519Group>::start_b(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
     let shared = state.finish(joiner_msg).ok()?;
     Some((msg, aead_key(&shared)))
+}
+
+/// The joining side of SPAKE2: its first message, then the sealing key from the hub's answer.
+pub struct JoinerPake(Spake2<Ed25519Group>);
+
+impl JoinerPake {
+    pub fn start(code: &str) -> (Self, Vec<u8>) {
+        let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+        (Self(state), msg)
+    }
+
+    pub fn finish(self, theirs: &[u8]) -> Result<[u8; 32]> {
+        Ok(aead_key(&self.0.finish(theirs).map_err(|e| anyhow::anyhow!("key exchange failed: {e:?}"))?))
+    }
 }
 
 /// Answer `tokenhog-v1 find` broadcasts while a code is open. Runs until `stop` is set.
@@ -233,7 +247,7 @@ fn post(url: &str, header: (&str, &str), body: &[u8]) -> Result<(u16, Vec<u8>)> 
 /// Try `code` against one hub.
 pub fn try_hub(base: &str, code: &str, hello: &Value) -> Result<Attempt> {
     let code = normalize(code).unwrap_or_else(|| code.to_owned());
-    let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+    let (state, msg) = JoinerPake::start(&code);
     let (status, body) = post(&format!("{base}/v1/pake"), ("X-Tokenhog-Pake", "start"), json!({ "msg": hex(&msg) }).to_string().as_bytes())?;
     if status == 403 {
         return Ok(Attempt::WrongCode); // no open code there
@@ -245,7 +259,7 @@ pub fn try_hub(base: &str, code: &str, hello: &Value) -> Result<Attempt> {
     let v: Value = serde_json::from_slice(&body).context("unexpected answer from the hub")?;
     let session = v.get("session").and_then(Value::as_str).context("no session")?.to_owned();
     let theirs = v.get("msg").and_then(Value::as_str).and_then(unhex).context("no key message")?;
-    let key = aead_key(&state.finish(&theirs).map_err(|e| anyhow::anyhow!("key exchange failed: {e:?}"))?);
+    let key = state.finish(&theirs)?;
     let now = chrono::Utc::now().timestamp();
     let (status, body) = post(&format!("{base}/v1/pair"), ("X-Tokenhog-Pake", &session), &seal_json(&key, &aad("pair", &session), hello, now))?;
     if status == 403 {
@@ -283,6 +297,18 @@ pub fn remember(base: &str, reply: &Value) -> Result<(String, String)> {
     Ok((my_name, hub_name.unwrap_or_default()))
 }
 
+/// The address to save after pairing with a hub found by broadcast: the one reached if the hub's
+/// sealed reply lists it, else the first it lists (anything on the network can answer a broadcast,
+/// and pass the exchange on to the real hub).
+pub fn kept_address(reached: &str, reply: &Value) -> String {
+    let urls = wire::clean_urls(reply.get("urls"));
+    let same = |u: &String| u.trim_end_matches('/') == reached.trim_end_matches('/');
+    if urls.is_empty() || urls.iter().any(same) {
+        return reached.to_owned();
+    }
+    urls[0].clone()
+}
+
 pub struct Joined {
     pub machine: String,
     pub hub: String,
@@ -297,13 +323,15 @@ pub fn relay_url(relay: Option<&str>) -> Result<String> {
 }
 
 /// The joining side of a code with a nameplate: the same SPAKE2 exchange as on a network,
-/// with the relay passing the messages.
+/// with the relay passing the messages. Every call of one attempt carries the same tag
+/// (`X-Joiner`), so the relay counts this attempt's turns, not its address's.
 pub fn try_relay(url: &str, n: u32, code: &str, hello: &Value) -> Result<Attempt> {
     use crate::relay::{b64, plate_get, plate_post, unb64};
+    let tag = crate::relay::joiner_tag();
     let wait = |after: i64| -> Result<(i64, Value)> {
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(90) {
-            let (status, msgs) = plate_get(url, n, "joiner", None, after)?;
+            let (status, msgs) = plate_get(url, n, "joiner", None, Some(&tag), after)?;
             anyhow::ensure!(status != 404, "that code has expired: create a new one on the main machine");
             anyhow::ensure!(status == 200, "the relay answered {status}");
             if let Some(m) = msgs.into_iter().next() {
@@ -314,19 +342,19 @@ pub fn try_relay(url: &str, n: u32, code: &str, hello: &Value) -> Result<Attempt
         anyhow::bail!("the main machine didn't answer through the relay: is Tokenhog running there?")
     };
     let post = |msg: Value| -> Result<()> {
-        let r = plate_post(url, n, "joiner", None, &msg)?;
+        let r = plate_post(url, n, "joiner", None, Some(&tag), &msg)?;
         match r.status {
             200 | 201 => Ok(()),
             404 => anyhow::bail!("no such code: check the number in front, or create a new code on the main machine"),
             s => anyhow::bail!("the relay refused the code ({s}): it may have been used already"),
         }
     };
-    let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+    let (state, msg) = JoinerPake::start(code);
     post(json!({ "t": "pake", "msg": hex(&msg) }))?;
     let (i, m) = wait(0)?;
     let theirs = m.get("msg").and_then(Value::as_str).and_then(unhex).filter(|_| m.get("t").and_then(Value::as_str) == Some("pake"))
         .context("unexpected answer from the main machine")?;
-    let key = aead_key(&state.finish(&theirs).map_err(|e| anyhow::anyhow!("key exchange failed: {e:?}"))?);
+    let key = state.finish(&theirs)?;
     let id = n.to_string();
     post(json!({ "t": "hello", "sealed": b64(&seal_json(&key, &aad("pair", &id), hello, chrono::Utc::now().timestamp())) }))?;
     let (_, m) = wait(i)?;
@@ -376,8 +404,11 @@ pub fn join(code: &str, name: Option<String>, host: Option<&str>, relay: Option<
     for base in &hubs {
         match try_hub(base, &code, &hello(&me)) {
             Ok(Attempt::Paired(reply)) => {
-                let (machine, hub) = remember(base, &reply)?;
-                return Ok(Joined { machine, hub, base: base.clone() });
+                // a hub found by broadcast is only where something answered: keep that address only
+                // if the hub's sealed reply names it, else one it named (a typed --host is kept)
+                let base = if host.is_some() { base.clone() } else { kept_address(base, &reply) };
+                let (machine, hub) = remember(&base, &reply)?;
+                return Ok(Joined { machine, hub, base });
             }
             Ok(Attempt::WrongCode) => last = Some(anyhow::anyhow!("the code didn't match: check it, or create a new one on the main machine (each machine gets 3 tries)")),
             Err(e) => last = Some(e.context(format!("could not pair with {base}"))),
@@ -412,9 +443,9 @@ mod tests {
     #[test]
     fn same_code_same_key_wrong_code_no_key() {
         let code = "K7QM-4TZP";
-        let (a, msg_a) = Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
+        let (a, msg_a) = JoinerPake::start(code);
         let (msg_b, hub_key) = hub_exchange(code, &msg_a).unwrap();
-        assert_eq!(aead_key(&a.finish(&msg_b).unwrap()), hub_key);
+        assert_eq!(a.finish(&msg_b).unwrap(), hub_key);
 
         let (a, msg_a) = Spake2::<Ed25519Group>::start_a(&Password::new(b"K7QM-4TZQ"), &Identity::new(ID_JOINER), &Identity::new(ID_HUB));
         let (msg_b, hub_key) = hub_exchange(code, &msg_a).unwrap();
@@ -422,6 +453,16 @@ mod tests {
         assert_ne!(k, hub_key);
         let sealed = seal_json(&k, &aad("pair", "s"), &json!({"x": 1}), 0);
         assert!(open_json(&hub_key, &aad("pair", "s"), &sealed, 0).is_none());
+    }
+
+    #[test]
+    fn a_hub_found_by_broadcast_is_saved_at_an_address_it_names() {
+        let reply = json!({ "urls": ["http://192.168.1.20:47800", "http://100.64.0.3:47800"] });
+        assert_eq!(kept_address("http://192.168.1.20:47800", &reply), "http://192.168.1.20:47800");
+        // something else on the network answered and passed the exchange on: not saved
+        assert_eq!(kept_address("http://192.168.1.66:47800", &reply), "http://192.168.1.20:47800");
+        // a hub that names no address: the one reached is all there is
+        assert_eq!(kept_address("http://192.168.1.20:47800", &json!({})), "http://192.168.1.20:47800");
     }
 
     #[test]

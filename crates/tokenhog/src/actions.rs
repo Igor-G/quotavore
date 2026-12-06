@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use tokenhog_core::actions::{self as core, Outcome};
 use tokenhog_core::advise::{Basis, Tier};
-use tokenhog_core::transcript::printable;
+use tokenhog_core::transcript::{printable, printable_line};
 use tokenhog_core::{db, paths};
 
 fn money(x: f64) -> String {
@@ -16,10 +16,16 @@ fn pts(usd: f64, per: Option<f64>) -> String {
     per.map(|p| format!(" (≤{:.1} weekly pts)", usd / p)).unwrap_or_default()
 }
 
+/// What apply and undo did: file paths in it come from transcripts (a project's folder) or
+/// another machine, so each line is printed plain.
 fn print_log(log: &[String]) {
-    for l in log {
-        println!("    {l}");
+    for l in log_rows(log) {
+        println!("{l}");
     }
+}
+
+fn log_rows(log: &[String]) -> Vec<String> {
+    log.iter().map(|l| format!("    {}", printable_line(l))).collect()
 }
 
 pub fn advise(days: i64, json: bool) -> Result<()> {
@@ -45,16 +51,16 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
         let basis = match f.basis { Basis::Measured => "measured", Basis::Modelled => "estimated" };
         let saves = f.saving_usd_week.map(|s| format!("  saves ≈{}/wk{} ({basis})", money(s), pts(s, r.usd_per_pt))).unwrap_or_default();
         // titles and evidence quote transcripts (skill names, task descriptions): printable only
-        println!("\n{:>2}. [{tier}] {}{saves}", i + 1, printable(&f.title));
+        println!("\n{:>2}. [{tier}] {}{saves}", i + 1, printable_line(&f.title));
         for e in &f.evidence {
-            println!("      · {}", printable(e));
+            println!("      · {}", printable_line(e));
         }
         println!("      fix: {}", printable(&f.fix));
         if !f.changes.is_empty() {
             if core::is_active(&journal, &f.id) {
                 println!("      (applied earlier: see `tokenhog applied`)");
             } else if let Some(on) = core::elsewhere(f, r.scope.as_ref(), &tokenhog_core::config::machine_name()) {
-                let on = if on.is_empty() { "each machine it comes from".to_owned() } else { printable(&on.join(", ")).into_owned() };
+                let on = if on.is_empty() { "each machine it comes from".to_owned() } else { printable_line(&on.join(", ")) };
                 println!("      → apply on {on}: it changes files on the machine its sessions ran on");
             } else {
                 println!("      → tokenhog apply {}      (preview: --dry-run)", i + 1);
@@ -69,7 +75,7 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
 
 pub fn apply(sel: &str, dry_run: bool, days: i64) -> Result<()> {
     let f = core::find(sel, days)?;
-    println!("{} {}", if dry_run { "preview:" } else { "applying:" }, printable(&f.title));
+    println!("{} {}", if dry_run { "preview:" } else { "applying:" }, printable_line(&f.title));
     let mut log = Vec::new();
     let res = core::record(&f, false, dry_run, &mut log);
     print_log(&log);
@@ -89,7 +95,7 @@ pub fn undo(sel: Option<&str>, force: bool) -> Result<()> {
             return Err(e);
         }
     };
-    println!("undoing {}: {}", a.id, a.title);
+    println!("undoing {}: {}", printable_line(&a.id), printable_line(&a.title));
     print_log(&log);
     println!("{}", if all { "undone." } else { "partly undone; the action stays listed as applied (--force restores anyway)." });
     Ok(())
@@ -132,18 +138,19 @@ pub fn applied() -> Result<()> {
             _ if a.changes.is_empty() => "tracking".into(),
             _ => "active".into(),
         };
-        println!("{}  {}{}  [{state}]  {}", a.id, a.finding, if a.auto { " (auto)" } else { "" }, printable(&a.title));
+        println!("{}  {}{}  [{state}]  {}", printable_line(&a.id), printable_line(&a.finding), if a.auto { " (auto)" } else { "" },
+                 printable_line(&a.title));
         for c in &a.changes {
             if c.path.is_empty() {
-                println!("      wrote {}", c.file);
+                println!("      wrote {}", printable_line(&c.file));
             } else {
-                println!("      {} = {}  in {}", c.path.join("."), c.after, c.file);
+                println!("      {} = {}  in {}", printable_line(&c.path.join(".")), printable_line(&c.after.to_string()), printable_line(&c.file));
             }
         }
         let t = tokenhog_core::track::assess(&conn, a, &prefs, now);
         if a.undone_at.is_none() && t.adoption.state != "habit" {
             let mark = match t.adoption.state { "in_effect" => "in effect", "not_working" => "NOT in effect", _ => "not visible yet" };
-            println!("      {mark}{}", if t.adoption.detail.is_empty() { String::new() } else { format!(": {}", t.adoption.detail) });
+            println!("      {mark}{}", if t.adoption.detail.is_empty() { String::new() } else { format!(": {}", printable_line(&t.adoption.detail)) });
         }
         let what = tokenhog_core::track::describe(&a.metric);
         if !t.series.is_empty() && !what.is_empty() {
@@ -159,7 +166,7 @@ pub fn applied() -> Result<()> {
                     saving_pct_week.map(|p| format!(", {:.1}% of your weekly limit", p.abs())).unwrap_or_default(),
                     a.estimated_saving_usd_week.map(|e| format!(" (estimated {})", money(e))).unwrap_or_default());
                 for g in t.guardrails.iter().filter(|g| g.change.abs() >= 0.1) {
-                    println!("      {}{}: {:.2} → {:.2} ({:+.0}%)", if g.worse { "! " } else { "" }, g.label, g.before, g.after, g.change * 100.0);
+                    println!("      {}{}: {:.2} → {:.2} ({:+.0}%)", if g.worse { "! " } else { "" }, printable_line(&g.label), g.before, g.after, g.change * 100.0);
                 }
                 if !rework.is_empty() {
                     println!("      it saves, but with more rework; check it is worth it");
@@ -179,7 +186,7 @@ pub fn applied() -> Result<()> {
 pub fn track(sel: &str, days: i64) -> Result<()> {
     let f = core::find(sel, days)?;
     let a = core::track(&f)?;
-    println!("tracking {} ({}): {}", f.id, a.id, f.title);
+    println!("tracking {} ({}): {}", printable_line(&f.id), a.id, printable_line(&f.title));
     println!("  `tokenhog applied` shows it day by day against the {:.0} days before.", tokenhog_core::prefs::num("track.baseline_days"));
     Ok(())
 }
@@ -221,4 +228,13 @@ pub fn auto(on: Option<bool>) -> Result<()> {
              tokenhog_core::prefs::num("track.min_days"));
     println!("  [review] ones always wait for `tokenhog apply`.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn log_lines_from_other_machines_are_printed_plain() {
+        let rows = super::log_rows(&["set env.K → 1 in /srv/a\u{1b}]0;x\u{7}b/.claude/settings.local.json\nmore".into()]);
+        assert_eq!(rows, ["    set env.K → 1 in /srv/a]0;xb/.claude/settings.local.json more"]);
+    }
 }

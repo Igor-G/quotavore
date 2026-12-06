@@ -5,8 +5,9 @@
 //!   A client that stalls is dropped; it never holds anything up.
 //! - At most 32 connections at once, and 4 from one address (an IPv6 address counts by its /64);
 //!   more are closed straight away.
-//! - At most 48 MiB of bodies are held at once, whoever sends them: past that, a request waits
-//!   its turn by being refused (503) before its body is read.
+//! - At most 48 MiB of bodies are held at once, and 16 MiB from one address: past that, a
+//!   request waits its turn by being refused (503) before its body is read. A body that arrives
+//!   slower than 32 KiB/s after its first 5 s is cut off, so a trickle can't hold its share.
 //! - The head is checked first (see `Handler::admit`): an unknown route, a stranger or a body
 //!   over the limit is answered without reading the body.
 //! - Requests are handled one at a time on one thread (it owns the database connection); that
@@ -18,7 +19,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,31 +30,47 @@ const HEAD_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 1
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_INFLIGHT: u64 = 48 * 1024 * 1024;
+/// Of that, what one address (IPv6: one /64) may hold: one direct batch at its largest.
+const MAX_INFLIGHT_PER_IP: u64 = 16 * 1024 * 1024;
+/// After the first seconds of a body, the slowest it may arrive on average.
+const MIN_RATE_AFTER: Duration = Duration::from_secs(5);
+const MIN_RATE: u64 = 32 * 1024;
 
-/// Body bytes being read or handled right now, over all connections.
-static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+/// Body bytes being read or handled right now: in all, and by address.
+static INFLIGHT: Mutex<(u64, Option<HashMap<IpAddr, u64>>)> = Mutex::new((0, None));
 
-/// Takes `n` bytes of the in-flight allowance until dropped; None if there isn't room.
-struct Reserved(u64);
+/// Takes `n` bytes of the in-flight allowance until dropped; None if there isn't room, in all or
+/// for this address.
+struct Reserved(u64, IpAddr);
 
 impl Reserved {
-    fn take(n: u64) -> Option<Self> {
-        let mut cur = INFLIGHT.load(Ordering::SeqCst);
-        loop {
-            if cur + n > MAX_INFLIGHT {
-                return None;
-            }
-            match INFLIGHT.compare_exchange(cur, cur + n, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(Reserved(n)),
-                Err(now) => cur = now,
-            }
+    fn take(n: u64, who: IpAddr) -> Option<Self> {
+        let mut g = INFLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        let (all, by) = &mut *g;
+        let by = by.get_or_insert_with(HashMap::new);
+        let mine = by.get(&who).copied().unwrap_or(0);
+        if all.checked_add(n)? > MAX_INFLIGHT || mine.checked_add(n)? > MAX_INFLIGHT_PER_IP {
+            return None;
         }
+        *all += n;
+        by.insert(who, mine + n);
+        Some(Reserved(n, who))
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        INFLIGHT.fetch_sub(self.0, Ordering::SeqCst);
+        let mut g = INFLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        let (all, by) = &mut *g;
+        *all = all.saturating_sub(self.0);
+        if let Some(by) = by.as_mut() {
+            if let Some(m) = by.get_mut(&self.1) {
+                *m = m.saturating_sub(self.0);
+                if *m == 0 {
+                    by.remove(&self.1);
+                }
+            }
+        }
     }
 }
 
@@ -215,17 +232,18 @@ fn serve(sock: TcpStream, addr: SocketAddr, jobs: &mpsc::Sender<Job>) -> std::io
     if head.length > limit {
         return respond(&mut out, 413, b"too large");
     }
-    // room for it among the bodies held right now, or try again later
-    let Some(_held) = Reserved::take(head.length) else { return respond(&mut out, 503, b"busy; try again shortly") };
+    // room for it among the bodies held right now (in all, and from this address), or try again later
+    let Some(_held) = Reserved::take(head.length, bucket(addr.ip())) else { return respond(&mut out, 503, b"busy; try again shortly") };
     if head.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
         out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
     let mut body = vec![0u8; head.length as usize];
     let deadline = started + HEAD_DEADLINE + BODY_DEADLINE;
+    let body_started = Instant::now();
     let mut got = 0;
     while got < body.len() {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || too_slow(got as u64, body_started.elapsed()) {
             return respond(&mut out, 408, b"");
         }
         r.get_ref().set_read_timeout(Some(left.min(Duration::from_secs(10))))?;
@@ -246,6 +264,11 @@ fn serve(sock: TcpStream, addr: SocketAddr, jobs: &mpsc::Sender<Job>) -> std::io
         Ok((code, body)) => respond(&mut out, code, &body),
         Err(_) => Ok(()),
     }
+}
+
+/// Has a body arrived too slowly (after its first seconds) to keep holding its share?
+fn too_slow(got: u64, spent: Duration) -> bool {
+    spent > MIN_RATE_AFTER && (got as u128) < MIN_RATE as u128 * spent.as_millis() / 1000
 }
 
 /// The request line and headers, within the head deadline and size. An HTTP status on failure.
@@ -431,12 +454,22 @@ mod tests {
         assert_eq!(bucket(a), bucket(b));
         assert_ne!(bucket(a), bucket(c));
         assert_eq!(bucket("::ffff:192.0.2.1".parse().unwrap()), "192.0.2.1".parse::<IpAddr>().unwrap());
-        // (other tests hold a few bytes now and then)
-        assert!(Reserved::take(MAX_INFLIGHT + 1).is_none());
-        let half = Reserved::take(MAX_INFLIGHT / 2).expect("room");
-        assert!(Reserved::take(MAX_INFLIGHT * 3 / 4).is_none());
-        drop(half);
-        assert!(Reserved::take(MAX_INFLIGHT * 3 / 4).is_some());
+        // (other tests hold a few bytes now and then, from 127.0.0.1)
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(Reserved::take(MAX_INFLIGHT + 1, ip("192.0.2.1")).is_none());
+        assert!(Reserved::take(u64::MAX, ip("192.0.2.1")).is_none(), "no overflow");
+        // one address holds at most its share; others still get theirs
+        let a = Reserved::take(MAX_INFLIGHT_PER_IP, ip("192.0.2.1")).expect("room");
+        assert!(Reserved::take(1024, ip("192.0.2.1")).is_none(), "this address holds its share");
+        let b = Reserved::take(MAX_INFLIGHT_PER_IP, ip("192.0.2.2")).expect("room for another address");
+        assert!(Reserved::take(1024 * 1024, ip("192.0.2.3")).is_some());
+        drop(a);
+        assert!(Reserved::take(1024, ip("192.0.2.1")).is_some(), "given back when done");
+        drop(b);
+        // a trickle loses its share after the first seconds; a steady body keeps it
+        assert!(!too_slow(0, Duration::from_secs(4)));
+        assert!(too_slow(100 * 1024, Duration::from_secs(10)));
+        assert!(!too_slow(400 * 1024, Duration::from_secs(10)));
     }
 
     #[test]

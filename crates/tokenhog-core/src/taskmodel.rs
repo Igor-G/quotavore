@@ -69,7 +69,7 @@ const REVIEW: &[&[&str]] = &[
     &["verify", "that|whether"], &["pentest*"],
 ];
 const BUILD: &[&[&str]] = &[
-    &["edit|edits|editing|edited"], &["modify|modifying|modifies"], &["implement*"], &["refactor*"],
+    &["edit|edits|editing|edited"], &["modify|modifying|modifies"], &["implement|implements|implementing"], &["refactor*"],
     &["rewrite|rewriting|rewrites"], &["migrate|migrating"], &["commit|commits|committing"],
     &["fix|fixes|fixing|fixed"], &["build|building|builds"], &["prepare|preparing"], &["synthesi*"],
     &["draft|drafting"], &["write|writing|writes"], &["create|creating|creates"], &["restyle*"], &["redesign*"],
@@ -80,16 +80,29 @@ const GATHER: &[&[&str]] = &[
     &["research*"], &["search*"], &["look", "up"], &["lookup*"], &["find", "out|where|all|every|which|the|any"],
     &["locate*"], &["gather*"], &["collect*"], &["summari*"], &["report", "back"], &["read", "only"], &["survey*"],
     &["catalog*"], &["fetch*"], &["list", "all|every|the"], &["compile", "a", "list"],
-    &["check", "the", "docs|documentation"],
+    &["check", "the", "docs|documentation"], &["scan|scans|scanning"], &["census"], &["explor*"], &["inventory"],
+    &["analy*"], &["compar*"], &["map", "out|the|where|how"],
 ];
 /// Edits anywhere in the prompt keep a task off the cheaper model, however it opens.
 const CHANGES: &[&[&str]] = &[
-    &["edit|edits|editing"], &["modify|modifying"], &["implement*"], &["refactor*"], &["commit|committing"],
+    &["edit|edits|editing"], &["modify|modifying"], &["implement|implements|implementing"], &["refactor*"], &["commit|committing"],
     &["fix|fixes|fixing"], &["apply", "the|a|these|your", "fix*|change*|patch*|edit*"],
 ];
 /// The ask is in the description and the prompt's opening; later text is context.
-const OPENING: usize = 300;
+const OPENING: usize = 400;
 const NEG: &[&str] = &["not", "dont", "never", "without", "no", "nor", "avoid", "mustnt", "cannot", "cant", "wont", "neither"];
+/// Words that may stand before a verb that is an instruction: "Please fix", "Your task is to
+/// fix", "You will fix", "2 fix". Anything else ("who writes Python", "they can use to build",
+/// "the menu rules create") makes the verb part of a description, not the ask.
+const LEAD: &[&str] = &[
+    "please", "now", "first", "next", "finally", "also", "you", "youll", "will", "must", "should", "can", "to", "is",
+    "your", "task", "job", "goal", "need", "needs", "want", "asked", "i", "id", "we", "like", "carefully", "go",
+    "ahead", "so", "just", "step", "then", "and", "or", "here", "help", "me", "us",
+];
+/// "Write your notes to …" is how a lookup hands back what it found, not a change.
+const NOTES: &[&str] = &["notes", "findings", "results", "output", "summary", "answer", "answers", "observations"];
+/// Words that start a new clause inside a sentence.
+const JOINS: &[&str] = &["and", "then", "or", "but", "also"];
 
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
@@ -100,6 +113,25 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The text cut into clauses: at sentence and list punctuation, commas, line breaks and
+/// joining words ("read it and fix it" is two asks).
+fn clauses(s: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for part in s.split(|c: char| matches!(c, '.' | '!' | '?' | ';' | ':' | ',' | '\n' | '(' | ')' | '•')) {
+        let mut cur = Vec::new();
+        for w in words(part) {
+            if JOINS.contains(&w.as_str()) && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(w);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 fn tok(t: &str, w: &str) -> bool {
     t.split('|').any(|a| match a.strip_suffix('*') {
         Some(p) => w.starts_with(p),
@@ -107,30 +139,68 @@ fn tok(t: &str, w: &str) -> bool {
     })
 }
 
+fn at(ws: &[String], i: usize, p: &[&str]) -> bool {
+    i + p.len() <= ws.len() && p.iter().zip(&ws[i..]).all(|(t, w)| tok(t, w))
+}
+
+fn negated(ws: &[String], i: usize) -> bool {
+    ws[i.saturating_sub(4)..i].iter().any(|w| NEG.contains(&w.as_str()))
+}
+
+fn notes_after(ws: &[String], i: usize) -> bool {
+    ws[i].starts_with("writ") && ws[i + 1..].iter().take(4).any(|w| NOTES.contains(&w.as_str()))
+}
+
 /// A pattern somewhere in the words; with `neg`, not within four words after a negation.
 fn has(ws: &[String], pats: &[&[&str]], neg: bool) -> bool {
-    (0..ws.len()).any(|i| {
-        pats.iter().any(|p| {
-            i + p.len() <= ws.len()
-                && p.iter().zip(&ws[i..]).all(|(t, w)| tok(t, w))
-                && !(neg && ws[i.saturating_sub(4)..i].iter().any(|w| NEG.contains(&w.as_str())))
+    (0..ws.len()).any(|i| pats.iter().any(|p| at(ws, i, p) && !(neg && negated(ws, i)) && !notes_after(ws, i)))
+}
+
+/// A pattern used as an instruction: opening its clause, after nothing but lead-in words.
+fn asks(cls: &[Vec<String>], pats: &[&[&str]]) -> bool {
+    cls.iter().any(|ws| {
+        (0..ws.len().min(7)).any(|i| {
+            ws[..i].iter().all(|w| LEAD.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()))
+                // "Editing after export:" opening a list item names a topic; it isn't an order
+                && !(i == 0 && ws[0].ends_with("ing"))
+                && pats.iter().any(|p| at(ws, i, p))
+                && !negated(ws, i)
+                && !notes_after(ws, i)
         })
     })
 }
 
-/// What a subagent is asked to do, from its description and the opening of its prompt;
+fn kind_of(review: bool, build: bool, gather: bool) -> Option<Kind> {
+    if review {
+        Some(Kind::Review)
+    } else if build {
+        Some(Kind::Build)
+    } else if gather {
+        Some(Kind::Gather)
+    } else {
+        None
+    }
+}
+
+/// What a subagent is asked to do. The short description says it best ("Docs lookup",
+/// "Fix: cache layer", "Price scan"), so it decides when it names a kind; otherwise the
+/// instructions in the prompt's opening do. Verbs inside descriptions of the world ("a
+/// owner who writes Python", "tools they can use to build a forecast") are not instructions.
 /// None when unclear, or when a lookup also asks for edits further down.
 pub fn classify(description: &str, prompt: &str) -> Option<Kind> {
     let cut = prompt.char_indices().nth(OPENING).map_or(prompt.len(), |(i, _)| i);
-    let ws = words(&format!("{description}\n{}", &prompt[..cut]));
-    if has(&ws, REVIEW, true) {
-        Some(Kind::Review)
-    } else if has(&ws, BUILD, true) {
-        Some(Kind::Build)
-    } else if has(&ws, GATHER, false) {
-        (!has(&words(prompt), CHANGES, true)).then_some(Kind::Gather)
-    } else {
-        None
+    let d = words(description);
+    let opening = clauses(&prompt[..cut]);
+    let from_desc = kind_of(has(&d, REVIEW, true), has(&d, BUILD, true), has(&d, GATHER, false));
+    let from_prompt = kind_of(asks(&opening, REVIEW), asks(&opening, BUILD), asks(&opening, GATHER) || has(&opening.concat(), GATHER, false));
+    let kind = match (from_desc, from_prompt) {
+        (Some(Kind::Gather), Some(Kind::Build)) => Some(Kind::Build),
+        (Some(k), _) => Some(k),
+        (None, k) => k,
+    };
+    match kind {
+        Some(Kind::Gather) if asks(&clauses(prompt), CHANGES) => None,
+        k => k,
     }
 }
 
@@ -264,11 +334,23 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
     if p.choice("route.by_task") == "off" {
         return skip(ev, "off");
     }
-    if !s("model").is_empty() {
-        return skip(ev, "named");
-    }
     if ty == "fork" {
         return skip(ev, "fork");
+    }
+    let named = s("model");
+    if !named.is_empty() {
+        // Claude named a model. Only a clear lookup on a pricier one than it needs moves down;
+        // nothing named is ever moved up.
+        let cheap = p.choice("advise.cheaper_model");
+        let kind = classify(&desc, &prompt);
+        let lower = p.bool("route.lower_named")
+            && kind == Some(Kind::Gather)
+            && rank(&crate::pricing::family(&named)).zip(rank(&cheap)).is_some_and(|(n, c)| n > c);
+        if !lower {
+            return skip(ev, "named");
+        }
+        ev.kind = Kind::Gather.as_str().to_owned();
+        return change(ev, ti, p, cheap, Kind::Gather, &desc);
     }
     if ty != "general-purpose" {
         match file_model {
@@ -284,8 +366,9 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
     let target = match kind {
         Kind::Gather => {
             let cheap = p.choice("advise.cheaper_model");
-            if rank(&cheap) >= rank(parent) { parent.to_owned() } else { cheap }
+            if rank(&cheap) >= rank(default) { default.to_owned() } else { cheap }
         }
+        // Opt-in only: building and reviewing on the main model even when subagents default lower.
         _ if p.bool("route.keep_work_on_main") => parent.to_owned(),
         _ => default.to_owned(),
     };
@@ -294,8 +377,12 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
         ev.model = target;
         return Decision { event: ev, input: None, message: None };
     }
+    change(ev, ti, p, target, kind, &desc)
+}
+
+fn change(mut ev: Event, ti: Value, p: &Prefs, target: String, kind: Kind, desc: &str) -> Decision {
     ev.model = target.clone();
-    let what = format!("“{}” runs on {} ({})", if desc.is_empty() { "this agent" } else { &desc }, title(&target), kind.label());
+    let what = format!("“{}” runs on {} ({})", if desc.is_empty() { "this agent" } else { desc }, title(&target), kind.label());
     if p.choice("route.by_task") == "dry-run" {
         ev.action = "would".into();
         return Decision { event: ev, input: None, message: Some(format!("Tokenhog (dry run): {what} if routing were on")) };
@@ -418,6 +505,27 @@ mod tests {
         assert_eq!(k("Licence lookup", &incidental), Some("gather"), "words far into the prompt don't decide the kind");
     }
 
+    /// Research prompts describe the world with verbs a builder uses: none of that is the ask.
+    #[test]
+    fn verbs_that_describe_arent_instructions() {
+        let p = "Survey how small cafes price seasonal menus, for an owner who writes Python and wants \
+                 tools they can use to build a forecast. Note where the menu rules create a predictable gap. \
+                 Save your notes to /tmp/notes/menus.md and write your findings there as you go.";
+        assert_eq!(k("Seasonal menu pricing scan", p), Some("gather"));
+        assert_eq!(k("Menu research", p), Some("gather"));
+        assert_eq!(k("", p), Some("gather"), "the prompt alone reads as a survey too");
+        assert_eq!(k("Regional bakery census", "List every bakery in the region that ships nationwide. Who builds their sites?"), Some("gather"));
+        assert_eq!(k("Exhaustive supplier comparison", "Compare suppliers that teams can use to create invoices automatically."), Some("gather"));
+        // real instructions still count, wherever the clause starts
+        assert_eq!(k("", "Read the parser, then fix the off-by-one in src/lex.rs"), Some("build"));
+        assert_eq!(k("", "Your task is to build the export screen."), Some("build"));
+        assert_eq!(k("", "1. Implement the cache. 2. Run the tests."), Some("build"));
+        assert_eq!(k("Cafe research", "Research cafe menus, then edit menus.md to add what you found."), Some("build"), "a lookup that edits is building");
+        assert_eq!(k("", "Please review the diff for races."), Some("review"));
+        assert_eq!(k("Editor tools research", "Research desktop editors. Cover:\n- Editing after export\n- Fixing typos in bulk"), Some("gather"), "topics in a list aren't orders");
+        assert_eq!(k("Pricing scan", "Scan prices; look for teams with no security review."), Some("gather"), "a word in passing isn't the ask");
+    }
+
     fn input(desc: &str, prompt: &str, ty: &str, model: Option<&str>) -> Value {
         let mut ti = json!({"description": desc, "prompt": prompt, "subagent_type": ty});
         if let Some(m) = model {
@@ -442,15 +550,26 @@ mod tests {
         assert!(decide(&gather, &p, Some("haiku"), None, None, 0).input.is_none());
         // already on the cheaper model through the env var: nothing to change
         assert_eq!(decide(&gather, &p, Some("opus"), Some("sonnet"), None, 0).event.action, "same");
-        // work stays on the main model even when the env var moves subagents down
+        // by default routing never moves a subagent up: work keeps the env var's model
         let fix = input("Fix bugs", "Fix the failing tests in crates/core.", "general-purpose", None);
-        let d = decide(&fix, &p, Some("opus"), Some("sonnet"), None, 0);
-        assert_eq!(d.input.unwrap()["model"], "opus");
+        assert_eq!(decide(&fix, &p, Some("opus"), Some("sonnet"), None, 0).event.action, "same");
         assert_eq!(decide(&fix, &p, Some("opus"), None, None, 0).event.action, "same");
-        let off = prefs(json!({"route.keep_work_on_main": false}));
-        assert_eq!(decide(&fix, &off, Some("opus"), Some("sonnet"), None, 0).event.action, "same");
+        // a lookup never goes above the env var's model either
+        assert_eq!(decide(&gather, &p, Some("opus"), Some("haiku"), None, 0).event.action, "same");
+        // opting in moves building up to the main model
+        let up = prefs(json!({"route.keep_work_on_main": true}));
+        assert_eq!(decide(&fix, &up, Some("opus"), Some("sonnet"), None, 0).input.unwrap()["model"], "opus");
+        // a model Claude names: a clear lookup moves down, nothing moves up, other work is kept
+        let named = input("Docs lookup", "Search the web for the tokio docs.", "general-purpose", Some("opus"));
+        assert_eq!(decide(&named, &p, Some("opus"), Some("sonnet"), None, 0).input.unwrap()["model"], "sonnet");
+        let keep = prefs(json!({"route.lower_named": false}));
+        assert_eq!(decide(&named, &keep, Some("opus"), Some("sonnet"), None, 0).event.action, "skip-named");
+        let named_fix = input("Fix bugs", "Fix the failing tests.", "general-purpose", Some("opus"));
+        assert_eq!(decide(&named_fix, &p, Some("opus"), Some("sonnet"), None, 0).event.action, "skip-named");
+        let named_cheap = input("Docs lookup", "Search the docs.", "general-purpose", Some("haiku"));
+        assert_eq!(decide(&named_cheap, &p, Some("opus"), Some("sonnet"), None, 0).event.action, "skip-named");
         // left alone
-        assert_eq!(decide(&input("x", "Search docs", "general-purpose", Some("opus")), &p, Some("opus"), None, None, 0).event.action, "skip-named");
+        assert_eq!(decide(&input("x", "Make it nicer", "general-purpose", Some("opus")), &p, Some("opus"), None, None, 0).event.action, "skip-named");
         assert_eq!(decide(&input("x", "Search docs", "fork", None), &p, Some("opus"), None, None, 0).event.action, "skip-fork");
         assert_eq!(decide(&input("x", "Search docs", "Explore", None), &p, Some("opus"), None, None, 0).event.action, "skip-builtin");
         assert_eq!(decide(&input("x", "Search docs", "researcher", None), &p, Some("opus"), None, Some("sonnet".into()), 0).event.action, "skip-agent-file");

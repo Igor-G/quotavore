@@ -178,7 +178,7 @@ pub fn seal_json(key: &[u8; 32], aad: &[u8], body: &Value, now_s: i64) -> Vec<u8
 pub fn open_json(key: &[u8; 32], aad: &[u8], sealed: &[u8], now_s: i64) -> Option<Value> {
     let mut env: Value = serde_json::from_slice(&open(key, aad, sealed)?).ok()?;
     let ts = env.get("ts")?.as_i64()?;
-    if (now_s - ts).abs() > MAX_SKEW_S {
+    if now_s.abs_diff(ts) > MAX_SKEW_S as u64 {
         return None;
     }
     // moved out, not copied: a batch can be large
@@ -195,9 +195,9 @@ pub fn seal_json_z(key: &[u8; 32], aad: &[u8], body: &Value, now_s: i64) -> Vec<
     seal(key, aad, &zstd::bulk::compress(&env, 3).expect("compression cannot fail"))
 }
 
-/// Open a message that may have waited in the relay for days: no freshness check (relayed
-/// batches carry their own counter instead). Takes compressed or plain JSON.
-/// Returns (the sender's timestamp, body).
+/// Open a message that may have waited in the relay for days: no freshness check here (the hub
+/// refuses batches sealed more than 8 days ago, and ones that bring nothing past its marks).
+/// Takes compressed or plain JSON. Returns (the sender's timestamp, body).
 pub fn open_json_relayed(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<(i64, Value)> {
     let plain = open(key, aad, sealed)?;
     let mut env: Value = if plain.first() == Some(&b'{') {
@@ -238,6 +238,13 @@ pub fn fs_offer() -> ([u8; 32], String) {
     let mine: [u8; 32] = random_bytes();
     let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(mine));
     (mine, hex(public.as_bytes()))
+}
+
+/// Is a joiner's one-time key usable (32 bytes, not a low-order point)? Checked before anything
+/// is spent on the pairing.
+pub fn fs_check(joiner_hex: &str) -> bool {
+    let Some(joiner) = unhex(joiner_hex).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
+    x25519_dalek::StaticSecret::from(random_bytes::<32>()).diffie_hellman(&x25519_dalek::PublicKey::from(joiner)).was_contributory()
 }
 
 /// The hub's side: seal `secret` (the machine's key) for the joiner that offered `joiner_hex`.
@@ -299,8 +306,9 @@ mod tests {
         assert!(fs_unwrap(&line, "p1", &other, &hub, &sealed).is_none());
         assert!(fs_unwrap(&line, "p2", &mine, &hub, &sealed).is_none());
         assert!(fs_unwrap(&[8u8; 32], "p1", &mine, &hub, &sealed).is_none());
-        // a low-order point is refused
+        // a low-order point is refused, and can be told before pairing
         assert!(fs_wrap(&line, "p1", &hex(&[0u8; 32]), b"x").is_none());
+        assert!(!fs_check(&hex(&[0u8; 32])) && !fs_check("abcd") && fs_check(&offer));
     }
 
     #[test]
@@ -357,5 +365,8 @@ mod tests {
         let s = seal_json(&k, &a, &json!({"x": 1}), 1_000_000);
         assert_eq!(open_json(&k, &a, &s, 1_000_100).unwrap()["x"], 1);
         assert!(open_json(&k, &a, &s, 1_000_000 + MAX_SKEW_S + 1).is_none());
+        // a timestamp at the end of the range doesn't overflow
+        let s = seal_json(&k, &a, &json!({"x": 1}), i64::MIN);
+        assert!(open_json(&k, &a, &s, i64::MAX).is_none());
     }
 }

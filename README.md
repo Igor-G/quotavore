@@ -46,8 +46,12 @@ starts there and answers the questions that come next:
 - Tokenhog reads Claude Code's local files and the status line feed. It never reads your credentials
   and never calls undocumented endpoints. From Claude Code's config it reads only your account's ID,
   to tell whether an invite is yours.
-- No code is stored. The only text kept is your last prompt per session, used to name sessions in the
-  app. It stays on the machine it was typed on; `tokenhog config collect_prompts off` turns it off.
+- No code, file contents or replies are stored. Of what you type, only your last prompt per session is
+  kept, to name sessions in the app. It stays on the machine it was typed on;
+  `tokenhog config collect_prompts off` turns it off.
+- Besides numbers, Tokenhog keeps session titles, project folders, the paths of files Claude read or
+  changed, the hosts it fetched, the program each shell command ran (not its arguments), and the
+  names and short descriptions of skills and subagents. These go, sealed, to your main machine.
 - No telemetry. Machines you pair talk to each other end-to-end encrypted: directly, or through a
   relay that only ever holds sealed batches it can't read (see below).
 - One update check a day: your main machine (or a machine on its own) asks GitHub's API for the latest
@@ -137,7 +141,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.1 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.2 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)

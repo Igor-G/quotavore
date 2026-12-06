@@ -40,6 +40,18 @@ const WS_MAX: usize = 64 * 1024;
 const PING: Duration = Duration::from_secs(50);
 const TICK: Duration = Duration::from_secs(2);
 
+/// How long to wait before looking at a pairing code's nameplate again, by how long it has been
+/// quiet: quick while someone is typing the code or pairing, slower while nobody has. Every look
+/// counts against the relay's pairing allowance, shared by everyone (a code left open its ten
+/// minutes costs about 100 calls instead of 300).
+fn plate_poll(quiet: Duration) -> Duration {
+    match quiet.as_secs() {
+        0..30 => TICK,
+        30..120 => Duration::from_secs(4),
+        _ => Duration::from_secs(8),
+    }
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -277,6 +289,28 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     }
 }
 
+/// The relay refuses a receipt over 16 KiB, and with it the whole call that confirms a page: keep
+/// well under, so settings can never stall a machine's sending.
+const RECEIPT_MAX: usize = 15 * 1024;
+
+/// One machine's sealed receipt: `v` with what every reply carries (`hub::ack`). If that would be
+/// too big for the relay, the settings and addresses are left out (the machine keeps its own until
+/// a receipt fits) rather than the receipt.
+fn receipt(key: &[u8; 32], mid: &str, v: Value) -> Vec<u8> {
+    let full = crate::hub::ack(v);
+    let sealed = seal_json(key, &aad("ingest-ok", mid), &full, now());
+    if sealed.len() <= RECEIPT_MAX {
+        return sealed;
+    }
+    eprintln!("tokenhog relay: settings too big for a receipt ({} bytes); sent without them", sealed.len());
+    let mut lean = full;
+    if let Some(o) = lean.as_object_mut() {
+        o.remove("settings");
+        o.remove("urls");
+    }
+    seal_json(key, &aad("ingest-ok", mid), &lean, now())
+}
+
 /// How often the main machine looks for changed settings to pass on through the relay.
 const SETTINGS_CHECK: Duration = Duration::from_secs(30);
 
@@ -296,7 +330,7 @@ fn push_settings(conn: &Connection, owner: &Owner) -> Result<usize> {
         if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
             v["marks"] = Value::Object(m);
         }
-        receipts.push((mid.clone(), seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(v), now())));
+        receipts.push((mid.clone(), receipt(&key, &mid, v)));
     }
     if !receipts.is_empty() {
         owner.done(0, &receipts)?;
@@ -342,7 +376,7 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
             if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
                 v["marks"] = Value::Object(m);
             }
-            receipts.push((mid.clone(), seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(v), now())));
+            receipts.push((mid.clone(), receipt(&key, &mid, v)));
         }
         if page.upto > after {
             owner.done(page.upto, &receipts)?;
@@ -498,6 +532,7 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
     };
     let mut after: i64 = conn.query_row("SELECT plate_seen FROM pairings WHERE pairing_id = ?1", [pairing_id], |r| r.get(0)).unwrap_or(0);
     let mut plate = Plate::new(&conn, pairing_id, code, n);
+    let mut heard = std::time::Instant::now();
     'poll: while now() < expires && plate.open() {
         let msgs = match relay::plate_get_tagged(&owner.url, n, key, after) {
             Ok((404, _)) => break,
@@ -517,6 +552,7 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
                 continue; // the relay isn't trusted to count
             }
             after = i;
+            heard = std::time::Instant::now();
             let _ = conn.execute("UPDATE pairings SET plate_seen = ?1 WHERE pairing_id = ?2", params![after, pairing_id]);
             match plate.step(&from, &m) {
                 PlateStep::Nothing => {}
@@ -535,7 +571,7 @@ fn serve_plate(owner: &Owner, pairing_id: &str, code: &str, n: u32, expires: i64
                 }
             }
         }
-        std::thread::sleep(TICK);
+        std::thread::sleep(plate_poll(heard.elapsed()));
     }
     owner.release(n);
 }
@@ -817,6 +853,34 @@ pub(crate) fn restart_agent() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_quiet_code_is_looked_at_less_often() {
+        assert_eq!(plate_poll(Duration::from_secs(5)), TICK);
+        assert_eq!(plate_poll(Duration::from_secs(60)), Duration::from_secs(4));
+        assert_eq!(plate_poll(Duration::from_secs(300)), Duration::from_secs(8));
+        // a code left open its ten minutes: about 100 looks, not 300
+        let (mut t, mut looks) = (0u64, 0);
+        while t < 600 {
+            t += plate_poll(Duration::from_secs(t)).as_secs();
+            looks += 1;
+        }
+        assert!(looks <= 100, "{looks}");
+    }
+
+    #[test]
+    fn a_receipt_too_big_for_the_relay_goes_without_settings() {
+        let key = [7u8; 32];
+        let small = receipt(&key, "m1", json!({ "ok": true, "batches": [] }));
+        assert!(small.len() <= RECEIPT_MAX);
+        let open = |s: &[u8]| tokenhog_core::wire::open_json(&key, &aad("ingest-ok", "m1"), s, now()).unwrap();
+        assert!(open(&small).get("settings").is_some(), "settings travel when they fit");
+        // too big: what's left out is what can wait (here the padding stands in for big settings)
+        let big = receipt(&key, "m1", json!({ "ok": true, "batches": [], "pad": "x".repeat(20_000) }));
+        let v = open(&big);
+        assert!(v.get("settings").is_none() && v.get("urls").is_none());
+        assert_eq!(v["ok"], json!(true));
+    }
     use super::*;
     use tokenhog_core::wire::{random_bytes, seal_json_z};
 

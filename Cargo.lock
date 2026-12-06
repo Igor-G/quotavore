@@ -3983,7 +3983,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenhog"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "tokenhog-app"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "block2",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "tokenhog-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

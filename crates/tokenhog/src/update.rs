@@ -17,6 +17,28 @@ fn app_dir() -> Option<PathBuf> {
     [PathBuf::from("/Applications"), home.join("Applications")].into_iter().find(|d| d.join("Tokenhog.app").is_dir())
 }
 
+/// A new folder only this user can open, with a name nobody can guess: on a shared machine /tmp is
+/// everyone's, and a folder another user made (or swapped in) could hand `sh` their script.
+fn private_dir() -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let name: [u8; 12] = tokenhog_core::wire::random_bytes();
+        let d = base.join(format!("tokenhog-update-{}", name.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        match b.create(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("making {}", d.display())),
+        }
+    }
+    bail!("couldn't make a private folder for the download")
+}
+
 /// Run the release's installer for `version` (files only, no setup questions).
 fn install(version: &str) -> Result<()> {
     if cfg!(windows) {
@@ -26,9 +48,7 @@ fn install(version: &str) -> Result<()> {
     let exe = std::env::current_exe().context("can't tell where this tokenhog is")?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let bin_dir = exe.parent().context("can't tell where this tokenhog is")?.to_path_buf();
-    let tmp = std::env::temp_dir().join(format!("tokenhog-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
+    let tmp = private_dir()?;
     let script = tmp.join("install.sh");
     let url = format!("https://github.com/{REPO}/releases/download/v{version}/install.sh");
     let got = Command::new("curl").args(["-fsSL", "--proto", "=https", "-o"]).arg(&script).arg(&url).status()
@@ -167,5 +187,22 @@ pub fn auto_tick() -> bool {
             eprintln!("tokenhog agent: the update to {target} failed ({e}); trying again tomorrow");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_download_folder_is_new_unguessable_and_private() {
+        let (a, b) = (private_dir().unwrap(), private_dir().unwrap());
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = (std::fs::remove_dir(&a), std::fs::remove_dir(&b));
     }
 }

@@ -172,6 +172,8 @@ main() {
     # copy next to the old app first, so the old one goes only once the new one is complete
     rm -rf "$app_dir/.Tokenhog.app.new"
     mv "$tmp/app/Tokenhog.app" "$app_dir/.Tokenhog.app.new"
+    was_open=0
+    pgrep -x tokenhog-app > /dev/null 2>&1 && was_open=1
     pkill -x tokenhog-app 2> /dev/null || true
     rm -rf "$app_dir/Tokenhog.app"
     mv "$app_dir/.Tokenhog.app.new" "$app_dir/Tokenhog.app"
@@ -208,8 +210,9 @@ main() {
   fi
 
   # ---- done -------------------------------------------------------------------------------
-  if [ -n "${TOKENHOG_UPDATING:-}" ]; then # `tokenhog update`: no first-run tips
-    [ -n "$app" ] && { open "$app" 2> /dev/null || true; }
+  if [ -n "${TOKENHOG_UPDATING:-}" ]; then # `tokenhog update`: no first-run tips, and the app
+    # opens again only if it was open (an automatic update shouldn't open it)
+    [ -n "$app" ] && [ "${was_open:-0}" = 1 ] && { open "$app" 2> /dev/null || true; }
     return 0
   fi
   say ""

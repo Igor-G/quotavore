@@ -625,9 +625,9 @@ mod tests {
 
         let hub = mem();
         let vals: Vec<serde_json::Value> = rows.into_iter().map(serde_json::Value::Object).collect();
-        assert_eq!(import_rows(&hub, "requests", &vals, "trading-box").unwrap(), 2);
+        assert_eq!(import_rows(&hub, "requests", &vals, "cloud-vm").unwrap(), 2);
         // re-import (lost ack, retry) must not duplicate
-        import_rows(&hub, "requests", &vals, "trading-box").unwrap();
+        import_rows(&hub, "requests", &vals, "cloud-vm").unwrap();
         let (n, total): (i64, f64) = hub.query_row("SELECT COUNT(*), SUM(cost) FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((n, total), (2, 3.5));
     }
@@ -639,9 +639,9 @@ mod tests {
             "req_id": "r", "msg_id": "m", "machine": "main-laptop", "cost": 1.0,
             "cost) VALUES (0); DROP TABLE requests; --": 1
         })];
-        import_rows(&hub, "requests", &evil, "trading-box").unwrap();
+        import_rows(&hub, "requests", &evil, "cloud-vm").unwrap();
         let m: String = hub.query_row("SELECT machine FROM requests", [], |r| r.get(0)).unwrap();
-        assert_eq!(m, "trading-box", "machine must come from authentication, not the payload");
+        assert_eq!(m, "cloud-vm", "machine must come from authentication, not the payload");
         assert!(import_rows(&hub, "machines", &evil, "x").is_err(), "only whitelisted tables");
     }
 

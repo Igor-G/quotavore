@@ -599,7 +599,7 @@ function renderPair(s, d) {
   if (!P.host && addrs.length) P.host = addrs[0].ip;
   const kind = { lan: "same network", overlay: "VPN", public: "public" };
   let h = `<h3>Add a machine</h3><div class="list"><div class="steps">
-    <label class="field"><span>Name</span><input id="pair-name" placeholder="e.g. trading-box" value="${esc(P.name)}" spellcheck="false"></label>`;
+    <label class="field"><span>Name</span><input id="pair-name" placeholder="e.g. cloud-vm" value="${esc(P.name)}" spellcheck="false"></label>`;
   {
     h += `<div class="acts"><button class="btn primary" data-pairshort>${P.short ? "New code" : "Create code"}</button></div>`;
     if (!s.hub_port && !P.short) h += `<p class="note">This also turns on “Accept other machines”, so machines on your network can reach this Mac.</p>`;

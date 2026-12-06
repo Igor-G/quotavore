@@ -106,6 +106,8 @@ fn call(method: &str, url: &str, bearer: Option<&str>, machine: Option<&str>, bo
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
+        // never followed: a redirect could send keys and batches somewhere else
+        .max_redirects(0)
         .user_agent(concat!("tokenhog/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();

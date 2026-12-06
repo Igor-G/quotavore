@@ -376,8 +376,8 @@ pub fn command() -> Option<String> {
 /// The task a subagent transcript was started with: its first user message's text.
 pub fn first_prompt(jsonl: &Path) -> Option<String> {
     use std::io::BufRead;
-    let f = std::fs::File::open(jsonl).ok()?;
-    for line in std::io::BufReader::new(f).lines().take(20).map_while(Result::ok) {
+    let f = crate::paths::open_no_link(jsonl).ok()?;
+    for line in std::io::BufReader::new(std::io::Read::take(f, 4 << 20)).lines().take(20).map_while(Result::ok) {
         if !line.contains("\"user\"") {
             continue;
         }

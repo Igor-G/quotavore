@@ -254,6 +254,15 @@ fn researcher(conn: &Connection, w: &Window, cheap: &str, min: f64, out: &mut Ve
     Ok(())
 }
 
+/// A skill name that is one plain folder under ~/.claude/skills: letters, digits, `.`, `_`, `-`,
+/// not starting with a dot (so never `.` or `..`). A plugin's `plugin:skill` isn't.
+pub fn valid_skill_name(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn skills(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out: &mut Vec<Finding>) -> anyhow::Result<()> {
     let mut q = conn.prepare("SELECT skill, model, SUM(cost) FROM requests WHERE skill IS NOT NULL AND ts >= ?1 AND ts < ?2 GROUP BY 1, 2")?;
     let rows: Vec<(String, String, f64)> = q.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
@@ -284,7 +293,9 @@ fn skills(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out: 
              WHERE r.skill = ?1 AND r.ts >= ?2 AND r.ts < ?3",
             [&skill, w.from, w.to], |r| r.get(0)).unwrap_or(0.0);
         let path = crate::paths::claude_dir().join("skills").join(&skill).join("SKILL.md");
-        let mine = !skill.contains(':') && path.exists();
+        // the name comes from transcripts (maybe another machine's): only a plain folder name
+        // may point at a file to edit
+        let mine = valid_skill_name(&skill) && path.exists();
         let current = if mine { std::fs::read_to_string(&path).ok() } else { None };
         let edited = current.as_deref().and_then(|c| with_model(c, cheap));
         let ev = vec![
@@ -387,5 +398,15 @@ mod tests {
     fn shell_reads_count_as_reads() {
         let c = vec![("Bash".to_owned(), Some("rg foo".to_owned()), 3), ("Edit".to_owned(), None, 1)];
         assert!((read_share(&c) - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn skill_names_are_plain_folder_names() {
+        for ok in ["deep-research", "my_skill.v2", "a"] {
+            assert!(valid_skill_name(ok), "{ok}");
+        }
+        for bad in ["", "..", "../x", "a/b", ".hidden", "plugin:skill", "a..b", "a b", "a\\b"] {
+            assert!(!valid_skill_name(bad), "{bad}");
+        }
     }
 }

@@ -385,7 +385,44 @@ fn tool_outputs(content: &Option<Value>) -> Vec<ToolOutput> {
 }
 
 /// Classify a raw transcript line without allocating for lines we don't need.
+/// A session ID as Claude Code writes them (a UUID): letters, digits, `-` and `_`, at most 64.
+/// Anything else is refused at the door, because IDs end up in file names, URLs and commands.
+pub fn valid_session_id(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Text from a transcript, a skill or another machine, made safe to print: control characters
+/// (escape sequences that could rewrite the terminal) are dropped; newlines and tabs stay.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect())
+    }
+}
+
+impl Line {
+    /// Its session ID, if it names one: missing is allowed (older rows), malformed isn't.
+    fn session_ok(&self) -> bool {
+        let id = match self {
+            Line::Request(r) => r.session_id.as_str(),
+            Line::Turn(t) => t.session_id.as_str(),
+            Line::ToolResult { session_id, .. } | Line::Meta { session_id, .. } => session_id.as_str(),
+            Line::LimitHit(h) => h.session_id.as_str(),
+            Line::Context(items) => return items.iter().all(|i| i.session_id.is_empty() || valid_session_id(&i.session_id)),
+            Line::Skip => return true,
+        };
+        id.is_empty() || valid_session_id(id)
+    }
+}
+
+/// One transcript line. A line whose session ID isn't a plain ID is skipped.
 pub fn classify(line: &[u8]) -> Line {
+    let l = classify_line(line);
+    if l.session_ok() { l } else { Line::Skip }
+}
+
+fn classify_line(line: &[u8]) -> Line {
     let is_assistant = memmem::find(line, br#""type":"assistant""#).is_some();
     let is_user = !is_assistant && memmem::find(line, br#""type":"user""#).is_some();
     if !is_assistant && !is_user {
@@ -613,5 +650,18 @@ mod tests {
         let Line::Context(items) = classify(l.as_bytes()) else { panic!() };
         assert_eq!((items[0].kind, items[0].chars), ("hook", 5));
         assert!(matches!(classify(br#"{"type":"attachment","sessionId":"s","timestamp":"t","attachment":{"type":"date"}}"#), Line::Skip));
+    }
+
+    #[test]
+    fn refuses_odd_session_ids_and_strips_terminal_escapes() {
+        assert!(valid_session_id("0a1b2c3d-4e5f-6789-abcd-ef0123456789"));
+        assert!(valid_session_id("agent_x-1"));
+        for bad in ["", "../x", "a b", "a;rm -rf", "x'y", "a\u{1b}[2J", &"a".repeat(65), "é"] {
+            assert!(!valid_session_id(bad), "{bad:?}");
+        }
+        let l = r#"{"type":"user","sessionId":"../../etc","turnOrigin":"human","timestamp":"2026-01-01T00:00:00Z","message":{"content":"hi"}}"#;
+        assert!(matches!(classify(l.as_bytes()), Line::Skip));
+        assert_eq!(printable("plain\ttext\nok"), "plain\ttext\nok");
+        assert_eq!(printable("a\u{1b}]52;c;Zm9v\u{7}b\u{9b}2Jc\r"), "a]52;c;Zm9vb2Jc");
     }
 }

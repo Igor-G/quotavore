@@ -44,7 +44,11 @@ pub fn write_atomic(p: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     use std::io::Write;
     let mut target = p.to_path_buf();
     if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-        let ours = [paths::claude_dir(), paths::tokenhog_home()].iter().any(|d| p.starts_with(d));
+        // judged by where the link really sits: `~/.claude/../x` or a linked parent folder
+        // only looks like it's inside
+        let real = |d: &Path| fs::canonicalize(d).ok();
+        let at = p.parent().and_then(real).zip(p.file_name()).map(|(d, n)| d.join(n));
+        let ours = at.is_some_and(|at| [paths::claude_dir(), paths::tokenhog_home()].iter().filter_map(|d| real(d)).any(|d| at.starts_with(d)));
         anyhow::ensure!(ours, "{} is a link to another file; not writing through it", p.display());
         target = fs::canonicalize(p).with_context(|| format!("{} is a link to a missing file", p.display()))?;
     }

@@ -183,6 +183,8 @@ pub fn discover(port: u16, wait: Duration) -> Vec<Found> {
     }
     targets.dedup();
     let mut found: Vec<Found> = Vec::new();
+    // one answer per address: a machine answering from many ports (or claiming many) gets one try
+    let mut heard: std::collections::HashSet<IpAddr> = std::collections::HashSet::new();
     let start = Instant::now();
     let mut sent = 0;
     let mut buf = [0u8; 512];
@@ -199,21 +201,23 @@ pub fn discover(port: u16, wait: Duration) -> Vec<Found> {
             if v.get("service").and_then(Value::as_str) != Some("tokenhog-hub") {
                 continue;
             }
-            let p = v.get("port").and_then(Value::as_u64).unwrap_or(port as u64);
-            let base = format!("http://{}", crate::net::host_port(&from.ip().to_string(), p as u16));
-            if !found.iter().any(|f| f.base == base) {
-                found.push(Found { base, name: v.get("name").and_then(Value::as_str).unwrap_or("").to_owned() });
+            if found.len() >= MAX_FOUND || !heard.insert(from.ip()) {
+                continue;
             }
+            let p = v.get("port").and_then(Value::as_u64).filter(|&p| (1..=65_535).contains(&p)).unwrap_or(port as u64);
+            let base = format!("http://{}", crate::net::host_port(&from.ip().to_string(), p as u16));
+            found.push(Found { base, name: v.get("name").and_then(Value::as_str).unwrap_or("").chars().take(64).collect() });
         }
     }
-    // a hub on this machine also answers on loopback: keep that only if nothing else answered,
-    // and never chase more than a handful (a flood of answers only slows us down)
+    // a hub on this machine also answers on loopback: keep that only if nothing else answered
     if found.len() > 1 {
         found.retain(|f| !f.base.starts_with("http://127.0.0.1:"));
     }
-    found.truncate(8);
     found
 }
+
+/// Answers kept from one search: a flood of answers only slows the joiner down.
+const MAX_FOUND: usize = 16;
 
 pub enum Attempt {
     /// paired: the hub's sealed reply, opened

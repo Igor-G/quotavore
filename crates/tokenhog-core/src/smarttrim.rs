@@ -88,7 +88,8 @@ fn live_start(lines: &[Value]) -> usize {
 }
 
 fn one_line(s: &str, n: usize) -> String {
-    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // no control characters: the picker's words are printed to a terminal
+    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
     if s.chars().count() > n { s.chars().take(n.saturating_sub(1)).collect::<String>() + "…" } else { s }
 }
 

@@ -173,8 +173,20 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   changes with every network, so pinned certs would keep breaking. Instead (magic-wormhole model):
   one-time 128-bit secret in the pasted join line → derived pairing key → sealed hello → hub returns a
   sealed per-machine 256-bit key → every batch sealed with XChaCha20-Poly1305 (random nonce, AAD binds
-  purpose + machine, timestamp rejects stale captures; replays are harmless because imports are upserts).
+  purpose + machine, timestamp rejects stale captures; a batch replayed within that window is
+  refused by its nonce, so it can't use up the machine's daily allowance either).
   Pure Rust, no C, so it cross-compiles everywhere. Only `/v1/health` is unauthenticated.
+- **Join lines have forward secrecy** (from 0.6). A join line can linger (shell history, a chat).
+  The joiner's hello also carries a one-time X25519 key; the hub answers with its own and seals the
+  machine key with a key from both the exchange and the line's secret. A copy of the line found
+  later can't open a recording of the pairing. Older joiners and hubs fall back to the line alone.
+- **The hub's server limits.** Head within 10 s however slowly it trickles in; 32 connections, 4
+  per address (IPv6 by its /64); a direct batch up to 16 MiB (machines keep theirs to 8 MiB);
+  48 MiB of bodies held at once in all; 2 GiB a day per machine, direct and relayed together. A
+  short code allows 3 wrong tries per address, checked at both steps, and 4 open exchanges per
+  address. A machine's authenticated ping carries a nonce the hub echoes. Another machine's
+  meter reading can raise the current window but not replace the window the hub read itself in
+  the last 30 minutes.
 - Store-and-forward without a spool: the agent's SQLite is the buffer; per-table rowid watermarks only
   advance after the hub's sealed ack. Retries never double count (meter has a unique index).
 - Hub import validates column names against its schema and overwrites `machine` with the authenticated
@@ -786,18 +798,29 @@ Object per mailbox). Its plan and API are in that repo's PLAN.md. This replaces 
 relay from the transport list above.
 
 - **Relay first, direct as the fallback, then keep it locally.** A machine with `hub.relay` sends
-  there every 5 minutes while it has something new (each send uses part of the free daily
-  allowance). If the relay is full (507) or unreachable, it sends directly for the next 5
-  minutes, if it can reach the hub. If neither works the data stays in its database.
-- **Watermarks move on the hub's receipt, not the relay's.** `relay_out` remembers where each
-  batch left every table's watermark. The hub imports, then leaves a sealed receipt naming the
-  batches; the machine moves `ship_state` to the newest one it names. A batch the relay dropped
-  after 7 days is sent again. Direct sends still move watermarks on the reply, and send from
-  the confirmed watermarks, so a batch can arrive both ways; imports are upserts, so it counts once.
-- **Freshness by counter.** A relayed batch can be days old, so the 10-minute check doesn't
-  apply. Each carries `batch`, a per-machine counter that's stored before the batch leaves (so it's
-  never reused after a crash). The hub keeps the highest per machine (`machines.relay_batch`),
-  imports only newer ones, and confirms older ones again without importing them.
+  there at most every 30 minutes while it has something new. If the relay is full (507) or
+  unreachable, it sends directly for the next 30 minutes, if it can reach the hub. If neither
+  works the data stays in its database.
+- **Sized for the free plan.** One relay serves every Tokenhog user from Cloudflare's free
+  allowance: 100,000 requests and 100,000 rows written a day, 5 GB stored. Machines send at most
+  every 30 minutes, the hub collects at most every 30 minutes (batches that arrive meanwhile are
+  collected together), and a batch costs the relay three rows written (stored, deleted, the
+  machine's receipt replaced). A user whose machines are busy 8 hours a day costs about 50 of
+  each, so a relay holds 1,000+ users. Boxes are capped (1,500 at 3 MiB each) to stay under 5 GB.
+- **Watermarks move to the hub's marks, never past them.** Each batch says, per table, where it
+  starts and ends (`from`, `to`). The hub keeps, per machine, how far it has everything
+  (`machines.ship_marks`); it imports a batch only if it starts within that, then moves the marks
+  on. Its receipt (one per machine, replaced in place) carries the marks and the batch numbers it
+  dealt with; the machine moves `ship_state` to the marks. If the hub dealt with a batch the marks
+  don't cover, the hub refused it because one before it never arrived (the relay drops what
+  waited 7 days): the machine drops everything waiting and sends again from the marks. Nothing is
+  skipped. Imports are upserts, so a batch that overlaps what the hub has counts once. A machine
+  paired from 0.6 starts with empty marks, so even its first batch can't be skipped; one paired
+  earlier takes its first batch with marks as the start. Direct sends carry the same marks and
+  move them when they follow on; their watermarks still move on the reply.
+- **Batch numbers.** Each batch also carries `batch`, a per-machine counter stored before the
+  batch leaves (never reused after a crash). The hub keeps the highest (`machines.relay_batch`).
+  For machines from before 0.6, whose batches carry no marks, it imports only newer numbers.
 - **Compressed.** Relayed batches are zstd-compressed before sealing (the caps count bytes).
   Readers tell the two kinds apart by the first byte of the plaintext. Direct sends stay plain
   JSON, so older hubs keep working.
@@ -806,9 +829,13 @@ relay from the transport list above.
   its hash. The hub registers every paired machine's send key in its box (`machines.relay_box`).
 - **The hub holds a WebSocket** while it's awake. The relay sends `{"n"}` when something arrives
   and doesn't bill a hibernating socket. A ping every 50 s keeps proxies from closing it; the relay
-  answers without waking. Without the socket the hub checks every 15 minutes.
+  answers without waking. Without the socket the hub checks every 15 minutes; with it, every
+  6 hours in case a notice was missed. It reads at most 8 pages per collection and messages of at
+  most 64 KiB.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `tokenhog relay enable` reaches existing machines without re-pairing, and `disable` stops them.
+- **Only at relay.tokenhog.dev.** The Worker has no workers.dev or preview address, so every
+  request passes the zone's rate-limiting rule. Clients never follow redirects.
 - **Pairing across the internet with nameplates** (as in magic-wormhole). The relay hands the hub a
   small number; the code becomes `42-K7QM-4TZP`. The two machines run the same SPAKE2 exchange as
   on a network, with the relay passing the messages: only the number reaches it. A nameplate

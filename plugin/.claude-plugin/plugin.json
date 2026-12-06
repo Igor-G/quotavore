@@ -1,6 +1,6 @@
 {
   "name": "tokenhog",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Install Tokenhog, the local tracker of Claude subscription and Claude Code spend, and pair this machine with your main one using a short code.",
   "author": {
     "name": "Igor-G",

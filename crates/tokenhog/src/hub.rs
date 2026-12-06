@@ -14,8 +14,9 @@
 //! a read, bodies have a deadline, and only pairing gets a small body limit.
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::httpd::{self, Head};
@@ -23,18 +24,87 @@ use tokenhog_core::rusqlite::{params, Connection, OptionalExtension};
 use tokenhog_core::wire::{self, aad, hex, key_from_hex, open_json, seal_json};
 use tokenhog_core::{db, meter, net, paths};
 
-const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// A direct batch (machines keep theirs to half of this).
+const MAX_BODY: u64 = 16 * 1024 * 1024;
 const MAX_PAIR_BODY: u64 = 64 * 1024;
 /// What one machine may send in a day. A month of heavy history is well under it; it stops one
 /// machine (or its stolen key) from filling the main machine's disk.
 const DAILY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Short-code key exchanges between their two steps: session -> (key, pairing id, started).
-type Pending = HashMap<String, ([u8; 32], String, Instant)>;
+/// Short-code key exchanges between their two steps: session -> (key, pairing id, started, source).
+type Pending = HashMap<String, ([u8; 32], String, Instant, String)>;
 /// Wrong short-code guesses per (pairing id, address): a stranger spends only their own tries.
 type Guesses = HashMap<(String, String), u32>;
 const PENDING_MAX: usize = 32;
+/// key exchanges one address may have between their steps
+const PENDING_PER_SOURCE: usize = 4;
 const PENDING_TTL: Duration = Duration::from_secs(60);
+
+/// Bytes each machine sent today, directly or through the relay: machine id -> (UTC day, bytes).
+static SENT: Mutex<Option<HashMap<String, (i64, u64)>>> = Mutex::new(None);
+
+/// Would `n` more bytes take this machine past its daily allowance?
+pub(crate) fn over_daily(mid: &str, n: u64) -> bool {
+    let sent = SENT.lock().unwrap_or_else(|p| p.into_inner());
+    sent.as_ref().and_then(|m| m.get(mid)).is_some_and(|&(day, used)| day == now() / 86_400 && used + n > DAILY_BYTES)
+}
+
+/// Counts `n` bytes a machine sent (only batches that opened with its key are counted).
+pub(crate) fn count_sent(mid: &str, n: u64) {
+    let mut sent = SENT.lock().unwrap_or_else(|p| p.into_inner());
+    let day = now() / 86_400;
+    let m = sent.get_or_insert_with(HashMap::new);
+    m.retain(|_, (d, _)| *d == day);
+    let e = m.entry(mid.to_owned()).or_insert((day, 0));
+    e.1 += n;
+}
+
+// ---- how far the hub has everything from a machine ----
+//
+// A batch says, per table, which watermark it starts after (`from`) and which it reaches (`to`).
+// The hub keeps, per machine, how far it has everything (`machines.ship_marks`). A batch that
+// starts within that is imported and moves it on; one that starts beyond it means something
+// before it never arrived (a batch the relay dropped after a week): it is refused, and the
+// machine, seeing the hub's marks in its receipt, sends again from there. Imports are upserts,
+// so a batch that overlaps what the hub has does no harm.
+
+/// A batch's (from, to) marks, or None for a machine from before 0.6.
+pub(crate) fn span(batch: &Value) -> Option<(Map<String, Value>, Map<String, Value>)> {
+    let clean = |k: &str| -> Option<Map<String, Value>> {
+        let m = batch.get(k)?.as_object()?;
+        Some(m.iter().filter(|(t, v)| db::SHIP_TABLES.contains(&t.as_str()) && v.as_i64().is_some_and(|v| v >= 0))
+              .map(|(t, v)| (t.clone(), v.clone())).collect())
+    };
+    Some((clean("from")?, clean("to")?))
+}
+
+fn mark(m: &Map<String, Value>, t: &str) -> i64 {
+    m.get(t).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// The machine's marks, or None before its first batch with marks.
+pub(crate) fn stored_marks(conn: &Connection, mid: &str) -> Result<Option<Map<String, Value>>> {
+    let raw: Option<String> = conn.query_row("SELECT ship_marks FROM machines WHERE machine_id = ?1", [mid], |r| r.get(0)).optional()?.flatten();
+    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+}
+
+/// Does a batch starting at `from` follow on from what the hub has? Always, before the first.
+pub(crate) fn follows(stored: Option<&Map<String, Value>>, from: &Map<String, Value>) -> bool {
+    stored.is_none_or(|s| from.iter().all(|(t, v)| v.as_i64().unwrap_or(0) <= mark(s, t)))
+}
+
+/// Moves the machine's marks on to `to` (never back). Returns the new marks.
+pub(crate) fn advance(conn: &Connection, mid: &str, stored: Option<Map<String, Value>>, to: &Map<String, Value>) -> Result<Map<String, Value>> {
+    let mut m = stored.unwrap_or_default();
+    for (t, v) in to {
+        let v = v.as_i64().unwrap_or(0);
+        if v > mark(&m, t) {
+            m.insert(t.clone(), json!(v));
+        }
+    }
+    conn.execute("UPDATE machines SET ship_marks = ?1 WHERE machine_id = ?2", params![Value::Object(m.clone()).to_string(), mid])?;
+    Ok(m)
+}
 
 /// Is this caller allowed to send a body at all? (Cheap indexed lookups.)
 fn admitted(conn: &Connection, req: &Head, pending: &Pending) -> bool {
@@ -109,8 +179,22 @@ fn handle_pair(conn: &Connection, req: &Head, body: &[u8], local: &str) -> (u16,
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(hello) = open_json(&key, &aad("pair", &id), body, now()) else { return (403, b"bad pairing message".to_vec()) };
 
+    // a joiner from 0.6 offers a one-time key: the machine key then goes sealed with it too, so
+    // a copy of the join line found later can't open a recording of this
+    let offer = hello.get("epk").and_then(Value::as_str).map(str::to_owned);
     match register(conn, req.remote.map(|a| a.ip().to_string()), &hello, name, &id, local) {
-        Ok(v) => (200, seal_json(&key, &aad("pair-ok", &id), &v, now())),
+        Ok(mut v) => {
+            if let Some(offer) = offer {
+                let mkey = v.get("key").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let Some((hub_epk, wrapped)) = wire::fs_wrap(&key, &id, &offer, mkey.as_bytes()) else {
+                    return (400, b"bad one-time key".to_vec());
+                };
+                v["key"] = Value::Null;
+                v["hub_epk"] = json!(hub_epk);
+                v["key_sealed"] = json!(wrapped);
+            }
+            (200, seal_json(&key, &aad("pair-ok", &id), &v, now()))
+        }
         Err(e) => (500, format!("{e}").into_bytes()),
     }
 }
@@ -125,12 +209,13 @@ fn handle_pake(conn: &Connection, req: &Head, body: &[u8], pending: &mut Pending
         .and_then(|v| v.get("msg").and_then(Value::as_str).and_then(wire::unhex));
     let Some(msg) = msg else { return (400, b"bad request".to_vec()) };
     let Some((ours, key)) = tokenhog_core::code::hub_exchange(&code, &msg) else { return (400, b"bad key message".to_vec()) };
-    pending.retain(|_, (_, _, at)| at.elapsed() < PENDING_TTL);
-    if pending.len() >= PENDING_MAX {
+    pending.retain(|_, (_, _, at, _)| at.elapsed() < PENDING_TTL);
+    let src = source(req);
+    if pending.len() >= PENDING_MAX || pending.values().filter(|p| p.3 == src).count() >= PENDING_PER_SOURCE {
         return (429, b"busy, try again".to_vec());
     }
     let session = hex(&wire::random_bytes::<12>());
-    pending.insert(session.clone(), (key, pairing_id, Instant::now()));
+    pending.insert(session.clone(), (key, pairing_id, Instant::now(), src));
     (200, json!({ "session": session, "msg": hex(&ours) }).to_string().into_bytes())
 }
 
@@ -138,7 +223,11 @@ fn handle_pake(conn: &Connection, req: &Head, body: &[u8], pending: &mut Pending
 /// joiner had another code: that counts as a wrong guess.
 fn handle_pake_pair(conn: &Connection, req: &Head, body: &[u8], local: &str, pending: &mut Pending, guesses: &mut Guesses) -> (u16, Vec<u8>) {
     let Some(session) = header(req, "X-Tokenhog-Pake") else { return (400, vec![]) };
-    let Some((key, pairing_id, _)) = pending.remove(&session) else { return (403, b"unknown session".to_vec()) };
+    let Some((key, pairing_id, _, _)) = pending.remove(&session) else { return (403, b"unknown session".to_vec()) };
+    // checked again here: an address may have opened several exchanges before its first wrong guess
+    if guesses.get(&(pairing_id.clone(), source(req))).is_some_and(|&n| n >= tokenhog_core::code::MAX_FAILURES_PER_SOURCE) {
+        return (429, b"too many wrong tries from this machine: create a new code on the main machine".to_vec());
+    }
     let Some(hello) = open_json(&key, &aad("pair", &session), body, now()) else {
         tokenhog_core::code::failed(conn, &pairing_id, now());
         if guesses.len() > 1024 {
@@ -167,8 +256,10 @@ pub(crate) fn register(conn: &Connection, ip: Option<String>, hello: &Value, nam
         let machine_id = hex(&wire::random_bytes::<8>());
         let mkey: [u8; 32] = wire::random_bytes();
         conn.execute(
-            "INSERT INTO machines(machine_id, name, key_hex, os, version, paired_at, last_seen, last_ip)
-             VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
+            // marks start empty: its first batch must start at the beginning (a machine paired
+            // before 0.6 has none, and its first batch with marks is taken as the start)
+            "INSERT INTO machines(machine_id, name, key_hex, os, version, paired_at, last_seen, last_ip, ship_marks)
+             VALUES (?1,?2,?3,?4,?5,?6,?6,?7,'{}')",
             params![machine_id, name, hex(&mkey),
                     hello.get("os").and_then(Value::as_str).map(short), hello.get("version").and_then(Value::as_str).map(short),
                     now(), ip],
@@ -195,12 +286,26 @@ fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(batch) = open_json(&key, &aad("ingest", &mid), body, now()) else { return (403, b"bad or stale message".to_vec()) };
     let ip = req.remote.map(|a| a.ip().to_string());
-    match import_batch(conn, &mid, &name, &batch, ip) {
+    let imported = import_batch(conn, &mid, &name, &batch, ip).and_then(|n| {
+        // a direct batch is confirmed on the spot, so it's imported whatever it starts at; the
+        // marks move only if it follows on (if not, the next relayed batch is refused and the
+        // machine sends the gap again)
+        let mut marks = None;
+        if let Some((from, to)) = span(&batch) {
+            let stored = stored_marks(conn, &mid)?;
+            marks = Some(if follows(stored.as_ref(), &from) { advance(conn, &mid, stored, &to)? } else { stored.unwrap_or_default() });
+        }
+        Ok((n, marks))
+    });
+    match imported {
         // the hub's current addresses: machines follow a changed LAN address with these
-        Ok(n) => {
+        Ok((n, marks)) => {
             let mut v = json!({ "ok": true, "imported": n });
             if let Some(nonce) = batch.get("nonce").and_then(Value::as_str).filter(|n| n.len() <= 64) {
                 v["nonce"] = json!(nonce);
+            }
+            if let Some(m) = marks {
+                v["marks"] = Value::Object(m);
             }
             (200, seal_json(&key, &aad("ingest-ok", &mid), &ack(v), now()))
         }
@@ -261,7 +366,7 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
                     week_reset: within("week_reset", 7 * 86_400),
                     ..Default::default()
                 };
-                meter::Current::update_file(&paths::current_meter(), &s, now());
+                meter::Current::update_file_remote(&paths::current_meter(), &s, now());
             }
         }
         Ok(n)
@@ -278,10 +383,15 @@ fn handle_ping(conn: &Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8>) {
         .unwrap_or(None)
         .and_then(|k| key_from_hex(&k));
     let Some(key) = key else { return (403, b"unknown machine (re-pair it)".to_vec()) };
-    if open_json(&key, &aad("ping", &mid), body, now()).is_none() {
+    let Some(ping) = open_json(&key, &aad("ping", &mid), body, now()) else {
         return (403, b"bad or stale message".to_vec());
+    };
+    // echo the asker's nonce, so an earlier answer can't be passed off as this one
+    let mut pong = json!({ "ok": true });
+    if let Some(n) = ping.get("nonce").and_then(Value::as_str).filter(|n| n.len() <= 64) {
+        pong["nonce"] = json!(n);
     }
-    (200, seal_json(&key, &aad("pong", &mid), &json!({ "ok": true }), now()))
+    (200, seal_json(&key, &aad("pong", &mid), &pong, now()))
 }
 
 /// A running hub server; `stop` closes its socket so it can listen somewhere else.
@@ -307,9 +417,13 @@ struct Hub {
     local_name: String,
     pending: Pending,
     guesses: Guesses,
-    /// machine id -> (UTC day, bytes it sent that day)
-    sent: HashMap<String, (i64, u64)>,
+    /// batches received in the last minutes, by their random nonce: a copy someone replays
+    /// within the freshness window is neither imported again nor counted against the machine
+    seen: HashMap<Vec<u8>, Instant>,
 }
+
+/// How long a batch's nonce is remembered: longer than a sealed message stays fresh.
+const SEEN_TTL: Duration = Duration::from_secs(2 * wire::MAX_SKEW_S as u64 + 60);
 
 impl httpd::Handler for Hub {
     fn admit(&mut self, req: &Head) -> Result<u64, (u16, Vec<u8>)> {
@@ -322,11 +436,8 @@ impl httpd::Handler for Hub {
                 }
                 // only batches that opened with the machine's key count (see `handle`): its id
                 // alone, which anyone on the network can see, can't use up its allowance
-                if p == "/v1/ingest" {
-                    let mid = header(req, "X-Tokenhog-Machine").unwrap_or_default();
-                    if self.sent.get(&mid).is_some_and(|&(day, n)| day == now() / 86_400 && n + req.length() > DAILY_BYTES) {
-                        return Err((429, b"this machine sent its daily limit; the rest waits until tomorrow".to_vec()));
-                    }
+                if p == "/v1/ingest" && over_daily(&header(req, "X-Tokenhog-Machine").unwrap_or_default(), req.length()) {
+                    return Err((429, b"this machine sent its daily limit; the rest waits until tomorrow".to_vec()));
                 }
                 Ok(if p == "/v1/pair" || p == "/v1/pake" { MAX_PAIR_BODY } else { MAX_BODY })
             }
@@ -343,14 +454,17 @@ impl httpd::Handler for Hub {
             ("POST", "/v1/pair") if header(req, "X-Tokenhog-Pake").is_some() => handle_pake_pair(conn, req, body, local_name, pending, guesses),
             ("POST", "/v1/pair") => handle_pair(conn, req, body, local_name),
             ("POST", "/v1/ingest") => {
+                let nonce = body.get(..24).map(<[u8]>::to_vec).unwrap_or_default();
+                self.seen.retain(|_, at| at.elapsed() < SEEN_TTL);
+                if self.seen.contains_key(&nonce) {
+                    return (409, b"this batch was already received".to_vec());
+                }
                 let out = handle_ingest(conn, req, body);
                 if out.0 == 200 {
-                    let day = now() / 86_400;
-                    let e = self.sent.entry(header(req, "X-Tokenhog-Machine").unwrap_or_default()).or_insert((day, 0));
-                    if e.0 != day {
-                        *e = (day, 0);
+                    count_sent(&header(req, "X-Tokenhog-Machine").unwrap_or_default(), body.len() as u64);
+                    if self.seen.len() < 100_000 {
+                        self.seen.insert(nonce, Instant::now());
                     }
-                    e.1 += body.len() as u64;
                 }
                 out
             }
@@ -377,7 +491,7 @@ pub fn spawn(bind: &str, port: u16, local_name: String) -> Result<Running> {
             None
         }
     };
-    let server = match httpd::Server::start(bind, port, Hub { conn, local_name, pending: HashMap::new(), guesses: HashMap::new(), sent: HashMap::new() }) {
+    let server = match httpd::Server::start(bind, port, Hub { conn, local_name, pending: HashMap::new(), guesses: HashMap::new(), seen: HashMap::new() }) {
         Ok(s) => s,
         Err(e) => {
             if let Some((stop, t)) = finder {

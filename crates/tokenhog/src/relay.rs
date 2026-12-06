@@ -2,9 +2,11 @@
 //!
 //! One thread:
 //! - holds the relay's WebSocket open; the relay says when something arrives, and the socket
-//!   costs nothing while it waits. Without the socket it checks every 15 minutes;
-//! - collects waiting batches, imports them like direct ones, and leaves each machine a sealed
-//!   receipt naming the batches it imported (the machine moves its watermarks only then);
+//!   costs nothing while it waits. Without the socket it checks every 15 minutes, with it every
+//!   6 hours in case a notice was missed;
+//! - collects waiting batches at most every 30 minutes (each call uses part of the relay's shared
+//!   daily allowance), imports them like direct ones, and leaves each machine one sealed receipt
+//!   saying how far the hub has everything from it (the machine moves its watermarks only then);
 //! - registers each paired machine's send key in the box (a hash of it, derived from the
 //!   machine's own key);
 //! - answers pairing codes with a nameplate (`42-K7QM-4TZP`), the same SPAKE2 exchange as on
@@ -23,7 +25,18 @@ use tokenhog_core::rusqlite::{params, Connection, OptionalExtension};
 use tokenhog_core::wire::{aad, hex, key_from_hex, open_json, open_json_relayed, seal_json, unhex};
 use tokenhog_core::{code, db, paths};
 
+/// Checking on a timer: without the WebSocket, and with it (in case a notice was missed).
 const POLL: Duration = Duration::from_secs(15 * 60);
+const POLL_LIVE: Duration = Duration::from_secs(6 * 3600);
+/// Collecting at most this often: batches that arrive meanwhile are collected together.
+/// `TOKENHOG_RELAY_GATHER_S` changes it for tests.
+fn gather() -> Duration {
+    Duration::from_secs(std::env::var("TOKENHOG_RELAY_GATHER_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30 * 60))
+}
+/// Pages one collection reads at most: the relay isn't trusted to stop.
+const MAX_PAGES: usize = 8;
+/// The relay's notices are a few bytes; nothing bigger is read.
+const WS_MAX: usize = 64 * 1024;
 const PING: Duration = Duration::from_secs(50);
 const TICK: Duration = Duration::from_secs(2);
 
@@ -58,6 +71,7 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     let mut ws: Option<Socket> = None;
     let (mut next_ws, mut ws_wait) = (Instant::now(), Duration::from_secs(30));
     let mut next_collect = Instant::now();
+    let mut last_collect: Option<Instant> = None;
     let mut next_register = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_err: Option<String> = None;
@@ -79,7 +93,7 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
             }
         }
         if let Some(inv) = invite.as_ref().filter(|_| invite_set && Instant::now() >= next_answer) {
-            next_answer = Instant::now() + POLL;
+            next_answer = Instant::now() + if ws.is_some() { POLL_LIVE } else { POLL };
             if let Some(i) = &shared {
                 tokenhog_core::connect::tidy_zip(i);
             }
@@ -134,7 +148,9 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
             Some(s) => match s.next() {
                 Ok(Some((n, e))) => {
                     if n > 0 {
-                        next_collect = Instant::now();
+                        // soon, but not more often than every half hour
+                        let due = last_collect.map_or(Instant::now(), |t| (t + gather()).max(Instant::now()));
+                        next_collect = next_collect.min(due);
                     }
                     if e > 0 {
                         next_answer = Instant::now();
@@ -158,9 +174,13 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
             None => std::thread::sleep(TICK),
         }
         if Instant::now() >= next_collect {
-            next_collect = Instant::now() + POLL;
+            next_collect = Instant::now() + if ws.is_some() { POLL_LIVE } else { POLL };
+            last_collect = Some(Instant::now());
             match collect(&mut conn, &owner) {
-                Ok(n) => {
+                Ok((n, more)) => {
+                    if more {
+                        next_collect = Instant::now() + Duration::from_secs(60);
+                    }
                     collected = Some(now());
                     report(ws.is_some(), None, collected);
                     if n > 0 {
@@ -194,16 +214,23 @@ fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
     Ok(())
 }
 
-/// Collect everything waiting, import it, confirm it. Returns rows imported.
-pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
+/// Collect what's waiting (up to MAX_PAGES pages), import it, confirm it. Returns rows imported,
+/// and whether more is waiting.
+///
+/// A batch with marks (from 0.6) is imported only if it follows on from what the hub has from
+/// its machine (see `hub::follows`); one that doesn't is dropped from the relay unimported, and
+/// the machine's receipt tells it where to send from again. A batch from an older machine is
+/// imported if its number is new. Each machine's receipt says how far the hub has everything
+/// (`marks`) and which batches this collection dealt with (`batches`, what 0.5 machines read).
+pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
     let (mut total, mut after) = (0, 0);
-    loop {
+    for _ in 0..MAX_PAGES {
         let (items, more) = owner.fetch(after)?;
         // the relay isn't trusted to count: anything at or before what was asked for is ignored,
         // so a relay that repeats itself can't keep this loop busy
         let items: Vec<_> = items.into_iter().filter(|(seq, _, _)| *seq > after).collect();
         if items.is_empty() {
-            return Ok(total);
+            return Ok((total, false));
         }
         // machine -> (its key, the batches it gets a receipt for)
         let mut got: BTreeMap<String, ([u8; 32], Vec<i64>)> = BTreeMap::new();
@@ -224,8 +251,25 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
                 continue;
             };
             let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
-            // a batch that isn't newer was imported before (sent twice): just confirm it again
-            if batch > last {
+            let size = data.len() as u64;
+            drop(data);
+            let take = match crate::hub::span(&body) {
+                Some((from, to)) => {
+                    let stored = crate::hub::stored_marks(conn, &mid)?;
+                    if !crate::hub::follows(stored.as_ref(), &from) {
+                        eprintln!("tokenhog relay: a batch from {name} comes after one that never arrived; asking for it again");
+                        None
+                    } else if crate::hub::over_daily(&mid, size) {
+                        eprintln!("tokenhog relay: {name} sent its daily limit; the rest waits until tomorrow");
+                        None
+                    } else {
+                        Some(Some((stored, to)))
+                    }
+                }
+                // a batch that isn't newer was imported before (sent twice): just confirm it again
+                None => (batch > last && !crate::hub::over_daily(&mid, size)).then_some(None),
+            };
+            if let Some(marks) = take {
                 match crate::hub::import_batch(conn, &mid, &name, &body, None) {
                     Ok(n) => total += n,
                     Err(e) => {
@@ -233,15 +277,25 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
                         break;
                     }
                 }
+                crate::hub::count_sent(&mid, size);
+                if let Some((stored, to)) = marks {
+                    crate::hub::advance(conn, &mid, stored, &to)?;
+                }
+            }
+            if batch > last {
                 conn.execute("UPDATE machines SET relay_batch = ?1 WHERE machine_id = ?2", params![batch, mid])?;
             }
             got.entry(mid).or_insert((key, Vec::new())).1.push(batch);
             upto = seq;
         }
-        let receipts: Vec<(String, Vec<u8>)> = got.into_iter().map(|(mid, (key, batches))| {
-            let r = seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(json!({ "ok": true, "batches": batches })), now());
-            (mid, r)
-        }).collect();
+        let mut receipts: Vec<(String, Vec<u8>)> = Vec::new();
+        for (mid, (key, batches)) in got {
+            let mut v = json!({ "ok": true, "batches": batches });
+            if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
+                v["marks"] = Value::Object(m);
+            }
+            receipts.push((mid.clone(), seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(v), now())));
+        }
         if upto > after {
             owner.done(upto, &receipts)?;
         }
@@ -249,10 +303,11 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<usize> {
             return Err(e);
         }
         if !more || upto <= after {
-            return Ok(total);
+            return Ok((total, false));
         }
         after = upto;
     }
+    Ok((total, true))
 }
 
 /// The hub's half of pairing through a nameplate. Polls until the exchange ends, or the code is
@@ -418,7 +473,8 @@ impl Socket {
         };
         let mut req = url.as_str().into_client_request()?;
         req.headers_mut().insert("Authorization", auth.parse()?);
-        let (ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(WS_MAX)).max_frame_size(Some(WS_MAX));
+        let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(limits)).map_err(|e| anyhow::anyhow!("{e}"))?;
         ws.get_ref().tcp().set_read_timeout(Some(TICK))?;
         Ok(Self(ws))
     }

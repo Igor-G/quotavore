@@ -57,9 +57,27 @@ pub fn windows(conn: &Connection, now_s: i64) -> Vec<Window> {
         );
         // a window can't reset further ahead than its own length (older rows may predate the
         // import checks)
-        let Ok((resets_at, pct, min_pct, samples)) = conn.query_row(&sql, [now_s, now_s + len_s + 300], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?))
-        }) else {
+        let row = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?));
+        // this machine's own recent reading says which window it is: another machine's readings
+        // can add to that window, but not replace it with one of their own
+        let local: Option<i64> = conn
+            .query_row(
+                &format!("SELECT {reset_col} FROM meter WHERE machine = ?1 AND {pct_col} IS NOT NULL AND {reset_col} > ?2
+                          AND {reset_col} <= ?3 AND ts_ms >= ?4 ORDER BY ts_ms DESC LIMIT 1"),
+                rusqlite::params![crate::config::machine_name(), now_s, now_s + len_s + 300, (now_s - crate::meter::LOCAL_FRESH_S) * 1000],
+                |r| r.get(0),
+            )
+            .ok();
+        let found = match local {
+            Some(reset) => conn.query_row(
+                &format!("SELECT {reset_col}, MAX({pct_col}), MIN({pct_col}), COUNT(*) FROM meter
+                          WHERE {pct_col} IS NOT NULL AND {reset_col} = ?1 GROUP BY {reset_col}"),
+                [reset],
+                row,
+            ),
+            None => conn.query_row(&sql, [now_s, now_s + len_s + 300], row),
+        };
+        let Ok((resets_at, pct, min_pct, samples)) = found else {
             continue;
         };
         let tracked_usd = conn

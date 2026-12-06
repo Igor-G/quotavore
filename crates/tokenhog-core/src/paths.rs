@@ -46,9 +46,13 @@ fn subdirs(d: &std::path::Path) -> Vec<PathBuf> {
 
 fn roots_from(main: &std::path::Path, home: &std::path::Path, containers: &std::path::Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![main.to_path_buf()];
-    // ClaudeBox: ~/.claudebox/projects/<project>/<slot>/.claude/projects
+    // ClaudeBox: ~/.claudebox/projects/<project>/<slot>/.claude/projects. The container can
+    // write in the slot, so `.claude` there must be a real folder, not a link to somewhere else.
+    let real_dir = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     for project in subdirs(&home.join(".claudebox").join("projects")) {
-        out.extend(subdirs(&project).into_iter().map(|slot| slot.join(".claude").join("projects")));
+        out.extend(subdirs(&project).into_iter().map(|slot| slot.join(".claude"))
+            .filter(|c| real_dir(c) && real_dir(&c.join("projects")))
+            .map(|c| c.join("projects")));
     }
     out.extend(subdirs(containers));
     // a configured Claude config dir, or its projects folder directly
@@ -181,10 +185,43 @@ pub fn downloads_dir() -> Option<PathBuf> {
     dirs::download_dir().filter(|d| d.is_dir())
 }
 
+/// Opens a regular file, never through a link: a container sharing its transcripts could swap
+/// one for a link to any file between a check and the open, so the file actually opened is
+/// compared with what the path held before.
+pub fn open_no_link(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let refuse = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    let before = std::fs::symlink_metadata(path)?;
+    if !before.file_type().is_file() {
+        return Err(refuse());
+    }
+    let f = std::fs::File::open(path)?;
+    let after = f.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    };
+    #[cfg(not(unix))]
+    let same = true;
+    if !after.is_file() || !same {
+        return Err(refuse());
+    }
+    Ok(f)
+}
+
 /// A path as one word in a hook command (Claude Code runs hooks with a POSIX shell, Git Bash on
 /// Windows): left bare when it's plainly safe, else single-quoted with any quote in it escaped,
 /// so a folder named `it's $HOME` can't break or change the command.
 pub fn shell_arg(s: &str) -> String {
+    // Windows: no `\\?\` prefix (Git Bash doesn't understand it) and forward slashes, which
+    // both Windows and the shell read as separators (a backslash is an escape to the shell)
+    let fixed;
+    let s = if cfg!(windows) {
+        fixed = s.strip_prefix(r"\\?\UNC\").map(|r| format!("//{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(s).to_owned()).replace('\\', "/");
+        fixed.as_str()
+    } else {
+        s
+    };
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/\\._-+:@%,=".contains(c)) {
         s.to_owned()
     } else {
@@ -199,5 +236,26 @@ mod shell_arg_tests {
         assert_eq!(super::shell_arg("/usr/local/bin/tokenhog"), "/usr/local/bin/tokenhog");
         assert_eq!(super::shell_arg("/Users/a b/tokenhog"), "'/Users/a b/tokenhog'");
         assert_eq!(super::shell_arg("/x/it's $(id)/t"), "'/x/it'\\''s $(id)/t'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_lose_the_long_prefix_and_backslashes() {
+        assert_eq!(super::shell_arg(r"\\?\C:\Users\a\tokenhog.exe"), "C:/Users/a/tokenhog.exe");
+        assert_eq!(super::shell_arg(r"C:\Program Files\t.exe"), "'C:/Program Files/t.exe'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_files_but_not_links() {
+        let d = std::env::temp_dir().join(format!("th-nolink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.jsonl"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("a.jsonl"), d.join("b.jsonl")).unwrap();
+        assert!(super::open_no_link(&d.join("a.jsonl")).is_ok());
+        assert!(super::open_no_link(&d.join("b.jsonl")).is_err());
+        assert!(super::open_no_link(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

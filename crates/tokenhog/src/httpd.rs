@@ -3,7 +3,10 @@
 //!
 //! - Every connection has a deadline: the request head within 10 s, the whole body within 30 s.
 //!   A client that stalls is dropped; it never holds anything up.
-//! - At most 32 connections at once, and 4 from one address; more are closed straight away.
+//! - At most 32 connections at once, and 4 from one address (an IPv6 address counts by its /64);
+//!   more are closed straight away.
+//! - At most 48 MiB of bodies are held at once, whoever sends them: past that, a request waits
+//!   its turn by being refused (503) before its body is read.
 //! - The head is checked first (see `Handler::admit`): an unknown route, a stranger or a body
 //!   over the limit is answered without reading the body.
 //! - Requests are handled one at a time on one thread (it owns the database connection); that
@@ -15,16 +18,59 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_CONNS: usize = 32;
 const MAX_PER_IP: usize = 4;
-const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+const HEAD_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_INFLIGHT: u64 = 48 * 1024 * 1024;
+
+/// Body bytes being read or handled right now, over all connections.
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `n` bytes of the in-flight allowance until dropped; None if there isn't room.
+struct Reserved(u64);
+
+impl Reserved {
+    fn take(n: u64) -> Option<Self> {
+        let mut cur = INFLIGHT.load(Ordering::SeqCst);
+        loop {
+            if cur + n > MAX_INFLIGHT {
+                return None;
+            }
+            match INFLIGHT.compare_exchange(cur, cur + n, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Reserved(n)),
+                Err(now) => cur = now,
+            }
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Who a connection counts against: its address, or for IPv6 its /64 (one home or server gets a
+/// whole /64, so single addresses would cost a stranger nothing).
+fn bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
 
 /// A request's line and headers, before its body is read.
 pub struct Head {
@@ -102,32 +148,32 @@ impl Server {
                     }
                 };
                 // over the limits: close it before reading anything
+                let who = bucket(addr.ip());
                 {
                     let mut o = open.lock().unwrap_or_else(|p| p.into_inner());
                     let total: usize = o.values().sum();
-                    let mine = o.entry(addr.ip()).or_insert(0);
-                    if total >= MAX_CONNS || *mine >= MAX_PER_IP {
+                    if total >= MAX_CONNS || o.get(&who).copied().unwrap_or(0) >= MAX_PER_IP {
                         continue;
                     }
-                    *mine += 1;
+                    *o.entry(who).or_insert(0) += 1;
                 }
+                let give_back = move |slots: &Mutex<HashMap<IpAddr, usize>>| {
+                    let mut o = slots.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(n) = o.get_mut(&who) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            o.remove(&who);
+                        }
+                    }
+                };
                 let (tx, slots) = (tx.clone(), open.clone());
                 let spawned = std::thread::Builder::new().name("tokenhog-hub-conn".into()).spawn(move || {
                     let _ = serve(sock, addr, &tx);
-                    let mut o = slots.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(n) = o.get_mut(&addr.ip()) {
-                        *n -= 1;
-                        if *n == 0 {
-                            o.remove(&addr.ip());
-                        }
-                    }
+                    give_back(&slots);
                 });
                 if spawned.is_err() {
                     // no thread to be had: give the slot back and drop the connection
-                    let mut o = open.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(n) = o.get_mut(&addr.ip()) {
-                        *n = n.saturating_sub(1);
-                    }
+                    give_back(&open);
                 }
             }
         })?;
@@ -169,6 +215,8 @@ fn serve(sock: TcpStream, addr: SocketAddr, jobs: &mpsc::Sender<Job>) -> std::io
     if head.length > limit {
         return respond(&mut out, 413, b"too large");
     }
+    // room for it among the bodies held right now, or try again later
+    let Some(_held) = Reserved::take(head.length) else { return respond(&mut out, 503, b"busy; try again shortly") };
     if head.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
         out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
@@ -205,25 +253,28 @@ fn read_head(r: &mut BufReader<TcpStream>, addr: SocketAddr, started: Instant) -
     let mut lines: Vec<String> = Vec::new();
     let mut size = 0;
     loop {
-        let left = (started + HEAD_DEADLINE).saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(408);
-        }
-        r.get_ref().set_read_timeout(Some(left)).map_err(|_| 400u16)?;
+        // one line, read piece by piece: the deadline is checked before every read, and each read
+        // waits only for what's left of it, so trickling a byte at a time doesn't stretch it
         let mut line = Vec::new();
-        // never more than what's left of the head's allowance
-        let n = r.by_ref().take((MAX_HEAD - size) as u64 + 1).read_until(b'\n', &mut line).map_err(|e| {
-            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { 408u16 } else { 400 }
-        })?;
-        if n == 0 {
-            return Err(400);
-        }
-        size += n;
-        if size > MAX_HEAD {
-            return Err(431);
-        }
-        if !line.ends_with(b"\n") {
-            continue; // partial line before a timeout: keep reading within the deadline
+        while !line.ends_with(b"\n") {
+            let left = (started + HEAD_DEADLINE).saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(408);
+            }
+            r.get_ref().set_read_timeout(Some(left)).map_err(|_| 400u16)?;
+            let buf = r.fill_buf().map_err(|e| {
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { 408u16 } else { 400 }
+            })?;
+            if buf.is_empty() {
+                return Err(400);
+            }
+            let n = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1).min(MAX_HEAD + 1 - size);
+            line.extend_from_slice(&buf[..n]);
+            r.consume(n);
+            size += n;
+            if size > MAX_HEAD {
+                return Err(431);
+            }
         }
         let line = String::from_utf8(line).map_err(|_| 400u16)?;
         let line = line.trim_end_matches(['\r', '\n']).to_owned();
@@ -263,9 +314,11 @@ fn respond(out: &mut TcpStream, code: u16, body: &[u8]) -> std::io::Result<()> {
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "",
@@ -341,6 +394,49 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2), "the server waited on a stalled client");
         drop((stalled, slow));
         srv.stop();
+    }
+
+    #[test]
+    fn trickling_the_head_doesnt_stretch_its_deadline() {
+        let (srv, port) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let t = Instant::now();
+        let mut out = Vec::new();
+        // a byte every 200 ms, never a line end: cut off at the 1 s deadline (10 s outside tests)
+        while t.elapsed() < Duration::from_secs(4) {
+            if s.write_all(b"G").is_err() {
+                break;
+            }
+            let mut buf = [0u8; 256];
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "the head deadline was stretched");
+        assert!(out.is_empty() || out.starts_with(b"HTTP/1.1 408"), "{}", String::from_utf8_lossy(&out));
+        srv.stop();
+    }
+
+    #[test]
+    fn counts_ipv6_by_its_64_and_holds_a_bounded_amount_of_bodies() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(bucket(a), bucket(b));
+        assert_ne!(bucket(a), bucket(c));
+        assert_eq!(bucket("::ffff:192.0.2.1".parse().unwrap()), "192.0.2.1".parse::<IpAddr>().unwrap());
+        // (other tests hold a few bytes now and then)
+        assert!(Reserved::take(MAX_INFLIGHT + 1).is_none());
+        let half = Reserved::take(MAX_INFLIGHT / 2).expect("room");
+        assert!(Reserved::take(MAX_INFLIGHT * 3 / 4).is_none());
+        drop(half);
+        assert!(Reserved::take(MAX_INFLIGHT * 3 / 4).is_some());
     }
 
     #[test]

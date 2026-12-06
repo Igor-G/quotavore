@@ -19,7 +19,22 @@ account and sends nothing to anyone.
   and MCP servers) with an estimated weekly saving. Every change is previewed, backed up and reversible.
 - **Proof that a fix worked.** Each applied fix is measured against your own baseline, with a range,
   a verdict and checks that quality didn't drop.
-- **Zero token cost.** Recommendations are rule-based. Tokenhog never calls a model.
+- **Zero token cost.** Recommendations are rule-based and never call a model. The one exception is
+  smart trim, which asks Claude Haiku what to cut from a long conversation (about $0.002 a call) and
+  is off until you turn it on.
+
+## How it's different
+
+Most Claude usage trackers, like ccusage, read one machine's logs and add up the cost. Tokenhog
+starts there and answers the questions that come next:
+
+| | A typical usage tracker | Tokenhog |
+|---|---|---|
+| Which machines? | The one it runs on | All of them, merged into one plan meter, because your limits are per account, not per computer |
+| Your limits | How much is used | Who used it, and whether you'll run out before the reset |
+| What to change | Totals to read yourself | Fixes for your own usage, each with a weekly saving, a preview and an undo |
+| Did it work? | Hard to tell | Each fix measured against your own baseline, with a verdict |
+| Syncing machines | None, or a cloud account | End-to-end encrypted, no account, through a relay that can't read your data |
 
 ## Privacy
 
@@ -28,8 +43,7 @@ account and sends nothing to anyone.
   and never calls undocumented endpoints. From Claude Code's config it reads only your account's ID,
   to tell whether an invite is yours.
 - No code is stored. The only text kept is your last prompt per session, used to name sessions in the
-  app (and on your main machine, if you pair machines). `tokenhog config collect_prompts off`
-  turns that off.
+  app. It stays on the machine it was typed on; `tokenhog config collect_prompts off` turns it off.
 - No telemetry. Machines you pair talk to each other end-to-end encrypted: directly, or through a
   relay that only ever holds sealed batches it can't read (see below).
 

@@ -31,6 +31,7 @@ pub mod smarttrim;
 pub mod taskmodel;
 pub mod subagents;
 pub mod summary;
+pub mod sync;
 pub mod tips;
 pub mod track;
 pub mod transcript;

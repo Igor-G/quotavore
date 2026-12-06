@@ -114,8 +114,32 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     let shared = tokenhog_core::connect::invite(&crate::config());
     let mut collected: Option<i64> = None;
     let mut waits = Waits(0);
+    // the settings machines last heard of: when they change, every machine gets a new receipt
+    let mut pushed = tokenhog_core::sync::version(&tokenhog_core::sync::refresh());
+    let mut next_push = Instant::now() + SETTINGS_CHECK;
     report(false, None, None);
     loop {
+        if Instant::now() >= next_push {
+            next_push = Instant::now() + SETTINGS_CHECK;
+            let v = tokenhog_core::sync::version(&tokenhog_core::sync::refresh());
+            if v > pushed {
+                match push_settings(&conn, &owner) {
+                    Ok(n) => {
+                        pushed = v;
+                        if n > 0 {
+                            eprintln!("tokenhog relay: settings changed; told {n} machine{}", if n == 1 { "" } else { "s" });
+                        }
+                    }
+                    Err(e) if relay::gone(&e) => return box_gone(collected),
+                    Err(e) => {
+                        if !waits.note(&e, ws.is_some(), collected) {
+                            eprintln!("tokenhog relay: passing on settings: {e:#}");
+                        }
+                        next_push = retry_at(&e, Duration::from_secs(60)).max(next_push);
+                    }
+                }
+            }
+        }
         if let Some(inv) = invite.as_ref().filter(|_| !invite_set && Instant::now() >= next_invite) {
             match owner.set_enroll(&tokenhog_core::enroll::enroll_key(&inv.secret)) {
                 Ok(()) => invite_set = true,
@@ -253,6 +277,33 @@ fn run(owner: Owner, invite: Option<tokenhog_core::enroll::HubInvite>, local: St
     }
 }
 
+/// How often the main machine looks for changed settings to pass on through the relay.
+const SETTINGS_CHECK: Duration = Duration::from_secs(30);
+
+/// A fresh receipt for every machine paired through the relay, carrying this machine's settings
+/// (`hub::ack`) and the marks it already has. Nothing is confirmed or deleted with it: a receipt
+/// only ever says how far the hub has everything, so replacing one loses nothing. Returns how
+/// many machines it was for.
+fn push_settings(conn: &Connection, owner: &Owner) -> Result<usize> {
+    let machines: Vec<(String, String)> = conn
+        .prepare("SELECT machine_id, key_hex FROM machines WHERE relay_box = ?1")?
+        .query_map([&owner.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut receipts = Vec::new();
+    for (mid, key_hex) in machines {
+        let Some(key) = key_from_hex(&key_hex) else { continue };
+        let mut v = json!({ "ok": true, "batches": [] });
+        if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
+            v["marks"] = Value::Object(m);
+        }
+        receipts.push((mid.clone(), seal_json(&key, &aad("ingest-ok", &mid), &crate::hub::ack(v), now())));
+    }
+    if !receipts.is_empty() {
+        owner.done(0, &receipts)?;
+    }
+    Ok(receipts.len())
+}
+
 /// Every paired machine may send into the box: its send key's hash, once per box.
 fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
     let todo: Vec<(String, String)> = conn
@@ -355,6 +406,8 @@ fn take_page(conn: &mut Connection, items: Vec<(i64, String, Vec<u8>)>, after: i
             page.upto = seq;
             continue;
         }
+        // a setting changed there (only one newer than this machine's is taken)
+        tokenhog_core::sync::take(body.get("settings"), false, &name);
         let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
         let size = data.len() as u64;
         drop(data);

@@ -482,12 +482,12 @@ fn mark_session(home: &Path, session_id: &str) {
 
 /// One call from the mod: JSON in, JSON out (`{}` when there's nothing to do).
 pub fn from_mod(input: &str, p: &Prefs, home: &Path, now: i64) -> String {
-    mod_call(input, p, home, now, env_subagent_model(), hook_installed()).to_string()
+    mod_call(input, p, home, now, env_subagent_model()).to_string()
 }
 
-/// Routing is opt-in: the mod picks models only where the user installed the routing hook
-/// (`tokenhog route`, or the recommendation's fix), which then steps aside for it.
-fn hook_installed() -> bool {
+/// The task-routing hook is in the user's Claude Code settings. Until 0.7 that was the opt-in to
+/// routing; now `route.by_task` is (see `sync::track`, which turns it on where the hook was).
+pub fn hook_installed() -> bool {
     let v: Value = std::fs::read_to_string(crate::paths::claude_settings())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -497,7 +497,7 @@ fn hook_installed() -> bool {
     })
 }
 
-fn mod_call(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>, routed: bool) -> Value {
+fn mod_call(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>) -> Value {
     let Ok(m) = serde_json::from_str::<Value>(input) else { return json!({}) };
     let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
     match s("op").as_str() {
@@ -522,7 +522,8 @@ fn mod_call(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>, ro
             }
             json!({ "mode": mode })
         }
-        "spawn" if !routed => json!({}),
+        // routing is opt-in (`route.by_task`, on by applying the recommendation): off, nothing is logged
+        "spawn" if p.choice("route.by_task") == "off" => json!({}),
         "spawn" => {
             let ty = Some(s("subagent_type")).filter(|t| !t.is_empty()).unwrap_or_else(|| "general-purpose".into());
             let v = json!({
@@ -660,8 +661,11 @@ mod tests {
         json!({"session_id": "s", "tool_name": "Agent", "tool_input": ti})
     }
 
+    /// Routing on (it's opt-in), plus `extra`.
     fn prefs(extra: Value) -> Prefs {
-        Prefs::from_value(extra)
+        let mut v = json!({"route.by_task": "on"});
+        v.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+        Prefs::from_value(v)
     }
 
     #[test]
@@ -730,7 +734,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = prefs(json!({}));
-        let call = |v: &Value, p: &Prefs| mod_call(&v.to_string(), p, &dir, 1_800_000_000, None, true);
+        let call = |v: &Value, p: &Prefs| mod_call(&v.to_string(), p, &dir, 1_800_000_000, None);
         let spawn = |desc: &str, prompt: &str| {
             json!({"op": "spawn", "session_id": "s1", "description": desc, "prompt": prompt, "parent_model": "claude-opus-5-5"})
         };
@@ -773,9 +777,12 @@ mod tests {
         call(&json!({"op": "session", "session_id": "../x"}), &p);
         assert!(!dir.join("x").exists() && !mod_owns(&dir, "../x"));
         assert_eq!(call(&json!({"op": "nonsense"}), &p), json!({}));
-        assert_eq!(mod_call("not json", &p, &dir, 0, None, true), json!({}));
+        assert_eq!(mod_call("not json", &p, &dir, 0, None), json!({}));
         let lookup = spawn("Docs lookup", "Search the web for tokio docs.").to_string();
-        assert_eq!(mod_call(&lookup, &p, &dir, 0, None, false), json!({}), "no routing hook installed: no routing");
+        assert_eq!(mod_call(&lookup, &Prefs::from_value(json!({})), &dir, 0, None), json!({}), "routing is opt-in");
+        let before = std::fs::read_to_string(dir.join("taskmodel.jsonl")).unwrap_or_default();
+        mod_call(&lookup, &prefs(json!({"route.by_task": "off"})), &dir, 0, None);
+        assert_eq!(std::fs::read_to_string(dir.join("taskmodel.jsonl")).unwrap_or_default(), before, "off logs nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

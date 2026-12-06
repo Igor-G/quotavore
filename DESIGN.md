@@ -661,7 +661,7 @@ So:
 - **Routing:** `agent.spawn` asks the binary (`decide`, as the hook). When the rules can't place a task (`skip-unclear`) and `route.haiku` is on, Claude Haiku gets the description and the first 4,000 characters (8 s timeout, about $0.0002), and the binary decides again with its answer as a hint.
   - The rules come first: Haiku only fills in where they found nothing.
   - Logged with `via: haiku`, and counted as `…:haiku` in `hook_events`.
-  - The mod routes only where the routing hook is installed (routing stays opt-in). `session.start` writes `mod-sessions/<session id>`, and the hook steps aside for those sessions.
+  - Routing stays opt-in. Until 0.7 the mod routed only where the routing hook was installed; from 0.7 `route.by_task` is the opt-in (see "Settings that follow the main machine"). `session.start` writes `mod-sessions/<session id>`, and the hook steps aside for those sessions.
 - **Forks of the main conversation:**
   - Under `route.fork_min_tokens` (50k) they run as asked.
   - Above it, `route.fork` decides: `ask` (the default), `summary`, `fresh` or `copy`.
@@ -1009,3 +1009,16 @@ and shows a notification when a machine joins. So does the machine, and its next
 session says once that it joined and where. `tokenhog leave` stops a machine and keeps it from joining again;
 `tokenhog hub forget <name>` removes a machine on the hub; `--new` replaces the invite, `--off`
 ends it.
+
+## Settings that follow the main machine (`sync.rs`, built 2026-12-06)
+
+Goal: a setting is changed once, on any machine, and every paired machine follows, with nothing to configure per machine beyond pairing.
+
+- **What travels:** every setting in the registry (`prefs::ALL`) except `collect_prompts`, which stays a decision of each machine. Each is checked against its type and range on arrival; nothing else in config.json (hub, relay, keys) ever travels, and nothing of Claude Code's.
+- **Clocks per setting:** `sync.at` holds when each setting last changed (ms), `sync.seen` what this machine saw last. A machine notices its own changes by comparing the two, whoever wrote config.json (CLI, app, plugin). The first look stamps nothing: what was set before counts as old.
+- **Up:** each batch carries the settings this machine changed (`settings`: key → [value, at]); a changed setting alone is reason to send one (no rows). The main machine takes a setting only if its time is later than its own. Times more than a minute ahead of the main machine's clock count as a minute ahead, so a fast clock can't win for long.
+- **Down:** every reply and receipt from the main machine (`hub::ack`) carries all its settings. A machine takes those at least as new as its own, so at pairing (both at 0) the main machine's values win: a new machine takes on the main machine's settings. When the values already match it takes the main machine's time, so a time capped on the way agrees again.
+- **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, when its agent starts, and every 6 hours with nothing to send. A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
+- **Before reading anything from another machine, a machine notes its own changes,** so one made a moment ago isn't lost to an older value arriving.
+- **Routing is a setting now.** `route.by_task` defaults to off and is the opt-in: the plugin routes wherever it's on, with no hook needed. Applying the "Subagent lookups and research" recommendation turns it on, and may be done on the main machine for spend from other machines; undoing it turns it off. The first look on a machine where the routing hook was installed before 0.7 turns it on.
+- **Checked end to end** with two Tokenhog homes on one Mac: over localhost (a change up in 2 s, down within the 30 s check-in) and through a local copy of the relay (`wrangler dev`): up in 4 s, the main machine's push within 20 s, taken when the machine's agent restarted and on its next send. At pairing the new machine took the main machine's settings; `collect_prompts` stayed its own.

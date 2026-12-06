@@ -18,6 +18,11 @@
 //! goes directly instead; if neither works it stays here. If the relay asks us to wait (429), no
 //! call goes to it until the time it gave (a day at most), and batches go directly meanwhile. A
 //! machine paired through the relay starts with its last 3 days (`hub.since`).
+//!
+//! Settings travel too (`tokenhog_core::sync`): each batch carries the settings this machine
+//! changed, and a change alone is reason enough to send one; every reply and receipt carries the
+//! main machine's, which this machine takes when they're at least as new as its own. Receipts are
+//! read when the agent starts and every 6 hours, so a machine nobody uses still catches up.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -40,6 +45,9 @@ fn relay_every() -> Duration {
     let s = std::env::var("TOKENHOG_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
     Duration::from_secs(s)
 }
+/// How often a machine that sends through the relay but has nothing to send reads its receipt
+/// anyway, for the main machine's settings.
+const SETTINGS_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// The batch counter lives with the watermarks.
 const COUNTER: &str = "#relay-batch";
 
@@ -94,6 +102,8 @@ pub struct Shipper {
     direct_until: Option<Instant>,
     /// when something last reached the main machine (or the relay for it)
     sent_at: Option<i64>,
+    /// when to read the relay's receipt for settings, with nothing else to do
+    next_settings: Instant,
 }
 
 enum Relayed {
@@ -112,7 +122,8 @@ impl Shipper {
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
                relay: Sender::from_config(&cfg), since, next_relay: Instant::now(),
                last_receipts: Instant::now() - relay_every(), relay_error: None, direct_until: None,
-               sent_at: tokenhog_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64) }
+               sent_at: tokenhog_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64),
+               next_settings: Instant::now() }
     }
 
     /// What the app shows: how this machine sends, when it last did, and what's wrong if anything.
@@ -139,7 +150,11 @@ impl Shipper {
                     if self.relay_error.take().is_some() {
                         eprintln!("tokenhog agent: the relay takes batches again");
                     }
-                    eprintln!("tokenhog agent: sent {n} rows through the relay");
+                    if n > 0 {
+                        eprintln!("tokenhog agent: sent {n} rows through the relay");
+                    } else {
+                        eprintln!("tokenhog agent: sent changed settings through the relay");
+                    }
                     self.report("relay", true, None);
                     self.next_relay = Instant::now() + if more { Duration::from_secs(1) } else { relay_every() };
                     return;
@@ -226,12 +241,15 @@ impl Shipper {
             let confirmed = db::ship_watermark(conn, t)?;
             from.push((t, confirmed.max(sent.get(*t).and_then(Value::as_i64).unwrap_or(0))));
         }
+        let (settings, version, due) = settings();
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (body, marks, total) = self.export(conn, machine, &from, limit)?;
-            if total == 0 {
-                if pending.is_some() && self.last_receipts.elapsed() >= relay_every() {
+            if total == 0 && !due {
+                let check = Instant::now() >= self.next_settings;
+                if check || (pending.is_some() && self.last_receipts.elapsed() >= relay_every()) {
                     self.last_receipts = Instant::now();
+                    self.next_settings = Instant::now() + SETTINGS_EVERY;
                     let r = self.relay.as_ref().unwrap().receipts()?;
                     self.settle(conn, r)?;
                 }
@@ -240,6 +258,9 @@ impl Shipper {
             let batch = db::ship_watermark(conn, COUNTER)? + 1;
             let mut body = body;
             body["batch"] = json!(batch);
+            if !settings.is_empty() {
+                body["settings"] = Value::Object(settings.clone());
+            }
             let plain = serde_json::to_vec(&body)?.len();
             let sealed = seal_json_z(&self.hub.key, &aad("ingest", &self.hub.machine_id), &body, now());
             if (sealed.len() <= relay::MAX_ITEM - 1024 && plain <= MAX_PLAIN) || limit <= 25 {
@@ -257,6 +278,9 @@ impl Shipper {
         };
         conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
                      tokenhog_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()])?;
+        if due {
+            tokenhog_core::sync::sent(version);
+        }
         self.last_live = Some(Instant::now());
         self.settle(conn, receipts)?;
         Ok(Relayed::Sent(total, total >= limit))
@@ -277,6 +301,7 @@ impl Shipper {
                 eprintln!("tokenhog agent: a receipt failed authentication; ignored");
                 continue;
             };
+            tokenhog_core::sync::take(body.get("settings"), true, "the main machine");
             let top = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max());
             if let Some(hub) = body.get("marks").and_then(Value::as_object) {
                 settle_marks(conn, hub, top)?;
@@ -368,13 +393,17 @@ impl Shipper {
         // a fresh nonce the hub echoes in its sealed reply: an earlier reply replayed by someone
         // in the path can't confirm this batch
         let nonce = tokenhog_core::wire::hex(&tokenhog_core::wire::random_bytes::<16>());
+        let (settings, version, due) = settings();
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (mut body, marks, total) = self.export(conn, machine, &from, limit)?;
-            if total == 0 && !live_due {
+            if total == 0 && !live_due && !due {
                 return Ok((0, false));
             }
             body["nonce"] = json!(nonce);
+            if !settings.is_empty() {
+                body["settings"] = Value::Object(settings.clone());
+            }
             let sealed = seal_json(&self.hub.key, &aad("ingest", &id), &body, now());
             // the hub takes up to 16 MiB; half of it leaves room
             if sealed.len() <= MAX_PLAIN || limit <= 25 {
@@ -394,6 +423,10 @@ impl Shipper {
             Some(n) => anyhow::ensure!(n.as_str() == Some(nonce.as_str()), "the hub's reply was for another batch; sending again"),
             None => anyhow::ensure!(ack.get("marks").is_none(), "the hub's reply was for another batch; sending again"),
         }
+        if due {
+            tokenhog_core::sync::sent(version);
+        }
+        tokenhog_core::sync::take(ack.get("settings"), true, "the main machine");
         self.remember_urls(&ack);
         for (t, m) in &marks {
             if let Some(m) = m.as_i64() {
@@ -403,6 +436,14 @@ impl Shipper {
         self.last_live = Some(Instant::now());
         Ok((total, total >= BATCH))
     }
+}
+
+/// The settings this machine changed (to send with the next batch), its newest change, and
+/// whether the main machine is yet to hear of it.
+fn settings() -> (Map<String, Value>, i64, bool) {
+    let cfg = tokenhog_core::sync::refresh();
+    let mine = tokenhog_core::sync::mine(&cfg).as_object().cloned().unwrap_or_default();
+    (mine, tokenhog_core::sync::version(&cfg), tokenhog_core::sync::pending(&cfg))
 }
 
 /// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows). The body says
@@ -458,6 +499,15 @@ pub(crate) fn settle_marks(conn: &Connection, hub: &Map<String, Value>, top: Opt
     }
     if let Some(top) = top {
         conn.execute("DELETE FROM relay_out WHERE batch <= ?1", [top])?;
+    }
+    // the hub has everything up to its marks: a batch they cover is done with, whether or not
+    // this receipt names it (one that only passes on settings names none)
+    let waiting: Vec<(i64, String)> = conn.prepare("SELECT batch, marks FROM relay_out")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    for (b, m) in waiting {
+        if covered(&m) {
+            conn.execute("DELETE FROM relay_out WHERE batch = ?1", [b])?;
+        }
     }
     Ok(())
 }
@@ -615,6 +665,26 @@ mod tests {
         assert_eq!(rows(&hub), 5, "nothing was lost");
         settle_marks(&member, &m, Some(4)).unwrap();
         assert_eq!(db::ship_watermark(&member, "limit_hits").unwrap(), 5);
+    }
+
+    /// A receipt that only passes on settings names no batch: what the hub's marks cover is done
+    /// with all the same, and what they don't cover keeps waiting.
+    #[test]
+    fn a_settings_receipt_clears_what_the_marks_cover() {
+        let member = temp_db("member3");
+        let mut hub = temp_db("hub3");
+        hub.execute("INSERT INTO machines(machine_id, name, key_hex, ship_marks) VALUES ('m1', 'laptop', '00', '{}')", []).unwrap();
+        for i in 0..4 {
+            hit(&member, i);
+        }
+        let b1 = next(&member, 1, 2);
+        let _b2 = next(&member, 2, 2);
+        let m = collect(&mut hub, &b1);
+        settle_marks(&member, &m, None).unwrap();
+        assert_eq!(db::ship_watermark(&member, "limit_hits").unwrap(), 2);
+        let left: Vec<i64> = member.prepare("SELECT batch FROM relay_out").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(left, vec![2]);
     }
 
     /// The usual case: receipts confirm what arrived; batches still in the relay stay pending, and

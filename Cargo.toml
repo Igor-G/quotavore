@@ -5,7 +5,7 @@ members = ["crates/tokenhog-core", "crates/tokenhog", "crates/tokenhog-app"]
 default-members = ["crates/tokenhog-core", "crates/tokenhog"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Igor-G/tokenhog"

@@ -421,7 +421,9 @@ pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> 
         bail!("`{}` is advice: there is no setting to change (`tokenhog track {}` measures it while you change the habit)", f.id, f.id);
     }
     let me = crate::config::machine_name();
-    if let Some(on) = elsewhere(f, load_scope().as_ref(), &me) {
+    // routing is a setting, and settings follow the main machine: it's turned on from anywhere
+    let routing = f.id == ROUTING;
+    if let Some(on) = elsewhere(f, load_scope().as_ref(), &me).filter(|_| !routing) {
         match on.as_slice() {
             [] => bail!("`{}` comes from other machines' sessions: apply it on each of them", f.id),
             _ => bail!("`{}` comes from sessions on {}: apply it there (`tokenhog apply {}` on that machine)", f.id, on.join(", "), f.id),
@@ -443,6 +445,12 @@ pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> 
         if let Some(a) = apply_change(c, dry_run, log)? {
             applied.push(a);
         }
+    }
+    if routing && crate::prefs::Prefs::load().choice("route.by_task") == "off" {
+        if !dry_run {
+            crate::prefs::set("route.by_task", Some(Value::String("on".into())))?;
+        }
+        log.push("route.by_task: on (every paired machine follows within minutes)".into());
     }
     if applied.is_empty() {
         log.push("already in place; nothing to do.".into());
@@ -513,6 +521,10 @@ pub fn undo(sel: Option<&str>, force: bool, log: &mut Vec<String>) -> Result<(Ac
     if all {
         j[idx].undone_at = Some(now_iso());
         save_journal(&j)?;
+        if j[idx].finding == ROUTING {
+            crate::prefs::set("route.by_task", Some(Value::String("off".into())))?;
+            log.push("route.by_task: off".into());
+        }
     }
     Ok((j[idx].clone(), all))
 }
@@ -606,6 +618,9 @@ pub fn verdict(low: f64, saving: f64, high: f64, estimate: Option<f64>, worked: 
         "unclear"
     }
 }
+
+/// The recommendation that turns on subagent routing: besides its hook, it sets `route.by_task`.
+const ROUTING: &str = "route:by-task";
 
 pub fn auto_enabled() -> bool {
     crate::prefs::bool("auto_apply")

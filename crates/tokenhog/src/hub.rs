@@ -329,6 +329,7 @@ fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8
     let Some((key_hex, name)) = row else { return (403, b"unknown machine (re-pair it)".to_vec()) };
     let Some(key) = key_from_hex(&key_hex) else { return (500, vec![]) };
     let Some(batch) = open_json(&key, &aad("ingest", &mid), body, now()) else { return (403, b"bad or stale message".to_vec()) };
+    tokenhog_core::sync::take(batch.get("settings"), false, &name);
     let ip = req.remote.map(|a| a.ip().to_string());
     let imported = import_batch(conn, &mid, &name, &batch, ip).and_then(|n| {
         // a direct batch is confirmed on the spot, so it's imported whatever it starts at; the
@@ -358,9 +359,11 @@ fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8
 }
 
 /// What every confirmation tells a machine besides its own news: the hub's addresses, and
-/// its relay, so machines follow a changed LAN address and learn about a new relay.
+/// its relay, so machines follow a changed LAN address and learn about a new relay; and its
+/// settings, which the machines follow (`tokenhog_core::sync`).
 pub(crate) fn ack(mut v: Value) -> Value {
-    let cfg = tokenhog_core::config::load();
+    let cfg = tokenhog_core::sync::refresh();
+    v["settings"] = tokenhog_core::sync::all(&cfg);
     v["urls"] = json!(net::advertised(&cfg));
     if let Some(r) = tokenhog_core::relay::Owner::from_config(&cfg) {
         v["relay"] = r.public();

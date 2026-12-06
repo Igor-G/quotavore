@@ -100,8 +100,9 @@ pub(crate) fn run(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<Fi
 }
 
 /// The task-routing hook (`tokenhog taskmodel`) is in the user's PreToolUse hooks.
+/// Routing is on: by its setting (which follows the main machine), or by the hook from before 0.7.
 pub(crate) fn by_task_installed(ctx: &Context) -> bool {
-    ctx.setting(&["hooks", "PreToolUse"]).and_then(serde_json::Value::as_array).is_some_and(|a| {
+    ctx.prefs.choice("route.by_task") != "off" || ctx.setting(&["hooks", "PreToolUse"]).and_then(serde_json::Value::as_array).is_some_and(|a| {
         a.iter().any(|m| m.get("hooks").and_then(serde_json::Value::as_array).is_some_and(|h| {
             h.iter().any(|x| x.get("command").and_then(serde_json::Value::as_str).is_some_and(crate::taskmodel::is_ours))
         }))
@@ -148,10 +149,12 @@ fn by_task(conn: &Connection, ctx: &Context, w: &Window, cheap: &str, min: f64, 
     ev.push("the kind comes from each task's description and the opening of its prompt; an edit asked for anywhere keeps a task off the cheaper model".into());
     let cmd = crate::taskmodel::command();
     let mut fix = format!(
-        "Add a hook that picks each subagent's model from its task: lookups and research on {cheap}, even when Claude \
-         asks for a pricier model for them; everything else keeps the model it would get anyway. It only ever moves a \
-         subagent down, never up, and leaves forks, built-in agents and agents whose file sets a model alone. It says in \
-         one line when it changes one. A subagent starts a fresh context, so the model costs no cache. \
+        "Turn on routing (`route.by_task`), which picks each subagent's model from its task: lookups and research on \
+         {cheap}, even when Claude asks for a pricier model for them; everything else keeps the model it would get \
+         anyway. It only ever moves a subagent down, never up, and leaves forks, built-in agents and agents whose file \
+         sets a model alone. It says in one line when it changes one. A subagent starts a fresh context, so the model \
+         costs no cache. The setting follows the main machine to every paired one, where the Tokenhog plugin for Claude \
+         Code does the routing; this also adds a hook for sessions without the plugin. \
          `tokenhog config route.by_task dry-run` only records what it would do.");
     let title = format!("Subagent lookups and research run on your top model: ≈{}/week", money(w.weekly(gather_top)));
     if w.weekly(gather_top) < min || w.weekly(saving) < min.min(3.0) {

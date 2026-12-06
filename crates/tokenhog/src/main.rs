@@ -1028,7 +1028,7 @@ fn main() {
             let mut input = String::new();
             if std::io::stdin().read_to_string(&mut input).is_ok() {
                 if from_mod {
-                    let prefs = tokenhog_core::prefs::Prefs::load();
+                    let prefs = tokenhog_core::prefs::Prefs::from_value(tokenhog_core::sync::refresh());
                     println!("{}", tokenhog_core::taskmodel::from_mod(&input, &prefs, &paths::tokenhog_home(), chrono::Utc::now().timestamp()));
                 } else if classify {
                     for l in input.lines() {
@@ -1037,7 +1037,7 @@ fn main() {
                         println!("{}", tokenhog_core::taskmodel::classify(&g("description"), &g("prompt")).map_or("unclear", |k| k.as_str()));
                     }
                 } else {
-                    let prefs = tokenhog_core::prefs::Prefs::load();
+                    let prefs = tokenhog_core::prefs::Prefs::from_value(tokenhog_core::sync::refresh());
                     if let Some(out) = tokenhog_core::taskmodel::hook(&input, &prefs, &paths::tokenhog_home(), chrono::Utc::now().timestamp()) {
                         println!("{out}");
                     }

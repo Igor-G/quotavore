@@ -71,9 +71,10 @@ cloud sessions, which run in a VM rather than on your computer.
 **What the plugin does in your sessions** (Claude Code 2.1.337 or later, with Tokenhog 0.6.2 or later
 installed):
 
-- **Each subagent on the model its task needs.** Once you apply the "Subagent lookups and research"
-  recommendation (in the app, or with `tokenhog apply`), lookups and research move to your cheaper
-  model when they start; building, fixing and reviewing stay where they are. When the rules can't tell
+- **Each subagent on the model its task needs.** Once you turn routing on (apply the "Subagent lookups
+  and research" recommendation in the app or with `tokenhog apply`, or `tokenhog config route.by_task
+  on`), lookups and research move to your cheaper model when they start; building, fixing and
+  reviewing stay where they are. Turned on once, it's on for every paired machine (0.7 or later). When the rules can't tell
   what a task is, Claude Haiku reads its description and the start of the task and says
   (`route.haiku`). Nothing is ever moved to a pricier model.
 - **Forks of big conversations.** A fork starts with a copy of the whole conversation and runs on your
@@ -130,7 +131,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.2 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.7.0 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)
@@ -188,6 +189,14 @@ gets three tries and ten wrong guesses in all cancel it. If the broadcast doesn'
 (separate subnets, a firewall), use the full join line the main machine also shows:
 `tokenhog join 'tokenhog://…' --install-agent`, or `--host <address>` over a VPN. On different
 networks, turn on the relay (below). `tokenhog doctor` checks connectivity and says what to fix.
+
+**Settings follow the main machine** (0.7 or later on both). A machine that joins takes on the main
+machine's settings. After that, a setting changed on any machine (in the app, with `tokenhog config`, or
+by answering the plugin's fork question with "always") reaches the main machine with that machine's
+next batch, and every other machine with its next reply from the main one: within a minute on the same
+network, and through the relay when that machine next has something to send, or within 6 hours. If two
+machines change the same setting, the later change wins. Only Tokenhog's own settings travel, never
+Claude Code's, and never `collect_prompts`: whether a machine keeps prompts is decided on that machine.
 
 ### Machines on other networks: the relay
 
@@ -300,7 +309,8 @@ tokenhog config guard.near_pct --reset  # back to the default
 tokenhog hide big-context               # hide a recommendation
 ```
 
-The app has the same settings under the sliders icon.
+The app has the same settings under the sliders icon. With more than one machine, a change on any of
+them reaches the others (see [More than one machine](#more-than-one-machine)).
 
 ## Platforms
 

@@ -766,7 +766,9 @@ mod tests {
         if let Some(h) = dirs::home_dir() {
             assert!(project_dir_ok(&h.display().to_string()).is_err());
         }
-        assert!(project_dir_ok("/tmp/some-project").is_ok());
+        // an absolute path on every OS (on Windows `/tmp` has no drive, so it isn't)
+        let real = std::env::temp_dir().join("some-project");
+        assert!(project_dir_ok(&real.display().to_string()).is_ok());
     }
 
 }

@@ -310,13 +310,26 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
 
 /// For the Claude Code plugin's session start: say once that this machine joined by itself.
 pub fn hook_notice() -> Result<()> {
+    use tokenhog_core::update;
+    let now = chrono::Utc::now().timestamp();
+    // the plugin running this hook: its version goes to the main machine with the next batch
+    if let Some(v) = update::plugin_from_env() {
+        update::plugin_seen(&v, now);
+    }
+    let mut said = Vec::new();
     let p = paths::tokenhog_home().join(NOTICE);
-    let Ok(raw) = std::fs::read_to_string(&p) else { return Ok(()) };
-    let _ = std::fs::remove_file(&p);
-    let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let clean = |k: &str| v.get(k).and_then(Value::as_str).map(tokenhog_core::net::sanitize_name).unwrap_or_default();
-    let (hub, me) = (clean("hub"), clean("me"));
-    let msg = format!("Tokenhog: this machine joined your main machine '{hub}' as '{me}' (with the invite on your Claude account) and sends its Claude Code usage there. Not yours? Run `tokenhog leave`.");
-    println!("{}", json!({ "systemMessage": msg }));
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let _ = std::fs::remove_file(&p);
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let clean = |k: &str| v.get(k).and_then(Value::as_str).map(tokenhog_core::net::sanitize_name).unwrap_or_default();
+        let (hub, me) = (clean("hub"), clean("me"));
+        said.push(format!("Tokenhog: this machine joined your main machine '{hub}' as '{me}' (with the invite on your Claude account) and sends its Claude Code usage there. Not yours? Run `tokenhog leave`."));
+    }
+    if let Some(n) = update::notice(now) {
+        said.push(n);
+    }
+    if !said.is_empty() {
+        println!("{}", json!({ "systemMessage": said.join("\n") }));
+    }
     Ok(())
 }

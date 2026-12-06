@@ -105,6 +105,26 @@ pub struct Machine {
     pub os: Option<String>,
     pub last_seen: Option<i64>,
     pub this: bool,
+    /// its Tokenhog
+    pub version: Option<String>,
+    /// its Claude Code plugin, and when that last said so (None: not seen, or from before 0.8)
+    pub plugin: Option<String>,
+    pub plugin_at: Option<i64>,
+    /// the Claude Code version of its latest request
+    pub claude_code: Option<String>,
+    /// what's out of date there, one line each (`update::behind`)
+    pub behind: Vec<String>,
+}
+
+/// Tokenhog's version here, the newest release known, and whether machines update by themselves.
+#[derive(Serialize, Debug)]
+pub struct Updates {
+    pub current: String,
+    pub latest: Option<String>,
+    pub auto: bool,
+    pub check: bool,
+    /// the last update that didn't install: {version, error}
+    pub failed: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Debug)]
@@ -123,6 +143,7 @@ pub struct Snapshot {
     pub today_usd: f64,
     pub week_usd: f64,
     pub machines: Vec<Machine>,
+    pub updates: Updates,
     pub auto_apply: bool,
     pub hub_port: Option<u64>,
 }
@@ -556,12 +577,30 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     let midnight = chrono::Local::now().date_naive().and_hms_opt(0, 0, 0)
         .and_then(|t| t.and_local_timezone(chrono::Local).single())
         .map_or(now - 86400, |t| t.timestamp());
-    let mut machines = vec![Machine { name: this_machine.to_owned(), os: Some(std::env::consts::OS.into()), last_seen: Some(now), this: true }];
-    let mut mq = conn.prepare("SELECT name, os, last_seen FROM machines ORDER BY last_seen DESC")?;
-    for r in mq.query_map([], |r| Ok(Machine { name: r.get(0)?, os: r.get(1)?, last_seen: r.get(2)?, this: false }))? {
+    let here = crate::update::plugin();
+    let mut machines = vec![Machine {
+        name: this_machine.to_owned(), os: Some(std::env::consts::OS.into()), last_seen: Some(now), this: true,
+        version: Some(crate::update::current().into()), plugin: here.as_ref().map(|p| p.0.clone()), plugin_at: here.map(|p| p.1),
+        claude_code: None, behind: Vec::new(),
+    }];
+    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at FROM machines ORDER BY last_seen DESC")?;
+    for r in mq.query_map([], |r| Ok(Machine {
+        name: r.get(0)?, os: r.get(1)?, last_seen: r.get(2)?, this: false, version: r.get(3)?, plugin: r.get(4)?,
+        plugin_at: r.get(5)?, claude_code: None, behind: Vec::new(),
+    }))? {
         machines.push(r?);
     }
-    let hub_port = crate::config::load().get("hub_server").and_then(|h| h.get("port")).and_then(serde_json::Value::as_u64);
+    let latest = crate::update::latest();
+    let mut cc = conn.prepare("SELECT cc_version FROM requests WHERE machine = ?1 AND cc_version IS NOT NULL ORDER BY ts DESC LIMIT 1")?;
+    for m in &mut machines {
+        m.claude_code = cc.query_row([&m.name], |r| r.get(0)).optional()?;
+        m.behind = crate::update::behind(m.version.as_deref(), m.plugin.as_deref(), latest.as_deref());
+    }
+    let cfg = crate::config::load();
+    let p = crate::prefs::Prefs::from_value(cfg.clone());
+    let updates = Updates { current: crate::update::current().into(), latest, auto: p.bool("update.auto"), check: p.bool("update.check"),
+                           failed: crate::update::state().get("failed").cloned() };
+    let hub_port = cfg.get("hub_server").and_then(|h| h.get("port")).and_then(serde_json::Value::as_u64);
 
     Ok(Snapshot {
         now,
@@ -575,6 +614,7 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         today_usd: spend_between(conn, midnight, now + 60),
         week_usd: spend_between(conn, now - 7 * 86400, now + 60),
         machines,
+        updates,
         auto_apply: actions::auto_enabled(),
         hub_port,
     })

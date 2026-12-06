@@ -261,6 +261,7 @@ impl Shipper {
             if !settings.is_empty() {
                 body["settings"] = Value::Object(settings.clone());
             }
+            body["about"] = tokenhog_core::update::about();
             let plain = serde_json::to_vec(&body)?.len();
             let sealed = seal_json_z(&self.hub.key, &aad("ingest", &self.hub.machine_id), &body, now());
             if (sealed.len() <= relay::MAX_ITEM - 1024 && plain <= MAX_PLAIN) || limit <= 25 {
@@ -302,6 +303,7 @@ impl Shipper {
                 continue;
             };
             tokenhog_core::sync::take(body.get("settings"), true, "the main machine");
+            tokenhog_core::update::learn(body.get("latest"));
             let top = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max());
             if let Some(hub) = body.get("marks").and_then(Value::as_object) {
                 settle_marks(conn, hub, top)?;
@@ -404,6 +406,7 @@ impl Shipper {
             if !settings.is_empty() {
                 body["settings"] = Value::Object(settings.clone());
             }
+            body["about"] = tokenhog_core::update::about();
             let sealed = seal_json(&self.hub.key, &aad("ingest", &id), &body, now());
             // the hub takes up to 16 MiB; half of it leaves room
             if sealed.len() <= MAX_PLAIN || limit <= 25 {
@@ -427,6 +430,7 @@ impl Shipper {
             tokenhog_core::sync::sent(version);
         }
         tokenhog_core::sync::take(ack.get("settings"), true, "the main machine");
+        tokenhog_core::update::learn(ack.get("latest"));
         self.remember_urls(&ack);
         for (t, m) in &marks {
             if let Some(m) = m.as_i64() {

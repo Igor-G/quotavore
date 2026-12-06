@@ -26,6 +26,7 @@ mod relay;
 mod report;
 mod settings;
 mod ship;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -88,9 +89,24 @@ enum Cmd {
     },
     /// Other machine: stop sending to the main machine, and don't join by itself again.
     Leave,
-    /// For the Claude Code plugin: say once that this machine joined by itself.
+    /// For the Claude Code plugin: say once that this machine joined by itself, or is out of date.
     #[command(hide = true)]
     HookNotice,
+    /// Install the newest Tokenhog release (checked against its checksums) and restart the agent.
+    Update {
+        /// only say whether a newer release is out
+        #[arg(long)]
+        check: bool,
+        /// don't ask first
+        #[arg(long, short)]
+        yes: bool,
+        /// don't restart the agent afterwards
+        #[arg(long, hide = true)]
+        no_restart: bool,
+        /// install this release instead (e.g. 0.8.0), even an older one
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
+    },
     /// Check connectivity (hub, paired machines, relay, firewall) and say what to fix.
     Doctor {
         #[arg(long)]
@@ -468,6 +484,7 @@ fn agent(once: bool) -> Result<()> {
     let mut last_flush = Instant::now();
     let mut last_sweep = Instant::now();
     let picking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let updating = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Ok(ev)) => pending.extend(ev.paths),
@@ -560,6 +577,14 @@ fn agent(once: bool) -> Result<()> {
         if last_auto.elapsed() >= Duration::from_secs(3600) {
             tokenhog_core::actions::auto_tick();
             tokenhog_core::filter::prune_kept();
+            // a new release: ask GitHub once a day (main machine), install it with update.auto
+            if !updating.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let flag = updating.clone();
+                std::thread::spawn(move || {
+                    update::auto_tick();
+                    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
             last_auto = Instant::now();
         }
     }
@@ -994,6 +1019,7 @@ fn main() {
         Cmd::Join { url, name, host, relay, install_agent } => ship::join(&url, name, host, relay, install_agent),
         Cmd::Leave => invite::leave(),
         Cmd::HookNotice => invite::hook_notice(),
+        Cmd::Update { check, yes, no_restart, to } => update::run(check, yes, no_restart, to),
         Cmd::Relay { action } => match action {
             None => relay::status(),
             Some(RelayAction::Enable { url }) => relay::enable(url),

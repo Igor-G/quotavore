@@ -188,6 +188,10 @@ main() {
   fi
 
   # ---- done -------------------------------------------------------------------------------
+  if [ -n "${TOKENHOG_UPDATING:-}" ]; then # `tokenhog update`: no first-run tips
+    [ -n "$app" ] && { open "$app" 2> /dev/null || true; }
+    return 0
+  fi
   say ""
   case ":$PATH:" in
     *":$bin_dir:"*) ;;

@@ -8,7 +8,9 @@ Tokenhog tracks what your Claude subscription and Claude Code usage costs, shows
 your plan limits, and tells you what to change to spend less. It runs on your own machines, needs no
 account and sends nothing to anyone unless you pair machines through the relay (end-to-end encrypted),
 turn on smart trim, or let the plugin ask Claude Haiku about a subagent's task (through your own Claude
-Code, about a task that is on its way to Claude anyway).
+Code, about a task that is on its way to Claude anyway). The one exception: once a day your main machine
+asks GitHub for the latest release number, with nothing about you in it (`tokenhog config update.check
+off` stops it).
 
 - **Plan meter with pace.** Your 5-hour and weekly limits in the menu bar, with a warning when you're
   on track to hit one before it resets.
@@ -48,6 +50,10 @@ starts there and answers the questions that come next:
   app. It stays on the machine it was typed on; `tokenhog config collect_prompts off` turns it off.
 - No telemetry. Machines you pair talk to each other end-to-end encrypted: directly, or through a
   relay that only ever holds sealed batches it can't read (see below).
+- One update check a day: your main machine (or a machine on its own) asks GitHub's API for the latest
+  release, a plain request with no account, ID or usage in it. GitHub sees your IP address, as with any
+  download. Your other machines learn the answer from the main one. `tokenhog config update.check off`
+  turns it off.
 
 ## Install
 
@@ -131,7 +137,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.7.0 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.0 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)
@@ -140,6 +146,25 @@ git clone https://github.com/Igor-G/tokenhog && cd tokenhog/crates/tokenhog-app
 cargo tauri build --bundles app
 cp -R ../../target/release/bundle/macos/Tokenhog.app /Applications/
 ```
+
+### Update
+
+`tokenhog update` installs the newest release the same way the installer does (every file checked
+against the release's checksums), keeps your data and settings, and restarts the agent. The app has an
+**Update** button when a new version is out, and in Claude Code with the plugin, "update Tokenhog" does
+the same after asking. `tokenhog update --check` only says whether there's a newer one.
+
+**Every machine at once:** turn on *Update automatically* in the app's Settings (or `tokenhog config
+update.auto on`). Like every setting, it follows the main machine, so each paired machine then installs
+new releases by itself within a day. It's off by default.
+
+**The plugin** updates through Claude Code: `/plugin` (or `claude plugin update tokenhog@tokenhog`),
+then restart Claude Code. Tokenhog can't do that part for you.
+
+**Which machine runs what:** the app's Machines page shows each machine's Tokenhog, plugin and Claude
+Code versions, and says what's out of date there and how to update it. A machine that's behind also
+hears it once in Claude Code when a session starts there. Machines report their plugin version from
+Tokenhog 0.8 on.
 
 ### Uninstall
 

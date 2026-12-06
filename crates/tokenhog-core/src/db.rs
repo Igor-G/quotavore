@@ -222,6 +222,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 11;")?;
     }
+    if v < 12 {
+        // which version of the Claude Code plugin each machine runs, and when it last said so
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('machines') WHERE name = 'plugin_version'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN plugin_version TEXT; ALTER TABLE machines ADD COLUMN plugin_at INTEGER;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 12;")?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.

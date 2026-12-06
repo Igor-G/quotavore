@@ -364,6 +364,9 @@ fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8
 pub(crate) fn ack(mut v: Value) -> Value {
     let cfg = tokenhog_core::sync::refresh();
     v["settings"] = tokenhog_core::sync::all(&cfg);
+    if let Some(l) = tokenhog_core::update::latest() {
+        v["latest"] = json!(l);
+    }
     v["urls"] = json!(net::advertised(&cfg));
     if let Some(r) = tokenhog_core::relay::Owner::from_config(&cfg) {
         v["relay"] = r.public();
@@ -394,6 +397,14 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
             "UPDATE machines SET last_seen = ?1, version = COALESCE(?2, version), last_ip = COALESCE(?3, last_ip) WHERE machine_id = ?4",
             params![now(), batch.get("version").and_then(Value::as_str).map(short), ip, mid],
         )?;
+        // its Claude Code plugin (from 0.8), when the plugin last said so there
+        let about = batch.get("about");
+        let plugin = about.and_then(|a| a.get("plugin")).and_then(Value::as_str).filter(|v| tokenhog_core::update::parse(v).is_some());
+        let plugin_at = about.and_then(|a| a.get("plugin_at")).and_then(Value::as_i64);
+        if let (Some(v), Some(at)) = (plugin, plugin_at) {
+            tx.execute("UPDATE machines SET plugin_version = ?1, plugin_at = ?2 WHERE machine_id = ?3 AND COALESCE(plugin_at, 0) <= ?2",
+                       params![v, at, mid])?;
+        }
         tx.commit()?;
 
         // a remote machine's fresher reading lifts the shared meter every local status line shows

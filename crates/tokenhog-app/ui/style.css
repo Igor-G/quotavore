@@ -156,6 +156,8 @@ h3 .aside { margin-left: auto; font-weight: 500; color: var(--text-3); }
 .item.click:hover { background: var(--hover); }
 .item .title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .meta { grid-column: 2; color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .meta.warn { color: var(--warning-ink); }
+.item .meta.wrap { white-space: normal; }
 .item .right { text-align: right; font-variant-numeric: tabular-nums; }
 .item .right small { display: block; color: var(--text-2); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); grid-row: span 2; }

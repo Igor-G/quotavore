@@ -237,6 +237,23 @@ async fn setup_step(step: String) -> Result<String, String> {
     }
 }
 
+/// Install the newest release with `tokenhog update`. It runs on its own: the installer closes this
+/// app, puts the new one in place and opens it, then the agent restarts.
+#[tauri::command]
+async fn update_now() -> Result<(), String> {
+    let cli = tokenhog_core::paths::cli().ok_or("The tokenhog command line isn't installed.")?;
+    let log = std::fs::File::create(tokenhog_core::paths::tokenhog_home().join("update.log")).map_err(err)?;
+    let mut c = std::process::Command::new(&cli);
+    c.args(["update", "--yes"]).stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(err)?).stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0); // not closed with this app when the installer replaces it
+    }
+    c.spawn().map_err(err)?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn doctor() -> Result<Value, String> {
     serde_json::to_value(doctor::run()).map_err(err)
@@ -527,7 +544,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

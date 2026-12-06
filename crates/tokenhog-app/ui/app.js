@@ -137,8 +137,34 @@ function renderBanner(s) {
         <button class="icon-btn" data-alertclose aria-label="Close"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>
       ${open ? `<div class="body">${esc(a.title)}. ${esc(a.body)}</div>
       <div class="acts">${live ? `<button class="btn" data-showsess="${esc(c.session_id)}">Show ${esc(c.label)}</button>` : ""}${a.fix ? `<button class="btn" data-gofix="${esc(a.fix)}">See the fix</button>` : ""}<button class="btn" data-win-show="${esc(a.window)}">Who used it</button></div>` : ""}</div>`;
+  } else if (newRelease(s) && store.get("update.closed") !== s.updates.latest) {
+    const U = s.updates;
+    b = `<div class="banner"><div class="txt"><b>Tokenhog ${esc(U.latest)} is out.</b> This Mac has ${esc(U.current)}.${U.auto ? " It installs by itself within a day." : ""}</div>
+      ${updateBtn(s)}<button class="icon-btn" data-updateclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
   }
   $("#banner").innerHTML = b;
+}
+
+// ---- updates ------------------------------------------------------------------------
+const newRelease = (s) => !!(s.updates && s.updates.latest && verNewer(s.updates.latest, s.updates.current));
+function verNewer(a, b) {
+  const p = (v) => String(v || "").replace(/^v/, "").split(".").map(Number);
+  const x = p(a), y = p(b);
+  if (x.length !== 3 || y.length !== 3 || x.concat(y).some(isNaN)) return false;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+const updateBtn = (s) => state.updating ? `<button class="btn" disabled>Updating…</button>` : `<button class="btn primary" data-update>Update</button>`;
+// a machine that's behind: what's out, and what to do there
+function behindLines(s, m) {
+  const tok = m.behind.some((l) => l.startsWith("Tokenhog")), plug = m.behind.some((l) => l.startsWith("the Claude Code plugin"));
+  if (!tok && !plug) return "";
+  const latest = s.updates.latest, target = tok ? latest : m.version;
+  const out = [tok ? `Tokenhog ${latest}` : "", plug ? `plugin ${target}` : ""].filter(Boolean).join(" and ");
+  const how = [];
+  if (tok && !m.this) how.push(s.updates.auto ? "Tokenhog updates by itself within a day" : "run tokenhog update there (or say “update Tokenhog” in Claude Code)");
+  if (plug) how.push(`/plugin in Claude Code${m.this ? "" : " there"}, then restart it`);
+  return `<span class="meta warn">${esc(out)} ${tok && plug ? "are" : "is"} out</span>${how.length ? `<span class="meta wrap">${esc(cap(how.join("; ")))}</span>` : ""}`;
 }
 
 // ---- tabs -------------------------------------------------------------------------
@@ -542,9 +568,23 @@ function renderSettingsHome(s) {
   const go = (label, help, sub) => `<button class="nav-row" data-sub="${sub}"><span class="txt">${label}<small>${help}</small></span><span class="chev">›</span></button>`;
   return `<div class="list">${sw("Warn me before a limit runs out", "A notification, and a line in Claude Code's status bar saying what is using it", s.alerts_on, "data-alerts")}
       ${sw("Apply safe changes by itself", "Only changes that affect cost and nothing else. Each is measured, and undone by itself if it saves nothing.", s.auto_apply, "data-auto")}</div>
+    ${renderUpdates(s, sw)}
     <div class="list">${go("Machines", machinesLine(s, n), "machines")}
       ${go("Advanced", `Thresholds, tips and measuring${hidden.length ? ` · ${hidden.length} hidden suggestion${hidden.length > 1 ? "s" : ""}` : ""}`, "advanced")}</div>
     <div class="foot"><span id="updated"></span><button class="link" data-refresh>Refresh</button><button class="link" data-quit>Quit Tokenhog</button></div>`;
+}
+
+function renderUpdates(s, sw) {
+  const U = s.updates;
+  if (!U) return "";
+  const behind = s.machines.filter((m) => !m.this && m.behind.length).length;
+  const where = behind ? ` · ${behind} other${behind > 1 ? "s" : ""} behind` : "";
+  const failed = U.failed && U.failed.version === U.latest ? `<span class="meta warn">The last try didn't install: ${esc(U.failed.error)}</span>` : "";
+  const line = newRelease(s) ? `<div class="item"><span class="dot"></span><span class="title">Tokenhog ${esc(U.latest)} is out</span>
+        <span class="right" style="grid-row:span 2">${updateBtn(s)}</span><span class="meta">This Mac has ${esc(U.current)}${where}</span>${failed}</div>`
+    : `<div class="item"><span class="dot busy"></span><span class="title">Tokenhog ${esc(U.current)}</span><span class="right" style="grid-row:span 2"></span>
+        <span class="meta">${U.latest ? "Up to date" : U.check ? "Checks for new versions once a day" : "Not checking for new versions"}${where}</span></div>`;
+  return `<div class="list">${line}${sw("Update automatically", "Every machine installs new releases by itself, checked like a manual update", U.auto, "data-autoupdate")}</div>`;
 }
 
 function renderSettings() {
@@ -733,6 +773,15 @@ function viaTag(m) {
   return (v.relay ? " · via relay" : "") + (v.invite ? " · joined by itself" : "");
 }
 
+const cap = (t) => t ? t[0].toUpperCase() + t.slice(1) : t;
+function versionsLine(m) {
+  const v = [m.version ? "Tokenhog " + m.version : "Tokenhog version unknown"];
+  v.push(m.plugin ? "plugin " + m.plugin : "no plugin seen");
+  if (m.claude_code) v.push("Claude Code " + m.claude_code);
+  return v.join(" · ");
+}
+const versionsTitle = (m) => m.plugin ? "" : "Machines with Tokenhog 0.8 or later report their Claude Code plugin's version when a Claude Code session starts there.";
+
 function renderMachines(s) {
   const d = state.doctor;
   const isHub = !!s.hub_port;
@@ -743,8 +792,10 @@ function renderMachines(s) {
   h += `<h3>On this network</h3><div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
   h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
-      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2"></span>
-      <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span></div>`).join("") + `</div>`;
+      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2">${m.this && newRelease(s) ? updateBtn(s) : ""}</span>
+      <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
+      <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
+      ${behindLines(s, m)}</div>`).join("") + `</div>`;
   h += renderPair(s, d);
   h += renderJoin(s);
   h += `<h3>Connection check <span class="aside"><button class="link" data-redoctor>Run again</button></span></h3>`;
@@ -870,6 +921,23 @@ document.addEventListener("click", async (e) => {
   if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
+  if ("updateclose" in d) { store.set("update.closed", state.snap && state.snap.updates ? state.snap.updates.latest : null); render(); return; }
+  if ("update" in d) {
+    if (state.updating) return;
+    state.updating = true; render();
+    try { await invoke("update_now"); toast("Updating Tokenhog. The app closes and opens again when it's done."); }
+    catch (e) { state.updating = false; render(); toast(String(e)); }
+    setTimeout(() => { state.updating = false; render(); }, 180000);
+    return;
+  }
+  if ("autoupdate" in d) {
+    return act(async () => {
+      const on = !(state.snap && state.snap.updates && state.snap.updates.auto);
+      state.prefs = await invoke("set_pref", { key: "update.auto", value: on });
+      await load();
+      toast(on ? "Every machine now installs new versions by itself." : "Automatic updates off.");
+    });
+  }
   if ("refresh" in d) { await load(true); toast("Up to date"); return; }
   if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
   if ("relaycancel" in d) { state.relayConfirm = null; render(); return; }

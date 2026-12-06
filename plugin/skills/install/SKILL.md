@@ -14,8 +14,15 @@ unless the user pairs machines.
 command -v tokenhog || ls ~/.local/bin/tokenhog 2>/dev/null; tokenhog --version 2>/dev/null
 ```
 
-If it's installed and the user only wanted it installed, say so and stop. To update, continue: the
-installer replaces the files and keeps the data.
+If it's installed and the user only wanted it installed, say so and stop.
+
+**To update** an installed Tokenhog (0.8 or later; `tokenhog update --check` says whether a newer
+release is out): tell the user it downloads the newest release from the project's GitHub releases,
+checks every file against the release's checksums, keeps their data and settings, and restarts the
+agent. With their yes, run `tokenhog update --yes` and stop. If `tokenhog update` doesn't exist
+(older than 0.8), continue below: the installer replaces the files and keeps the data. If the
+Claude Code plugin is behind too, tell them to run `/plugin` and restart Claude Code; you can't
+update the plugin yourself.
 
 ## 2. Say what will happen, and ask
 

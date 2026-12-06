@@ -636,7 +636,12 @@ impl Socket {
         tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
         let stream = if tls {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            // ring has no post-quantum key exchange (deprecated for that in rustls 0.23.48); aws-lc-rs
+            // would add a C toolchain to every cross-build, and what goes through the relay is
+            // already sealed end to end inside the TLS.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()?
                 .with_root_certificates(roots)
                 .with_no_client_auth();

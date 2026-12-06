@@ -627,8 +627,8 @@ Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe o
   - build and review keep that model. Routing only ever moves a subagent down. `route.keep_work_on_main` (off by default since 0.6.1) moves them up to the main model when the env var sets a cheaper one;
   - unclear tasks are left alone.
 - **A launch that names a model:** a clear lookup on a pricier model than `advise.cheaper_model` moves down (`route.lower_named`, on by default); nothing named is moved up, and other named launches are left alone. Claude often names a model out of habit, and once a session has seen a hook rewrite a launch it keeps writing the model itself.
-- **Never touched:** forks (they always run on the parent's model), built-in and plugin agents, and agents whose file sets `model:`.
-- **Auto mode:** a hook's `updatedInput` without a permission decision is denied once ("a hook changed this call's input after auto mode reviewed it") and Claude re-issues the call with the hook's input, model included. The hook never grants permissions, so this round trip stays.
+- **Never touched:** forks (they always run on the parent's model), built-in and plugin agents, and agents whose file sets `model:`. The mod below handles forks.
+- **Auto mode:** a hook's `updatedInput` without a permission decision is denied once ("a hook changed this call's input after auto mode reviewed it") and Claude re-issues the call with the hook's input, model included. The hook never grants permissions, so this round trip stays. Since 0.6.2 the mod routes instead where it runs, with no round trip.
 - **The main conversation's model:** read from the message that launches the agent, found by `tool_use_id` in the transcript. Claude Code can write that message a moment after the hook starts, so the hook waits up to 0.5 s for it.
 - **Settings:**
   - `route.by_task`: on | dry-run | off. Dry-run only records what it would do.
@@ -646,6 +646,33 @@ Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe o
 - **Found on the way:** Claude Code re-reads settings.json in open sessions. A session opened before `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` was applied ran its next subagent on Sonnet, and its shell had the variable.
   - Tracking therefore counts use in any session as a change working.
   - "Not working" is judged only on sessions opened after the change, since not every setting may apply mid-session.
+
+### The Tokenhog mod: routing at spawn, Haiku, forks (`plugin/hooks/register.ts`, built 2026-12-06)
+
+The plugin carries a Claude Code mod (a hooks module, beside its command hooks in `hooks/hooks.json`). The mod stays thin. Rules, settings and records are the binary's: `tokenhog taskmodel --from-mod` takes one JSON object (`op`: `session`, `spawn` or `fork`) and answers one. Without Tokenhog 0.6.2 or later installed the mod does nothing.
+
+Checked live on Claude Code 2.1.337 (`claude -p --plugin-dir`, Haiku as the main model, auto mode):
+- **`agent.spawn` sets the model after the permission check.** Auto mode doesn't bounce it: a subagent set to Sonnet there ran on Sonnet.
+- **A fork can't become another agent at `agent.spawn`:** "a hook's subagentType 'general-purpose' names no agent this call can dispatch".
+- **Rewriting the Agent call in `tool.call` works in the default mode; auto mode bounces it** like `updatedInput`. A refusal (`{ deny }`) isn't bounced.
+- **`$.model.fork` writes a briefing from the main conversation:** its cached prefix plus one prompt, about $0.05 on a 200k-token Opus conversation.
+
+So:
+- **Routing:** `agent.spawn` asks the binary (`decide`, as the hook). When the rules can't place a task (`skip-unclear`) and `route.haiku` is on, Claude Haiku gets the description and the first 4,000 characters (8 s timeout, about $0.0002), and the binary decides again with its answer as a hint.
+  - The rules come first: Haiku only fills in where they found nothing.
+  - Logged with `via: haiku`, and counted as `…:haiku` in `hook_events`.
+  - The mod routes only where the routing hook is installed (routing stays opt-in). `session.start` writes `mod-sessions/<session id>`, and the hook steps aside for those sessions.
+- **Forks of the main conversation:**
+  - Under `route.fork_min_tokens` (50k) they run as asked.
+  - Above it, `route.fork` decides: `ask` (the default), `summary`, `fresh` or `copy`.
+  - `ask` puts one question to the user for a batch of forks (the answer holds for 60 s). It offers fresh with a briefing (recommended), copy, or always fresh. Dismissed, or with nobody to ask (`-p`), the fork runs.
+  - `summary` and `fresh` refuse the fork, telling Claude to start a general-purpose subagent with a self-contained prompt. For `summary` the mod starts the briefing as it refuses. At spawn it puts the briefing in front of the new prompt, matched by description, else the newest refusal within 2 minutes; then the subagent is routed like any other.
+  - Forks started inside a subagent are left alone: `$.model.fork` forks only the main conversation.
+  - Each outcome is logged as `fork-summary`, `fork-fresh` or `fork-copy`.
+- **Checked end to end:** a Haiku session was told a project name and a deadline, then asked to fork a subagent to recall them.
+  - Claude re-sent the same thin prompt as a general-purpose agent, which started with the briefing ("Quillmere, March 3.") and answered right.
+  - In the run before the briefing was added, the same re-sent prompt got "nothing in this conversation names a project".
+- **Team and Enterprise sign-ins with the built-in guard don't run user-installed mods.** There the hook still routes (with the auto-mode round trip), and forks run as asked.
 
 ## Context filtering (`filter.rs`)
 

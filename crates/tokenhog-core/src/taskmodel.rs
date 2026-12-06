@@ -5,18 +5,21 @@
 //! whatever they are asked to do. The hook reads the task (description and prompt) and:
 //!
 //! - **gather** (research, search, look up, collect, summarise): the cheaper model
-//!   (`advise.cheaper_model`), never one above the main conversation's;
+//!   (`advise.cheaper_model`), never one above what the subagent would get anyway;
 //! - **build** (edit, fix, implement, write, migrate…) and **review** (review, audit,
-//!   debug, diagnose, design…): the main conversation's model, even when
-//!   `CLAUDE_CODE_SUBAGENT_MODEL` would move them down (`route.keep_work_on_main`);
-//! - anything unclear: left alone.
+//!   debug, diagnose, design…): the model it would get anyway (`route.keep_work_on_main`
+//!   moves them up to the main conversation's);
+//! - anything unclear: left alone, or decided with Claude Haiku's read in the mod.
 //!
 //! Building and reviewing win over gathering ("research the bug, then fix it" is build),
-//! and negated verbs don't count ("do not edit anything" is not build). It never touches
-//! a launch that names its model, forks, built-in agents, or agents whose file sets
-//! `model:`. A subagent starts a fresh context, so its model costs no cache.
+//! and negated verbs don't count ("do not edit anything" is not build). A launch that names
+//! its model moves only when it's a clear lookup on a pricier model (`route.lower_named`);
+//! forks, built-in agents and agents whose file sets `model:` are never touched. A subagent starts a fresh context, so its model costs no cache.
 //! Checked on 2.1.335: `updatedInput` with a `model` changes the model the subagent runs on,
 //! without a permission decision.
+//!
+//! Where the Tokenhog mod runs (see `from_mod`), it routes at `agent.spawn` instead, and this
+//! hook steps aside.
 //!
 //! Each decision goes to `taskmodel.jsonl`, and the agent copies it into `hook_events`
 //! (kind `taskmodel`) for tracking.
@@ -296,6 +299,9 @@ pub struct Event {
     /// the model it runs on after the hook
     pub model: String,
     pub description: String,
+    /// how the kind was found when not by the rules: `haiku`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
 }
 
 pub struct Decision {
@@ -303,6 +309,20 @@ pub struct Decision {
     /// the launch input with `model` set, when the hook changes it
     pub input: Option<Value>,
     pub message: Option<String>,
+}
+
+fn event(session_id: &str, desc: &str, now: i64) -> Event {
+    Event {
+        ts: chrono::DateTime::from_timestamp_millis(now * 1000 + chrono::Utc::now().timestamp_subsec_millis() as i64)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_default(),
+        session_id: session_id.to_owned(),
+        kind: String::new(),
+        action: String::new(),
+        model: String::new(),
+        description: desc.chars().take(80).collect(),
+        via: String::new(),
+    }
 }
 
 fn title(m: &str) -> String {
@@ -317,16 +337,13 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
     let s = |k: &str| ti.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
     let (desc, prompt, ty) = (s("description"), s("prompt"), s("subagent_type"));
     let ty = if ty.is_empty() { "general-purpose".to_owned() } else { ty };
-    let mut ev = Event {
-        ts: chrono::DateTime::from_timestamp_millis(now * 1000 + chrono::Utc::now().timestamp_subsec_millis() as i64)
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            .unwrap_or_default(),
-        session_id: v.get("session_id").and_then(Value::as_str).unwrap_or("").to_owned(),
-        kind: String::new(),
-        action: String::new(),
-        model: String::new(),
-        description: desc.chars().take(80).collect(),
-    };
+    let mut ev = event(v.get("session_id").and_then(Value::as_str).unwrap_or(""), &desc, now);
+    // Haiku's read of a task the rules couldn't place (from the mod); the rules still come first.
+    let hint = v.get("hint").and_then(Value::as_str).filter(|h| !h.is_empty());
+    if hint.is_some() {
+        ev.via = "haiku".into();
+    }
+    let hint = hint.and_then(Kind::parse);
     let skip = |mut ev: Event, why: &str| {
         ev.action = format!("skip-{why}");
         Decision { event: ev, input: None, message: None }
@@ -342,7 +359,7 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
         // Claude named a model. Only a clear lookup on a pricier one than it needs moves down;
         // nothing named is ever moved up.
         let cheap = p.choice("advise.cheaper_model");
-        let kind = classify(&desc, &prompt);
+        let kind = classify(&desc, &prompt).or(hint);
         let lower = p.bool("route.lower_named")
             && kind == Some(Kind::Gather)
             && rank(&crate::pricing::family(&named)).zip(rank(&cheap)).is_some_and(|(n, c)| n > c);
@@ -360,7 +377,7 @@ pub fn decide(v: &Value, p: &Prefs, parent: Option<&str>, env: Option<&str>, fil
         }
     }
     let Some(parent) = parent.filter(|m| rank(m).is_some()) else { return skip(ev, "parent-unknown") };
-    let Some(kind) = classify(&desc, &prompt) else { return skip(ev, "unclear") };
+    let Some(kind) = classify(&desc, &prompt).or(hint) else { return skip(ev, "unclear") };
     ev.kind = kind.as_str().to_owned();
     let default = env.filter(|m| rank(m).is_some()).unwrap_or(parent);
     let target = match kind {
@@ -409,6 +426,9 @@ fn run(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>) -> Opti
     if !matches!(v.get("tool_name").and_then(Value::as_str), Some("Agent" | "Task")) {
         return None;
     }
+    if mod_owns(home, v.get("session_id").and_then(Value::as_str).unwrap_or("")) {
+        return None; // the Tokenhog mod routes this session's subagents, after the permission check
+    }
     let ty = v.get("tool_input").and_then(|t| t.get("subagent_type")).and_then(Value::as_str).unwrap_or("general-purpose");
     let cwd = v.get("cwd").and_then(Value::as_str).map(Path::new);
     let file_model = if ty == "general-purpose" || ty == "fork" { None } else { agent_file_model(ty, cwd) };
@@ -426,6 +446,109 @@ fn run(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>) -> Opti
     (out != json!({})).then(|| out.to_string())
 }
 
+// ---- the Tokenhog mod (plugin/hooks/register.ts)
+//
+// A Claude Code mod hears `agent.spawn` after the permission check, so the model it sets is
+// never bounced by auto mode, and it can ask Haiku and the user. It calls `tokenhog
+// taskmodel --from-mod` with one JSON object; `op` says what for:
+// - `session`: this session is the mod's; the PreToolUse hook steps aside for it;
+// - `spawn`: a subagent's model (as `decide`), and whether to ask Haiku first;
+// - `fork`: what to do with a fork of a big conversation, or (with `choice`) what was done.
+
+fn session_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn mod_owns(home: &Path, session_id: &str) -> bool {
+    session_ok(session_id) && home.join("mod-sessions").join(session_id).exists()
+}
+
+fn mark_session(home: &Path, session_id: &str) {
+    if !session_ok(session_id) {
+        return;
+    }
+    let dir = home.join("mod-sessions");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(session_id), b"");
+    let month = std::time::Duration::from_secs(30 * 86_400);
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > month)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// One call from the mod: JSON in, JSON out (`{}` when there's nothing to do).
+pub fn from_mod(input: &str, p: &Prefs, home: &Path, now: i64) -> String {
+    mod_call(input, p, home, now, env_subagent_model(), hook_installed()).to_string()
+}
+
+/// Routing is opt-in: the mod picks models only where the user installed the routing hook
+/// (`tokenhog route`, or the recommendation's fix), which then steps aside for it.
+fn hook_installed() -> bool {
+    let v: Value = std::fs::read_to_string(crate::paths::claude_settings())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    v["hooks"]["PreToolUse"].as_array().is_some_and(|a| {
+        a.iter().any(|m| m["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(is_ours))))
+    })
+}
+
+fn mod_call(input: &str, p: &Prefs, home: &Path, now: i64, env: Option<&str>, routed: bool) -> Value {
+    let Ok(m) = serde_json::from_str::<Value>(input) else { return json!({}) };
+    let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    match s("op").as_str() {
+        "session" => {
+            mark_session(home, &s("session_id"));
+            json!({})
+        }
+        "fork" => {
+            let mut ev = event(&s("session_id"), &s("description"), now);
+            if let Some(c) = m.get("choice").and_then(Value::as_str) {
+                if matches!(c, "summary" | "fresh" | "copy") {
+                    ev.action = format!("fork-{c}");
+                    log(home, &ev);
+                }
+                return json!({});
+            }
+            let tokens = m.get("context_tokens").and_then(Value::as_f64).unwrap_or(0.0);
+            let mode = if tokens < p.num("route.fork_min_tokens") { "copy".to_owned() } else { p.choice("route.fork") };
+            if mode != "ask" {
+                ev.action = format!("fork-{mode}");
+                log(home, &ev);
+            }
+            json!({ "mode": mode })
+        }
+        "spawn" if !routed => json!({}),
+        "spawn" => {
+            let ty = Some(s("subagent_type")).filter(|t| !t.is_empty()).unwrap_or_else(|| "general-purpose".into());
+            let v = json!({
+                "session_id": s("session_id"),
+                "hint": s("hint"),
+                "tool_input": { "description": s("description"), "prompt": s("prompt"), "subagent_type": ty, "model": s("model") },
+            });
+            let cwd = Some(s("cwd")).filter(|c| !c.is_empty()).map(PathBuf::from);
+            let file_model = if ty == "general-purpose" { None } else { agent_file_model(&ty, cwd.as_deref()) };
+            let fam = crate::pricing::family(&s("parent_model"));
+            let parent = MODELS.iter().find(|x| **x == fam).copied();
+            let d = decide(&v, p, parent, env, file_model, now);
+            let haiku = d.event.action == "skip-unclear" && s("hint").is_empty() && p.bool("route.haiku");
+            if !haiku {
+                log(home, &d.event);
+            }
+            json!({
+                "model": d.input.as_ref().and_then(|i| i.get("model")).cloned().unwrap_or(Value::Null),
+                "haiku": haiku,
+                "message": d.message.filter(|_| p.bool("route.by_task_notice")),
+            })
+        }
+        _ => json!({}),
+    }
+}
+
 /// Copy new lines of `taskmodel.jsonl` into `hook_events`.
 pub fn ingest_log(conn: &Connection) -> anyhow::Result<usize> {
     let p = crate::paths::tokenhog_home().join("taskmodel.jsonl");
@@ -438,7 +561,10 @@ pub fn ingest_log(conn: &Connection) -> anyhow::Result<usize> {
     let mut n = 0;
     for line in chunk[..end].split(|b| *b == b'\n') {
         let Ok(e) = serde_json::from_slice::<Event>(line) else { continue };
-        let action = format!("{}:{}:{}", e.action, e.kind, e.model);
+        let mut action = format!("{}:{}:{}", e.action, e.kind, e.model);
+        if !e.via.is_empty() {
+            action = format!("{action}:{}", e.via);
+        }
         n += conn.execute(
             "INSERT OR IGNORE INTO hook_events (ts, session_id, kind, action, value) VALUES (?1, ?2, 'taskmodel', ?3, NULL)",
             rusqlite::params![e.ts, e.session_id, action],
@@ -595,6 +721,61 @@ mod tests {
         assert!(out.get("hookSpecificOutput").unwrap().get("permissionDecision").is_none(), "never decides permissions");
         let logged = std::fs::read_to_string(dir.join("taskmodel.jsonl")).unwrap();
         assert!(logged.contains("\"action\":\"set\"") && !logged.contains("tokio docs"), "the prompt isn't logged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mod_calls() {
+        let dir = std::env::temp_dir().join(format!("th-taskmodel-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = prefs(json!({}));
+        let call = |v: &Value, p: &Prefs| mod_call(&v.to_string(), p, &dir, 1_800_000_000, None, true);
+        let spawn = |desc: &str, prompt: &str| {
+            json!({"op": "spawn", "session_id": "s1", "description": desc, "prompt": prompt, "parent_model": "claude-opus-5-5"})
+        };
+        // a clear lookup moves down; no need for Haiku
+        let out = call(&spawn("Docs lookup", "Search the web for tokio docs."), &p);
+        assert_eq!((out["model"].as_str(), out["haiku"].as_bool()), (Some("sonnet"), Some(false)));
+        // unclear: ask Haiku first, then decide with its read
+        let unclear = spawn("x", "Make it nicer");
+        let out = call(&unclear, &p);
+        assert_eq!((out["model"].is_null(), out["haiku"].as_bool()), (true, Some(true)));
+        let mut h = unclear.clone();
+        h["hint"] = json!("gather");
+        assert_eq!(call(&h, &p)["model"], "sonnet");
+        h["hint"] = json!("unclear");
+        let out = call(&h, &p);
+        assert_eq!((out["model"].is_null(), out["haiku"].as_bool()), (true, Some(false)), "Haiku can't tell either: left alone");
+        // the rules come first: a fix stays where it is whatever Haiku says
+        let mut fix = spawn("Fix the parser", "Fix the bug in parser.rs");
+        fix["hint"] = json!("gather");
+        assert!(call(&fix, &p)["model"].is_null());
+        assert_eq!(call(&unclear, &prefs(json!({"route.haiku": false})))["haiku"], false);
+        assert!(call(&spawn("Docs lookup", "Search the web for tokio docs."), &prefs(json!({"route.by_task": "dry-run"})))["model"].is_null());
+        // forks: small conversations fork as asked; big ones by route.fork
+        let fork = |t: f64| json!({"op": "fork", "session_id": "s1", "description": "Try the other fix", "context_tokens": t});
+        assert_eq!(call(&fork(10_000.0), &p)["mode"], "copy");
+        assert_eq!(call(&fork(200_000.0), &p)["mode"], "ask");
+        assert_eq!(call(&fork(200_000.0), &prefs(json!({"route.fork": "summary"})))["mode"], "summary");
+        assert_eq!(call(&json!({"op": "fork", "session_id": "s1", "choice": "fresh"}), &p), json!({}));
+        let logged = std::fs::read_to_string(dir.join("taskmodel.jsonl")).unwrap();
+        assert!(logged.contains("\"via\":\"haiku\"") && logged.contains("fork-summary") && logged.contains("fork-fresh"));
+        assert!(!logged.contains("tokio docs") && !logged.contains("nicer"), "prompts aren't logged");
+        assert_eq!(logged.lines().filter(|l| l.contains("\"description\":\"x\"")).count(), 3, "the Haiku round trips log once each");
+        // the session is the mod's: the PreToolUse hook steps aside
+        let mut v = input("Docs lookup", "Search the web for tokio docs.", "general-purpose", None);
+        v["session_id"] = json!("s1");
+        assert!(!mod_owns(&dir, "s1"));
+        call(&json!({"op": "session", "session_id": "s1"}), &p);
+        assert!(mod_owns(&dir, "s1"));
+        assert!(run(&v.to_string(), &p, &dir, 0, None).is_none());
+        call(&json!({"op": "session", "session_id": "../x"}), &p);
+        assert!(!dir.join("x").exists() && !mod_owns(&dir, "../x"));
+        assert_eq!(call(&json!({"op": "nonsense"}), &p), json!({}));
+        assert_eq!(mod_call("not json", &p, &dir, 0, None, true), json!({}));
+        let lookup = spawn("Docs lookup", "Search the web for tokio docs.").to_string();
+        assert_eq!(mod_call(&lookup, &p, &dir, 0, None, false), json!({}), "no routing hook installed: no routing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

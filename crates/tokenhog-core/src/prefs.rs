@@ -139,6 +139,13 @@ pub const ALL: &[Pref] = &[
            help: "Off: routing only ever moves a subagent down. On: building, fixing and reviewing run on your main model even when CLAUDE_CODE_SUBAGENT_MODEL sets a cheaper one.", def: Def::Bool(false) },
     Pref { key: "route.lower_named", section: "Model routing", label: "Move lookups down even when Claude names a model",
            help: "When Claude asks for a pricier model than the cheaper one for a clear lookup or research task, run it on the cheaper one. A model Claude names is never moved up.", def: Def::Bool(true) },
+    Pref { key: "route.haiku", section: "Model routing", label: "Ask Haiku when a task is unclear",
+           help: "With the Tokenhog mod in Claude Code: when the rules can't tell what a subagent is for, Claude Haiku reads its description and the start of its task and says, through your own Claude Code (a small fraction of a cent each).", def: Def::Bool(true) },
+    Pref { key: "route.fork", section: "Model routing", label: "When Claude forks a big conversation",
+           help: "A fork starts with a copy of the whole conversation and runs on your main model. With the Tokenhog mod: ask asks you each time; summary starts a fresh subagent instead, with a briefing written from the conversation; fresh starts one with only the task Claude writes for it; copy lets the fork run.",
+           def: Def::Choice { v: "ask", options: &["ask", "summary", "fresh", "copy"] } },
+    Pref { key: "route.fork_min_tokens", section: "Model routing", label: "Big conversation means",
+           help: "Smaller conversations fork as Claude asks.", def: n(50_000.0, 0.0, 1_000_000.0, "tokens") },
     Pref { key: "route.by_task_notice", section: "Model routing", label: "Say when it changes a subagent's model",
            help: "A one-line notice in Claude Code, such as “Docs lookup” runs on Sonnet (looking things up).", def: Def::Bool(true) },
     // ---- privacy

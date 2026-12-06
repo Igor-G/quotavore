@@ -228,6 +228,9 @@ enum Cmd {
         /// Classify tasks instead: JSON lines of {"description", "prompt"} in, one kind per line out.
         #[arg(long, hide = true)]
         classify: bool,
+        /// A call from the Tokenhog mod in Claude Code: one JSON object in, one out.
+        #[arg(long, hide = true)]
+        from_mod: bool,
     },
 }
 
@@ -1021,10 +1024,13 @@ fn main() {
             Ok(())
         }
         Cmd::Filter { preview: Some(p) } => filter_preview(&p),
-        Cmd::Taskmodel { classify } => {
+        Cmd::Taskmodel { classify, from_mod } => {
             let mut input = String::new();
             if std::io::stdin().read_to_string(&mut input).is_ok() {
-                if classify {
+                if from_mod {
+                    let prefs = tokenhog_core::prefs::Prefs::load();
+                    println!("{}", tokenhog_core::taskmodel::from_mod(&input, &prefs, &paths::tokenhog_home(), chrono::Utc::now().timestamp()));
+                } else if classify {
                     for l in input.lines() {
                         let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
                         let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();

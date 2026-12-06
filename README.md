@@ -6,8 +6,9 @@
 
 Tokenhog tracks what your Claude subscription and Claude Code usage costs, shows how close you are to
 your plan limits, and tells you what to change to spend less. It runs on your own machines, needs no
-account and sends nothing to anyone unless you pair machines through the relay (end-to-end encrypted) or
-turn on smart trim.
+account and sends nothing to anyone unless you pair machines through the relay (end-to-end encrypted),
+turn on smart trim, or let the plugin ask Claude Haiku about a subagent's task (through your own Claude
+Code, about a task that is on its way to Claude anyway).
 
 - **Plan meter with pace.** Your 5-hour and weekly limits in the menu bar, with a warning when you're
   on track to hit one before it resets.
@@ -20,9 +21,9 @@ turn on smart trim.
   and MCP servers) with an estimated weekly saving. Every change is previewed, backed up and reversible.
 - **Proof that a fix worked.** Each applied fix is measured against your own baseline, with a range,
   a verdict and checks that quality didn't drop.
-- **Zero token cost.** Recommendations are rule-based and never call a model. The one exception is
+- **Zero token cost.** Recommendations are rule-based and never call a model. The exceptions are
   smart trim, which asks Claude Haiku what to cut from a long conversation (about $0.002 a call) and
-  is off until you turn it on.
+  is off until you turn it on, and the plugin's subagent checks below (a fraction of a cent each).
 
 ## How it's different
 
@@ -66,6 +67,22 @@ where you sign in with that claude.ai account (Claude Code 2.1.273 or later; not
 API key). On a machine that doesn't have Tokenhog yet, a new session says so once a day, and "install
 Tokenhog" does the rest. It never installs anything without a yes, and it stays quiet in Cowork and
 cloud sessions, which run in a VM rather than on your computer.
+
+**What the plugin does in your sessions** (Claude Code 2.1.337 or later, with Tokenhog 0.6.2 or later
+installed):
+
+- **Each subagent on the model its task needs.** Once you apply the "Subagent lookups and research"
+  recommendation (in the app, or with `tokenhog apply`), lookups and research move to your cheaper
+  model when they start; building, fixing and reviewing stay where they are. When the rules can't tell
+  what a task is, Claude Haiku reads its description and the start of the task and says
+  (`route.haiku`). Nothing is ever moved to a pricier model.
+- **Forks of big conversations.** A fork starts with a copy of the whole conversation and runs on your
+  main model. Above 50k tokens (`route.fork_min_tokens`) the plugin asks whether to start a fresh
+  subagent with a short briefing written from the conversation instead (`route.fork`: ask, summary,
+  fresh or copy). Fresh subagents then get routed like any other.
+
+Team and Enterprise sign-ins that only allow approved plugin code skip these two; the rest of the
+plugin works the same.
 
 **Organisations** (Team or Enterprise): an Owner can make the plugin available to members, or install
 it for them by default, under Organization settings > Plugins & skills. It can also be set through
@@ -113,7 +130,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.1 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.2 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)

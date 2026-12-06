@@ -11,9 +11,9 @@
         "source": "git-subdir",
         "url": "Igor-G/tokenhog",
         "path": "plugin",
-        "ref": "v0.6.1"
+        "ref": "v0.6.2"
       },
-      "description": "Install Tokenhog (where your Claude tokens go) and pair this machine with your main one using a short code."
+      "description": "Install Tokenhog (where your Claude tokens go), pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations."
     }
   ]
 }

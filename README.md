@@ -98,7 +98,7 @@ System Settings › Privacy & Security. The install script doesn't run into this
 You need a recent stable [Rust](https://rustup.rs) toolchain.
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.5.0 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.6.0 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)
@@ -164,15 +164,16 @@ tokenhog relay enable     # on the main machine
 ```
 
 This creates a mailbox on [relay.tokenhog.dev](https://github.com/Igor-G/tokenhog-relay), a small
-open-source service on Cloudflare. Paired machines then send there first, every 5 minutes, and the
-main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
+open-source service on Cloudflare. Paired machines then send there first, at most every 30
+minutes, and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
 
 - **What the relay sees:** sealed batches, a random mailbox id, each machine's random id, sizes and
   times. Batches are encrypted with each machine's own key before they leave it, and the relay
   holds only hashes of the keys that let a machine send or the main machine collect. It can't
   read your usage, and it can't add to it.
 - **What it keeps:** a batch until the main machine collects it, at most 7 days. Each machine may
-  have 2 MB waiting; beyond that it keeps the data itself until there's room. A machine that
+  have 1 MB waiting; beyond that it keeps the data itself until there's room. If a batch is
+  dropped after 7 days, the machine sends that data again: nothing is skipped. A machine that
   can reach the main machine directly sends there when the relay can't take a batch.
 - **Pairing across the internet:** with a relay, codes get a number in front, like
   `42-K7QM-4TZP`, and work from any network for 10 minutes. Only the number reaches the relay;

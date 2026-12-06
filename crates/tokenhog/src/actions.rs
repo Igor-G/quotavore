@@ -5,6 +5,7 @@ use anyhow::Result;
 
 use tokenhog_core::actions::{self as core, Outcome};
 use tokenhog_core::advise::{Basis, Tier};
+use tokenhog_core::transcript::printable;
 use tokenhog_core::{db, paths};
 
 fn money(x: f64) -> String {
@@ -43,16 +44,17 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
         let tier = match f.tier { Tier::Auto => "auto", Tier::Review => "review", Tier::Advice => "advice" };
         let basis = match f.basis { Basis::Measured => "measured", Basis::Modelled => "estimated" };
         let saves = f.saving_usd_week.map(|s| format!("  saves ≈{}/wk{} ({basis})", money(s), pts(s, r.usd_per_pt))).unwrap_or_default();
-        println!("\n{:>2}. [{tier}] {}{saves}", i + 1, f.title);
+        // titles and evidence quote transcripts (skill names, task descriptions): printable only
+        println!("\n{:>2}. [{tier}] {}{saves}", i + 1, printable(&f.title));
         for e in &f.evidence {
-            println!("      · {e}");
+            println!("      · {}", printable(e));
         }
-        println!("      fix: {}", f.fix);
+        println!("      fix: {}", printable(&f.fix));
         if !f.changes.is_empty() {
             if core::is_active(&journal, &f.id) {
                 println!("      (applied earlier: see `tokenhog applied`)");
             } else if let Some(on) = core::elsewhere(f, r.scope.as_ref(), &tokenhog_core::config::machine_name()) {
-                let on = if on.is_empty() { "each machine it comes from".to_owned() } else { on.join(", ") };
+                let on = if on.is_empty() { "each machine it comes from".to_owned() } else { printable(&on.join(", ")).into_owned() };
                 println!("      → apply on {on}: it changes files on the machine its sessions ran on");
             } else {
                 println!("      → tokenhog apply {}      (preview: --dry-run)", i + 1);
@@ -67,7 +69,7 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
 
 pub fn apply(sel: &str, dry_run: bool, days: i64) -> Result<()> {
     let f = core::find(sel, days)?;
-    println!("{} {}", if dry_run { "preview:" } else { "applying:" }, f.title);
+    println!("{} {}", if dry_run { "preview:" } else { "applying:" }, printable(&f.title));
     let mut log = Vec::new();
     let res = core::record(&f, false, dry_run, &mut log);
     print_log(&log);
@@ -130,7 +132,7 @@ pub fn applied() -> Result<()> {
             _ if a.changes.is_empty() => "tracking".into(),
             _ => "active".into(),
         };
-        println!("{}  {}{}  [{state}]  {}", a.id, a.finding, if a.auto { " (auto)" } else { "" }, a.title);
+        println!("{}  {}{}  [{state}]  {}", a.id, a.finding, if a.auto { " (auto)" } else { "" }, printable(&a.title));
         for c in &a.changes {
             if c.path.is_empty() {
                 println!("      wrote {}", c.file);

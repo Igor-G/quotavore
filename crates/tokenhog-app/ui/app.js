@@ -189,8 +189,14 @@ function sessionDetail(sid, i, project, machine, now, extra = "", label = "") {
     ${i.recent && i.recent.length ? `<div class="label">Recent steps</div><div class="steps">${i.recent.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : ""}
     ${facts ? `<div class="facts">${esc(facts)}</div>` : ""}
     <div class="path">${esc(home(project))}${i.branch ? " · " + esc(i.branch) : ""}${machine ? " · " + esc(machine) : ""}</div>
-    <div class="cmd"><code>claude --resume ${esc(sid)}</code><button class="btn" data-copy="claude --resume ${esc(sid)}">Copy</button></div>
+    ${plainId(sid) ? `<div class="cmd"><code>claude --resume ${esc(sid)}</code><button class="btn" data-copy="claude --resume ${esc(sid)}">Copy</button></div>` : ""}
   </div>`;
+}
+
+// Only a plain session ID goes into a command someone will paste into a shell (Tokenhog refuses
+// others when it reads transcripts; this keeps an older database's rows out too).
+function plainId(sid) {
+  return typeof sid === "string" && /^[0-9A-Za-z_-]{1,64}$/.test(sid);
 }
 
 // A session's own soft colour, the same everywhere it shows: hues that don't read as a state.

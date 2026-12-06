@@ -9,11 +9,14 @@
 //! kept in config as `hub.urls`. When the address in use stops answering, the others
 //! are tried and the first that works becomes the address in use.
 //!
-//! With a relay (`hub.relay`), batches go there first, every 5 minutes, compressed and
-//! sealed. The hub collects them when it's awake and leaves a sealed receipt; only then do the
-//! watermarks move. If the relay is full or can't be reached, the batch goes directly instead;
-//! if neither works it stays here. A machine paired through the relay starts with its last 3
-//! days (`hub.since`).
+//! With a relay (`hub.relay`), batches go there first, at most every 30 minutes, compressed and
+//! sealed. Each batch says where it starts and ends (`from`/`to`, per table). The hub collects
+//! them when it's awake and leaves a sealed receipt saying how far it has everything from this
+//! machine (`marks`); only then do the watermarks move, to exactly there. A batch the hub didn't
+//! take (one before it never arrived, say, because the relay dropped it after a week) is sent
+//! again from the hub's marks, never skipped. If the relay is full or can't be reached, the batch
+//! goes directly instead; if neither works it stays here. A machine paired through the relay
+//! starts with its last 3 days (`hub.since`).
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -26,12 +29,14 @@ use tokenhog_core::wire::{aad, key_from_hex, open_json, open_json_relayed, seal_
 use tokenhog_core::db;
 
 const BATCH: usize = 2000;
+/// A batch's JSON, before sealing, stays under this: the hub opens nothing larger.
+const MAX_PLAIN: usize = tokenhog_core::wire::MAX_PLAIN as usize / 2;
 /// How often a machine sends through the relay while it has something new (each send uses
-/// part of the relay's shared daily allowance), checks for receipts while it waits for some,
-/// and, after the relay refused or failed, sends directly before trying it again.
-/// 5 minutes; `TOKENHOG_RELAY_EVERY_S` changes it for tests.
+/// part of the relay's shared daily allowance, which every Tokenhog user shares), checks for
+/// receipts while it waits for some, and, after the relay refused or failed, sends directly
+/// before trying it again. 30 minutes; `TOKENHOG_RELAY_EVERY_S` changes it for tests.
 fn relay_every() -> Duration {
-    let s = std::env::var("TOKENHOG_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let s = std::env::var("TOKENHOG_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
     Duration::from_secs(s)
 }
 /// The batch counter lives with the watermarks.
@@ -191,8 +196,13 @@ impl Shipper {
 
     /// One relay round: settle receipts, then send the next batch if there's something new.
     fn ship_relay(&mut self, conn: &Connection, machine: &str) -> Result<Relayed> {
-        // the relay drops what waited a week; send it again
-        conn.execute("DELETE FROM relay_out WHERE sent_at < ?1", [now() - relay::EXPIRY_S])?;
+        // the relay drops what waited a week: start again from what the hub confirmed (later
+        // batches still waiting would follow on from the dropped one, so they go again too)
+        let stale: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM relay_out WHERE sent_at < ?1)", [now() - relay::EXPIRY_S], |r| r.get(0))?;
+        if stale {
+            eprintln!("tokenhog agent: batches waited in the relay for a week; sending them again");
+            conn.execute("DELETE FROM relay_out", [])?;
+        }
         let pending: Option<String> = conn.query_row("SELECT marks FROM relay_out ORDER BY batch DESC LIMIT 1", [], |r| r.get(0)).optional()?;
         let sent: Map<String, Value> = pending.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
         let mut from: Vec<(&str, i64)> = Vec::new();
@@ -214,8 +224,9 @@ impl Shipper {
             let batch = db::ship_watermark(conn, COUNTER)? + 1;
             let mut body = body;
             body["batch"] = json!(batch);
+            let plain = serde_json::to_vec(&body)?.len();
             let sealed = seal_json_z(&self.hub.key, &aad("ingest", &self.hub.machine_id), &body, now());
-            if sealed.len() <= relay::MAX_ITEM - 1024 || limit <= 25 {
+            if (sealed.len() <= relay::MAX_ITEM - 1024 && plain <= MAX_PLAIN) || limit <= 25 {
                 break (sealed, marks, total);
             }
             limit /= 2;
@@ -235,36 +246,29 @@ impl Shipper {
         Ok(Relayed::Sent(total, total >= limit))
     }
 
-    /// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows).
+    /// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows). The body says
+    /// where it starts and ends (`from`, `to`), so the hub can tell if anything before it is missing.
     fn export(&self, conn: &Connection, machine: &str, from: &[(&str, i64)], limit: usize) -> Result<(Value, Map<String, Value>, usize)> {
-        let (mut tables, mut marks, mut total) = (Map::new(), Map::new(), 0);
-        for (t, after) in from {
-            marks.insert((*t).to_owned(), json!(after));
-            if total >= limit {
-                continue;
-            }
-            let filter = self.since.map(|s| since_filter(conn, t, s)).transpose()?.unwrap_or_default();
-            let (rows, max) = db::export_rows(conn, t, *after, limit - total, &filter)?;
-            if !rows.is_empty() {
-                total += rows.len();
-                tables.insert((*t).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
-                marks.insert((*t).to_owned(), json!(max));
-            }
-        }
-        let quoted = machine.replace('\'', "''");
-        let (live, _) = db::export_rows(conn, "live", 0, 500, &format!("AND machine = '{quoted}'"))?;
-        Ok((json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION") }), marks, total))
+        export(conn, machine, from, limit, self.since)
     }
 
-    /// The hub's receipts: move the watermarks to where the newest confirmed batch left them.
+    /// The hub's receipts. From a 0.6 hub a receipt says how far it has everything (`marks`): the
+    /// watermarks move to exactly there. A receipt is kept in the relay until the next replaces
+    /// it, so the same one is read again and again: that changes nothing.
     fn settle(&mut self, conn: &Connection, receipts: Vec<(i64, Vec<u8>)>) -> Result<()> {
-        let Some(upto) = receipts.iter().map(|(s, _)| *s).max() else { return Ok(()) };
         for (_, data) in receipts {
             let Some((_, body)) = open_json_relayed(&self.hub.key, &aad("ingest-ok", &self.hub.machine_id), &data) else {
                 eprintln!("tokenhog agent: a receipt failed authentication; ignored");
                 continue;
             };
-            let Some(top) = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max()) else { continue };
+            let top = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max());
+            if let Some(hub) = body.get("marks").and_then(Value::as_object) {
+                settle_marks(conn, hub, top)?;
+                self.remember_urls(&body);
+                continue;
+            }
+            // a hub from before 0.6: jump to where its newest confirmed batch left off
+            let Some(top) = top else { continue };
             let marks: Option<String> = conn.query_row("SELECT marks FROM relay_out WHERE batch <= ?1 ORDER BY batch DESC LIMIT 1", [top], |r| r.get(0)).optional()?;
             if let Some(m) = marks.and_then(|m| serde_json::from_str::<Map<String, Value>>(&m).ok()) {
                 for (t, v) in m {
@@ -277,7 +281,7 @@ impl Shipper {
             conn.execute("DELETE FROM relay_out WHERE batch <= ?1", [top])?;
             self.remember_urls(&body);
         }
-        self.relay.as_ref().unwrap().ack(upto)
+        Ok(())
     }
 
     /// The address in use failed: is the hub answering at another one it advertised? Only an
@@ -298,9 +302,12 @@ impl Shipper {
     fn proves_hub(&self, url: &str) -> bool {
         let id = self.hub.machine_id.clone();
         let t = now();
-        let body = seal_json(&self.hub.key, &aad("ping", &id), &json!({}), t);
+        let nonce = tokenhog_core::wire::hex(&tokenhog_core::wire::random_bytes::<16>());
+        let body = seal_json(&self.hub.key, &aad("ping", &id), &json!({ "nonce": nonce }), t);
         match tokenhog_core::net::request_url("POST", &format!("{}/v1/ping", url.trim_end_matches('/')), &[("X-Tokenhog-Machine", &id)], &body, Duration::from_secs(6)) {
-            Ok((200, resp)) => open_json(&self.hub.key, &aad("pong", &id), &resp, t).is_some(),
+            // a 0.5 hub doesn't echo the nonce; a newer one must echo this one
+            Ok((200, resp)) => open_json(&self.hub.key, &aad("pong", &id), &resp, t)
+                .is_some_and(|p| p.get("nonce").is_none_or(|n| n.as_str() == Some(nonce.as_str()))),
             _ => false,
         }
     }
@@ -339,51 +346,104 @@ impl Shipper {
 
     fn ship_once(&mut self, conn: &Connection, machine: &str) -> Result<(usize, bool)> {
         anyhow::ensure!(!self.hub.url.is_empty(), "no direct address for the hub");
-        let mut tables = Map::new();
-        let mut marks: Vec<(&str, i64)> = Vec::new();
-        let mut total = 0;
-        for t in db::SHIP_TABLES {
-            if total >= BATCH {
-                break;
-            }
-            let after = db::ship_watermark(conn, t)?;
-            // the same "only the last days" as through the relay, when it was set at joining
-            let filter = self.since.map(|s| since_filter(conn, t, s)).transpose()?.unwrap_or_default();
-            let (rows, max) = db::export_rows(conn, t, after, BATCH - total, &filter)?;
-            if !rows.is_empty() {
-                total += rows.len();
-                tables.insert((*t).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
-                marks.push((t, max));
-            }
-        }
+        let from: Vec<(&str, i64)> = db::SHIP_TABLES.iter().map(|t| Ok((*t, db::ship_watermark(conn, t)?))).collect::<Result<_>>()?;
         let live_due = self.last_live.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        if total == 0 && !live_due {
-            return Ok((0, false));
-        }
-        let quoted = machine.replace('\'', "''");
-        let (live, _) = db::export_rows(conn, "live", 0, 500, &format!("AND machine = '{quoted}'"))?;
+        let id = self.hub.machine_id.clone();
         // a fresh nonce the hub echoes in its sealed reply: an earlier reply replayed by someone
         // in the path can't confirm this batch
         let nonce = tokenhog_core::wire::hex(&tokenhog_core::wire::random_bytes::<16>());
-        let body = json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION"), "nonce": nonce });
-
-        let id = self.hub.machine_id.clone();
-        let sealed = seal_json(&self.hub.key, &aad("ingest", &id), &body, now());
+        let mut limit = BATCH;
+        let (sealed, marks, total) = loop {
+            let (mut body, marks, total) = self.export(conn, machine, &from, limit)?;
+            if total == 0 && !live_due {
+                return Ok((0, false));
+            }
+            body["nonce"] = json!(nonce);
+            let sealed = seal_json(&self.hub.key, &aad("ingest", &id), &body, now());
+            // the hub takes up to 16 MiB; half of it leaves room
+            if sealed.len() <= MAX_PLAIN || limit <= 25 {
+                break (sealed, marks, total);
+            }
+            limit /= 2;
+        };
         let resp = post(&format!("{}/v1/ingest", self.hub.url), ("X-Tokenhog-Machine", &id), &sealed)?;
         let ack = open_json(&self.hub.key, &aad("ingest-ok", &id), &resp, now())
             .context("hub reply failed authentication (is this the hub you paired with?)")?;
         anyhow::ensure!(ack.get("ok").and_then(Value::as_bool) == Some(true), "hub did not acknowledge");
-        // 0.4 hubs don't echo it; every newer one does, so a reply without it is either old or not ours
-        if let Some(n) = ack.get("nonce") {
-            anyhow::ensure!(n.as_str() == Some(nonce.as_str()), "the hub's reply was for another batch; sending again");
+        // a relay receipt (sealed the same way) isn't an answer to this batch
+        anyhow::ensure!(ack.get("batches").is_none(), "the hub's reply was for another batch; sending again");
+        // 0.4 hubs don't echo it; every newer one does (and 0.6 hubs, which send marks, always),
+        // so a reply without it is either old or not ours
+        match ack.get("nonce") {
+            Some(n) => anyhow::ensure!(n.as_str() == Some(nonce.as_str()), "the hub's reply was for another batch; sending again"),
+            None => anyhow::ensure!(ack.get("marks").is_none(), "the hub's reply was for another batch; sending again"),
         }
         self.remember_urls(&ack);
-        for (t, m) in marks {
-            db::set_ship_watermark(conn, t, m)?;
+        for (t, m) in &marks {
+            if let Some(m) = m.as_i64() {
+                db::set_ship_watermark(conn, t, m)?;
+            }
         }
         self.last_live = Some(Instant::now());
         Ok((total, total >= BATCH))
     }
+}
+
+/// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows). The body says
+/// where it starts and ends (`from`, `to`), so the hub can tell if anything before it is missing.
+fn export(conn: &Connection, machine: &str, from: &[(&str, i64)], limit: usize, since: Option<i64>) -> Result<(Value, Map<String, Value>, usize)> {
+    let (mut tables, mut marks, mut total) = (Map::new(), Map::new(), 0);
+    let starts: Map<String, Value> = from.iter().map(|(t, v)| ((*t).to_owned(), json!(v))).collect();
+    for (t, after) in from {
+        marks.insert((*t).to_owned(), json!(after));
+        if total >= limit {
+            continue;
+        }
+        let filter = since.map(|s| since_filter(conn, t, s)).transpose()?.unwrap_or_default();
+        let (rows, max) = db::export_rows(conn, t, *after, limit - total, &filter)?;
+        if !rows.is_empty() {
+            total += rows.len();
+            tables.insert((*t).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
+            marks.insert((*t).to_owned(), json!(max));
+        }
+    }
+    let quoted = machine.replace('\'', "''");
+    let (live, _) = db::export_rows(conn, "live", 0, 500, &format!("AND machine = '{quoted}'"))?;
+    Ok((json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION"), "from": starts, "to": marks.clone() }), marks, total))
+}
+
+/// A 0.6 hub's receipt: it has everything from this machine up to `hub` (per table), and it dealt
+/// with every batch numbered up to `top`. A batch it dealt with that those marks don't cover was
+/// refused (something before it never arrived): everything waiting is sent again from the hub's
+/// marks. Otherwise the watermarks move up to the marks and the confirmed batches are forgotten.
+fn settle_marks(conn: &Connection, hub: &Map<String, Value>, top: Option<i64>) -> Result<()> {
+    let mark = |m: &Map<String, Value>, t: &str| m.get(t).and_then(Value::as_i64).unwrap_or(0);
+    let dealt: Vec<String> = match top {
+        Some(top) => conn.prepare("SELECT marks FROM relay_out WHERE batch <= ?1")?
+            .query_map([top], |r| r.get(0))?.collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let covered = |raw: &str| {
+        serde_json::from_str::<Map<String, Value>>(raw).is_ok_and(|m| m.iter().all(|(t, v)| v.as_i64().unwrap_or(0) <= mark(hub, t)))
+    };
+    if dealt.iter().any(|m| !covered(m)) {
+        eprintln!("tokenhog agent: the main machine is missing a batch; sending again from where it has everything");
+        conn.execute("DELETE FROM relay_out", [])?;
+        for t in db::SHIP_TABLES {
+            // a table the hub has no mark for, it has nothing of: from the start
+            db::set_ship_watermark(conn, t, mark(hub, t))?;
+        }
+        return Ok(());
+    }
+    for t in db::SHIP_TABLES {
+        if mark(hub, t) > db::ship_watermark(conn, t)? {
+            db::set_ship_watermark(conn, t, mark(hub, t))?;
+        }
+    }
+    if let Some(top) = top {
+        conn.execute("DELETE FROM relay_out WHERE batch <= ?1", [top])?;
+    }
+    Ok(())
 }
 
 /// Only rows from after `since` (unix seconds), for a table: by its own time column, or by
@@ -420,8 +480,9 @@ pub fn join(url: &str, name: Option<String>, host: Option<String>, relay_url: Op
     let host = base.split_once("://").map_or(base.as_str(), |(_, h)| h).to_owned();
     let name = name.unwrap_or_else(crate::machine_name);
     let id = pairing.id();
+    let (one_time, offer) = tokenhog_core::wire::fs_offer();
     let hello = json!({ "name": name, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
-                        "version": env!("CARGO_PKG_VERSION") });
+                        "version": env!("CARGO_PKG_VERSION"), "epk": offer });
     let sealed = seal_json(&pairing.key(), &aad("pair", &id), &hello, now());
     let resp = match post(&format!("{base}/v1/pair"), ("X-Tokenhog-Pairing", &id), &sealed) {
         Ok(r) => r,
@@ -433,8 +494,14 @@ pub fn join(url: &str, name: Option<String>, host: Option<String>, relay_url: Op
                      and is {host} reachable from here? (try: curl {base}/v1/health)")
         }),
     };
-    let reply = open_json(&pairing.key(), &aad("pair-ok", &id), &resp, now())
+    let mut reply = open_json(&pairing.key(), &aad("pair-ok", &id), &resp, now())
         .context("the hub's reply failed authentication: not the machine that created this code")?;
+    // a 0.6 hub seals the machine key with the one-time exchange too; an older one sends it as is
+    if let (Some(hub_epk), Some(sealed)) = (reply.get("hub_epk").and_then(Value::as_str), reply.get("key_sealed").and_then(Value::as_str)) {
+        let key = tokenhog_core::wire::fs_unwrap(&pairing.key(), &id, &one_time, hub_epk, sealed)
+            .context("the hub's reply failed authentication: not the machine that created this code")?;
+        reply["key"] = json!(String::from_utf8(key).context("bad key from the hub")?);
+    }
     let (my_name, hub) = tokenhog_core::code::remember(&base, &reply)?;
     println!("paired with hub '{hub}' at {host} as '{my_name}'.");
     start_shipping(install_agent)
@@ -451,4 +518,112 @@ pub(crate) fn start_shipping(install_agent: bool) -> Result<()> {
         println!("next: tokenhog agent install   (ships history now, then live, and at every login)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> Connection {
+        let dir = std::env::temp_dir().join(format!("tokenhog-shiptest-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        db::open(&dir.join("t.db")).unwrap()
+    }
+
+    fn hit(conn: &Connection, i: i64) {
+        conn.execute("INSERT INTO limit_hits(ts, session_id, kind) VALUES (?1, 's', 'five')", [format!("2026-01-01T00:00:{i:02}")]).unwrap();
+    }
+
+    /// What the machine sends next: from its watermarks, or after the newest batch still waiting.
+    fn next(conn: &Connection, batch: i64, limit: usize) -> Value {
+        let pending: Option<String> = conn.query_row("SELECT marks FROM relay_out ORDER BY batch DESC LIMIT 1", [], |r| r.get(0)).optional().unwrap();
+        let sent: Map<String, Value> = pending.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+        let from: Vec<(&str, i64)> = db::SHIP_TABLES.iter()
+            .map(|t| (*t, db::ship_watermark(conn, t).unwrap().max(sent.get(*t).and_then(Value::as_i64).unwrap_or(0))))
+            .collect();
+        let (mut body, marks, _) = export(conn, "laptop", &from, limit, None).unwrap();
+        body["batch"] = json!(batch);
+        conn.execute("INSERT INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
+                     tokenhog_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()]).unwrap();
+        body
+    }
+
+    /// The hub's side of one relayed batch, as `relay::collect` does it: the receipt's marks.
+    fn collect(hub: &mut Connection, body: &Value) -> Map<String, Value> {
+        let (from, to) = crate::hub::span(body).unwrap();
+        let stored = crate::hub::stored_marks(hub, "m1").unwrap();
+        if crate::hub::follows(stored.as_ref(), &from) {
+            crate::hub::import_batch(hub, "m1", "laptop", body, None).unwrap();
+            crate::hub::advance(hub, "m1", stored, &to).unwrap();
+        }
+        crate::hub::stored_marks(hub, "m1").unwrap().unwrap()
+    }
+
+    fn rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM limit_hits", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A batch dropped on the way (the relay deletes what waited a week) is sent again, not
+    /// skipped: the hub refuses the batch after it, and the machine starts over from the hub's marks.
+    #[test]
+    fn a_lost_batch_is_sent_again_not_skipped() {
+        let member = temp_db("member");
+        let mut hub = temp_db("hub");
+        hub.execute("INSERT INTO machines(machine_id, name, key_hex, ship_marks) VALUES ('m1', 'laptop', '00', '{}')", []).unwrap();
+        for i in 0..5 {
+            hit(&member, i);
+        }
+        let b1 = next(&member, 1, 2); // rows 1-2
+        let b2 = next(&member, 2, 2); // rows 3-4
+        let b3 = next(&member, 3, 2); // row 5
+        assert_eq!(crate::hub::span(&b2).unwrap().0["limit_hits"], json!(2));
+
+        // b1 arrives; b2 is lost; b3 arrives and is refused (it starts after rows the hub lacks)
+        let m = collect(&mut hub, &b1);
+        assert_eq!(m["limit_hits"], json!(2));
+        let m = collect(&mut hub, &b3);
+        assert_eq!(m["limit_hits"], json!(2), "b3 doesn't follow on from b1");
+        assert_eq!(rows(&hub), 2);
+
+        // the receipt for that collection: batches 1 and 3 dealt with, marks at 2
+        settle_marks(&member, &m, Some(3)).unwrap();
+        assert_eq!(db::ship_watermark(&member, "limit_hits").unwrap(), 2);
+        let left: i64 = member.query_row("SELECT COUNT(*) FROM relay_out", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "everything waiting goes again");
+
+        // the next batch starts at 2 and carries rows 3-5
+        let b4 = next(&member, 4, 2000);
+        let m = collect(&mut hub, &b4);
+        assert_eq!(m["limit_hits"], json!(5));
+        assert_eq!(rows(&hub), 5, "nothing was lost");
+        settle_marks(&member, &m, Some(4)).unwrap();
+        assert_eq!(db::ship_watermark(&member, "limit_hits").unwrap(), 5);
+    }
+
+    /// The usual case: receipts confirm what arrived; batches still in the relay stay pending, and
+    /// reading the same receipt again changes nothing.
+    #[test]
+    fn receipts_confirm_what_arrived_and_leave_the_rest_waiting() {
+        let member = temp_db("member2");
+        let mut hub = temp_db("hub2");
+        hub.execute("INSERT INTO machines(machine_id, name, key_hex, ship_marks) VALUES ('m1', 'laptop', '00', '{}')", []).unwrap();
+        for i in 0..4 {
+            hit(&member, i);
+        }
+        let b1 = next(&member, 1, 2);
+        let _b2 = next(&member, 2, 2); // still in the relay
+        let m = collect(&mut hub, &b1);
+        for _ in 0..2 {
+            settle_marks(&member, &m, Some(1)).unwrap();
+            assert_eq!(db::ship_watermark(&member, "limit_hits").unwrap(), 2);
+            let left: Vec<i64> = member.prepare("SELECT batch FROM relay_out").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(left, vec![2]);
+        }
+        // a batch that overlaps what the hub has (sent again after a rewind) is welcome
+        assert!(crate::hub::follows(Some(&m), &crate::hub::span(&_b2).unwrap().0));
+        assert!(crate::hub::follows(None, &json!({ "limit_hits": 99 }).as_object().unwrap().clone()));
+        assert!(!crate::hub::follows(Some(&Map::new()), &json!({ "limit_hits": 1 }).as_object().unwrap().clone()));
+    }
 }

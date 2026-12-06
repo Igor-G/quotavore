@@ -87,6 +87,9 @@ pub struct Window {
     pub pct: f64,
     pub resets_at: i64,
     pub seen_ms: i64,
+    /// last set by another machine's reading (see `merge_remote`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
@@ -96,9 +99,11 @@ pub struct Current {
 }
 
 /// Same window if the reset times agree within a minute (tolerates jitter).
-const SAME_WINDOW_S: i64 = 60;
+pub const SAME_WINDOW_S: i64 = 60;
+/// A reading from this machine this recent outranks another machine's idea of the window.
+pub const LOCAL_FRESH_S: i64 = 30 * 60;
 
-fn merge_window(cur: &mut Option<Window>, pct: Option<f64>, reset: Option<i64>, now_s: i64, now_ms: i64) {
+fn merge_window(cur: &mut Option<Window>, pct: Option<f64>, reset: Option<i64>, now_s: i64, now_ms: i64, remote: bool) {
     if cur.is_some_and(|w| w.resets_at <= now_s) {
         *cur = None; // window expired
     }
@@ -106,23 +111,45 @@ fn merge_window(cur: &mut Option<Window>, pct: Option<f64>, reset: Option<i64>, 
     if reset <= now_s {
         return;
     }
+    let fresh_local = |w: &Window| !w.remote && now_s * 1000 - w.seen_ms < LOCAL_FRESH_S * 1000;
     match cur {
-        None => *cur = Some(Window { pct, resets_at: reset, seen_ms: now_ms }),
+        None => *cur = Some(Window { pct, resets_at: reset, seen_ms: now_ms, remote }),
         Some(w) if (reset - w.resets_at).abs() <= SAME_WINDOW_S => {
             if pct > w.pct {
                 w.pct = pct;
                 w.seen_ms = now_ms;
             }
+            if !remote {
+                w.remote = false;
+                w.seen_ms = w.seen_ms.max(now_ms);
+            }
         }
-        Some(w) if reset > w.resets_at => *w = Window { pct, resets_at: reset, seen_ms: now_ms },
+        // another machine disagrees about which window it is: this machine's own fresh reading
+        // stands (a paired machine can't move the reset time everyone sees)
+        Some(w) if remote && fresh_local(w) => {}
+        // this machine's reading replaces another machine's window, whichever resets later
+        Some(w) if !remote && w.remote => *w = Window { pct, resets_at: reset, seen_ms: now_ms, remote },
+        Some(w) if reset > w.resets_at => *w = Window { pct, resets_at: reset, seen_ms: now_ms, remote },
         Some(_) => {} // a stale session still reporting an older window
     }
 }
 
 impl Current {
     pub fn merge(&mut self, m: &MeterSample, now_s: i64) {
-        merge_window(&mut self.five, m.five_pct, m.five_reset, now_s, m.ts_ms);
-        merge_window(&mut self.week, m.week_pct, m.week_reset, now_s, m.ts_ms);
+        self.merge_from(m, now_s, false);
+    }
+
+    /// A reading another machine sent: it can raise the current window, or start one, but not
+    /// replace the window this machine read itself in the last half hour.
+    pub fn merge_remote(&mut self, m: &MeterSample, now_s: i64) {
+        self.merge_from(m, now_s, true);
+    }
+
+    fn merge_from(&mut self, m: &MeterSample, now_s: i64, remote: bool) {
+        // a reading's time is the sender's claim: never later than now
+        let ts = m.ts_ms.min(now_s * 1000);
+        merge_window(&mut self.five, m.five_pct, m.five_reset, now_s, ts, remote);
+        merge_window(&mut self.week, m.week_pct, m.week_reset, now_s, ts, remote);
     }
 
     /// Overlay the merged truth onto a sample for display.
@@ -144,9 +171,18 @@ impl Current {
     /// Read-merge-write. Concurrent writers can at worst drop one update, and
     /// MAX semantics make the next run converge again.
     pub fn update_file(path: &std::path::Path, m: &MeterSample, now_s: i64) -> Self {
+        Self::update_file_from(path, m, now_s, false)
+    }
+
+    /// `update_file` for a reading another machine sent (see `merge_remote`).
+    pub fn update_file_remote(path: &std::path::Path, m: &MeterSample, now_s: i64) -> Self {
+        Self::update_file_from(path, m, now_s, true)
+    }
+
+    fn update_file_from(path: &std::path::Path, m: &MeterSample, now_s: i64, remote: bool) -> Self {
         let before = Self::load(path);
         let mut cur = before.clone();
-        cur.merge(m, now_s);
+        cur.merge_from(m, now_s, remote);
         if cur != before {
             let tmp = path.with_extension(format!("tmp{}", std::process::id()));
             if let Ok(b) = serde_json::to_vec(&cur) {
@@ -226,6 +262,27 @@ pub fn render(m: &MeterSample, now_s: i64, color: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn another_machine_cant_move_the_window_this_one_reads() {
+        let now = 1_000_000;
+        let at = |pct: f64, reset: i64| MeterSample { ts_ms: now * 1000, five_pct: Some(pct), five_reset: Some(reset), ..Default::default() };
+        let mut c = Current::default();
+        c.merge(&at(20.0, now + 3600), now);
+        // a paired machine claims a later window at 100%: ignored while this reading is fresh
+        c.merge_remote(&at(100.0, now + 5 * 3600), now);
+        assert_eq!(c.five.map(|w| (w.pct, w.resets_at)), Some((20.0, now + 3600)));
+        // in the same window it can raise the number (it may have used more)
+        c.merge_remote(&at(35.0, now + 3600 + 30), now);
+        assert_eq!(c.five.map(|w| w.pct), Some(35.0));
+        // once this machine's reading is old, another machine's newer window is taken
+        let later = now + LOCAL_FRESH_S + 1;
+        c.merge_remote(&MeterSample { ts_ms: later * 1000, ..at(10.0, now + 5 * 3600) }, later);
+        assert_eq!(c.five.map(|w| (w.resets_at, w.remote)), Some((now + 5 * 3600, true)));
+        // and this machine's own next reading replaces it, even with an earlier reset
+        c.merge(&MeterSample { ts_ms: later * 1000, ..at(40.0, now + 3600) }, later);
+        assert_eq!(c.five.map(|w| (w.pct, w.resets_at, w.remote)), Some((40.0, now + 3600, false)));
+    }
 
     #[test]
     fn extracts_documented_fields() {

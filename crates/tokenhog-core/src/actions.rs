@@ -133,6 +133,28 @@ fn save_journal(j: &[Action]) -> Result<()> {
     write_json_atomic(&journal_path(), &serde_json::to_value(j)?)
 }
 
+/// A project folder a change may write into (`<dir>/.claude/`). The folder comes from a
+/// transcript's working directory, which another machine or a container could have written:
+/// only an absolute path without `..`, and never the home folder or the filesystem root (their
+/// `.claude` is Claude's own folder, not a project's).
+pub fn project_dir_ok(dir: &str) -> Result<()> {
+    let p = std::path::Path::new(dir);
+    let fine = p.is_absolute()
+        && p.parent().is_some()
+        && !dir.split(['/', '\\']).any(|seg| seg == ".." || seg == ".")
+        && !dirs::home_dir().is_some_and(|h| h == p || (p.exists() && h.canonicalize().ok() == p.canonicalize().ok()));
+    anyhow::ensure!(fine, "{dir} isn't a project folder Tokenhog will write into");
+    Ok(())
+}
+
+/// The file a change writes, after checking a project folder (see `project_dir_ok`).
+fn checked_file(t: &Target) -> Result<PathBuf> {
+    if let Target::Project(dir) = t {
+        project_dir_ok(dir)?;
+    }
+    Ok(settings_file(t))
+}
+
 pub fn settings_file(t: &Target) -> PathBuf {
     match t {
         Target::User => paths::claude_settings(),
@@ -160,7 +182,7 @@ pub fn apply_change(c: &Change, dry_run: bool, log: &mut Vec<String>) -> Result<
     if let Op::Write { content, expect } = &c.op {
         return write_file(c, content, expect.as_deref(), dry_run, log);
     }
-    let file = settings_file(&c.target);
+    let file = checked_file(&c.target)?;
     let mut root = read_json(&file)?;
     let before = get(&root, &c.path).cloned();
     let after = match &c.op {
@@ -199,7 +221,7 @@ pub fn apply_change(c: &Change, dry_run: bool, log: &mut Vec<String>) -> Result<
 
 /// A whole file: written only if it still holds what the change was worked out from.
 fn write_file(c: &Change, content: &str, expect: Option<&str>, dry_run: bool, log: &mut Vec<String>) -> Result<Option<Applied>> {
-    let file = settings_file(&c.target);
+    let file = checked_file(&c.target)?;
     let cur = std::fs::read_to_string(&file).ok();
     if cur.as_deref() == Some(content) {
         return Ok(None);
@@ -735,4 +757,16 @@ mod tests {
         assert!(revert_failures(&conn, Some(10.0)).is_empty(), "once");
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn writes_only_into_real_project_folders() {
+        for bad in ["/", "relative/dir", "/a/../b", "/a/./b", ""] {
+            assert!(project_dir_ok(bad).is_err(), "{bad}");
+        }
+        if let Some(h) = dirs::home_dir() {
+            assert!(project_dir_ok(&h.display().to_string()).is_err());
+        }
+        assert!(project_dir_ok("/tmp/some-project").is_ok());
+    }
+
 }

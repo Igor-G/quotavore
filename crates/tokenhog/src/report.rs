@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::{Duration, SecondsFormat, TimeZone, Utc};
 use rusqlite::Connection;
 
+use tokenhog_core::transcript::printable;
 use tokenhog_core::{db, paths};
 
 fn money(x: f64) -> String {
@@ -94,7 +95,7 @@ pub fn report(days: i64) -> Result<()> {
         let home = dirs_home();
         for r in q.query_map([iso(*start)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, f64>(2)?)))? {
             let (s, p, c) = r?;
-            println!("      {:<8} {:>5.1} pts  {:>9}  {}", &s[..s.len().min(8)], c / v,
+            println!("      {:<8} {:>5.1} pts  {:>9}  {}", cell(&s, 8), c / v,
                      money(c), trunc(&p.unwrap_or_default().replacen(&home, "~", 1), 40));
         }
     }
@@ -111,6 +112,7 @@ pub fn report(days: i64) -> Result<()> {
          FROM requests WHERE ts >= ?1 GROUP BY o ORDER BY 2 DESC")?;
     for r in q.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))? {
         let (o, c) = r?;
+        let o = cell(&o, 40);
         println!("    {o:<18} {:>10}  {:>6}", money(c), pct(c, total));
     }
 
@@ -118,6 +120,7 @@ pub fn report(days: i64) -> Result<()> {
     let mut q = conn.prepare("SELECT model, COUNT(*), SUM(cost) FROM requests WHERE ts >= ?1 GROUP BY model ORDER BY 3 DESC LIMIT 6")?;
     for r in q.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)))? {
         let (m, n, c) = r?;
+        let m = cell(&m, 40);
         println!("    {m:<22} {n:>7} reqs {:>10}  {:>6}", money(c), pct(c, total));
     }
 
@@ -125,6 +128,7 @@ pub fn report(days: i64) -> Result<()> {
     let mut q = conn.prepare("SELECT entrypoint, machine, SUM(cost) FROM requests WHERE ts >= ?1 GROUP BY 1,2 ORDER BY 3 DESC")?;
     for r in q.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))? {
         let (e, m, c) = r?;
+        let (e, m) = (cell(&e, 24), cell(&m, 40));
         println!("    {e:<12} on {m:<16} {:>10}  {:>6}", money(c), pct(c, total));
     }
 
@@ -135,6 +139,7 @@ pub fn report(days: i64) -> Result<()> {
          WHERE r.sidechain = 1 AND r.ts >= ?1 GROUP BY 1 ORDER BY 3 DESC LIMIT 6")?;
     for r in q.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)))? {
         let (t, n, c) = r?;
+        let t = cell(&t, 40);
         println!("    {t:<22} {n:>4} agents {:>10}  {:>6}", money(c), pct(c, total));
     }
 
@@ -148,7 +153,7 @@ pub fn report(days: i64) -> Result<()> {
         let (s, p, n, c, side, last) = r?;
         let p = p.unwrap_or_default().replacen(&home, "~", 1);
         println!("    {:<8} {:>10} {:>6}  {n:>6} reqs ({side} sub)  last {}  {}",
-                 &s[..s.len().min(8)], money(c), pct(c, total), &last[..last.len().min(16)], trunc(&p, 44));
+                 cell(&s, 8), money(c), pct(c, total), cell(&last, 16), trunc(&p, 44));
     }
 
     // ---- live & limits ------------------------------------------------------------
@@ -160,6 +165,7 @@ pub fn report(days: i64) -> Result<()> {
     for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
                                      r.get::<_, String>(3)?, r.get::<_, String>(4)?)))? {
         let (m, pid, st, name, ep) = r?;
+        let (st, name, ep) = (cell(&st, 12), cell(&name, 60), cell(&ep, 24));
         println!("    {:<18} pid {pid:<6} {st:<5} {ep:<8} {name}", trunc(&m, 18));
         any = true;
     }
@@ -173,7 +179,7 @@ pub fn report(days: i64) -> Result<()> {
         println!("\nPAIRED MACHINES:");
         for (n, seen) in ms {
             let ago = seen.map_or("never".into(), |s| format!("{}s ago", Utc::now().timestamp() - s));
-            println!("    {n:<20} last seen {ago}");
+            println!("    {:<20} last seen {ago}", cell(&n, 40));
         }
     }
 
@@ -186,6 +192,7 @@ pub fn report(days: i64) -> Result<()> {
     if !rows.is_empty() {
         println!("\nLIMIT HITS (last 30 days):");
         for (d, k, n) in rows {
+            let (d, k) = (cell(&d, 10), cell(&k, 24));
             println!("    {d}  {k:<10} x{n}");
         }
     }
@@ -196,6 +203,25 @@ fn dirs_home() -> String {
     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()
 }
 
+/// Shortened with an ellipsis. Its text comes from transcripts and other machines, so no
+/// control characters (they could rewrite the terminal) and on one line.
 fn trunc(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_owned() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+    let s = printable(s).replace(['\n', '\t'], " ");
+    if s.chars().count() <= n { s } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+}
+
+/// The first `n` characters (not bytes, which could split one), printable.
+fn cell(s: &str, n: usize) -> String {
+    printable(s).replace(['\n', '\t'], " ").chars().take(n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cells_cut_characters_not_bytes_and_drop_escapes() {
+        assert_eq!(super::cell("ééééééééé", 8), "éééééééé");
+        assert_eq!(super::cell("ab\u{1b}[2Jc\nd", 8), "ab[2Jc d");
+        assert_eq!(super::trunc("x\u{9b}yz", 3), "xyz");
+        assert_eq!(super::trunc("abcdef", 4), "abc…");
+    }
 }

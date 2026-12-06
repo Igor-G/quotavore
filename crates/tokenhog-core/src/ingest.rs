@@ -72,7 +72,12 @@ impl Ingestor {
 
     fn record_agent_meta(&self, jsonl: &Path, session: &str, agent: &str) {
         let meta = jsonl.with_extension("meta.json");
-        let Ok(bytes) = fs::read(&meta) else { return };
+        let mut bytes = Vec::new();
+        // never through a link, and not more than a meta file could be
+        let read = paths::open_no_link(&meta).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut bytes));
+        if read.is_err() {
+            return;
+        }
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return };
         let g = |k: &str| v.get(k).and_then(Value::as_str);
         // what it was asked to do (not the prompt itself, which isn't kept)
@@ -113,7 +118,8 @@ impl Ingestor {
             origin = "subagent".into();
         }
 
-        let mut f = File::open(path)?;
+        // and checked again on the file actually opened, so it can't be swapped for a link in between
+        let Ok(mut f) = paths::open_no_link(path) else { return Ok(st) };
         f.seek(SeekFrom::Start(offset))?;
         let mut rd = BufReader::with_capacity(1 << 20, f);
         let tx = self.conn.transaction()?;

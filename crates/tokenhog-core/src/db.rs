@@ -212,6 +212,16 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 10;")?;
     }
+    if v < 11 {
+        // how far the hub has everything from a machine, per table (JSON): a relayed batch is
+        // imported only if it starts within that, so a batch lost on the way is sent again
+        // rather than skipped
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('machines') WHERE name = 'ship_marks'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN ship_marks TEXT;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 11;")?;
+    }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_turn ON requests(session_id, turn_id);")?;
     // per-session "what is it doing" lookups on the dashboard (every 5 s)
     conn.execute_batch(
@@ -237,6 +247,16 @@ pub fn open_ro(path: &Path) -> Result<Connection> {
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        // prompts and machine keys live here: only this user may look inside
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = std::fs::metadata(dir) {
+                if m.permissions().mode() & 0o077 != 0 && dir == crate::paths::tokenhog_home() {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -384,6 +404,15 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
         let checked;
         // an older machine may still send its prompts: they aren't kept
         if table == "session_meta" && obj.get("kind").and_then(serde_json::Value::as_str) == Some("prompt") {
+            continue;
+        }
+        // session IDs end up in file names and commands: only plain ones (see transcript.rs)
+        let sid_ok = match obj.get("session_id") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(id)) => id.is_empty() || crate::transcript::valid_session_id(id),
+            Some(_) => false,
+        };
+        if !sid_ok {
             continue;
         }
         let obj = if table == "meter" {

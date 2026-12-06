@@ -88,6 +88,20 @@ fetch_checked() { # name
   want=$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
   [ -n "$want" ] || die "$1 isn't listed in SHA256SUMS"
   [ "$(sha256 "$tmp/$1")" = "$want" ] || die "$1 doesn't match its checksum; nothing was installed"
+  attested "$1"
+}
+# The checksums come from the same place as the files. With the GitHub CLI signed in, also check
+# GitHub's signed record that the file was built by this repository's release workflow.
+attest_note=""
+attested() { # name
+  case "$base" in http://*|https://*) ;; *) return 0 ;; esac
+  if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
+    gh attestation verify "$tmp/$1" --repo "$REPO" > /dev/null 2>&1 \
+      || die "$1 has no valid build attestation from $REPO; nothing was installed"
+  elif [ -z "$attest_note" ]; then
+    attest_note=1
+    say "  (checked against SHA256SUMS; with the GitHub CLI signed in, the build attestation is checked too)"
+  fi
 }
 
 say "Installing Tokenhog ($target) from $base"

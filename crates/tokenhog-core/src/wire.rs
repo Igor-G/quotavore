@@ -176,16 +176,17 @@ pub fn seal_json(key: &[u8; 32], aad: &[u8], body: &Value, now_s: i64) -> Vec<u8
 }
 
 pub fn open_json(key: &[u8; 32], aad: &[u8], sealed: &[u8], now_s: i64) -> Option<Value> {
-    let env: Value = serde_json::from_slice(&open(key, aad, sealed)?).ok()?;
+    let mut env: Value = serde_json::from_slice(&open(key, aad, sealed)?).ok()?;
     let ts = env.get("ts")?.as_i64()?;
     if (now_s - ts).abs() > MAX_SKEW_S {
         return None;
     }
-    env.get("body").cloned()
+    // moved out, not copied: a batch can be large
+    env.get_mut("body").map(Value::take)
 }
 
-/// Largest plaintext a compressed message may expand to (a batch is far smaller).
-const MAX_PLAIN: u64 = 64 * 1024 * 1024;
+/// Largest plaintext a compressed message may expand to. Senders keep batches to half of it.
+pub const MAX_PLAIN: u64 = 16 * 1024 * 1024;
 
 /// Like `seal_json`, but zstd-compressed first: for messages that wait in the relay, where
 /// size counts against a cap. Readers tell the two apart by the first byte (`{` is JSON).
@@ -199,15 +200,70 @@ pub fn seal_json_z(key: &[u8; 32], aad: &[u8], body: &Value, now_s: i64) -> Vec<
 /// Returns (the sender's timestamp, body).
 pub fn open_json_relayed(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<(i64, Value)> {
     let plain = open(key, aad, sealed)?;
-    let env: Value = if plain.first() == Some(&b'{') {
+    let mut env: Value = if plain.first() == Some(&b'{') {
         serde_json::from_slice(&plain).ok()?
     } else {
         use std::io::Read;
         let mut out = Vec::new();
-        zstd::stream::read::Decoder::new(&plain[..]).ok()?.take(MAX_PLAIN).read_to_end(&mut out).ok()?;
+        // one byte over the limit tells "too large" from "exactly the limit"
+        zstd::stream::read::Decoder::new(&plain[..]).ok()?.take(MAX_PLAIN + 1).read_to_end(&mut out).ok()?;
+        if out.len() as u64 > MAX_PLAIN {
+            return None;
+        }
+        drop(plain);
         serde_json::from_slice(&out).ok()?
     };
-    Some((env.get("ts")?.as_i64()?, env.get("body")?.clone()))
+    let ts = env.get("ts")?.as_i64()?;
+    Some((ts, env.get_mut("body").map(Value::take)?))
+}
+
+// ---- forward secrecy for join lines ----
+//
+// A join line carries a secret key, and pairing over it is sealed with that key. A join line can
+// end up somewhere it lingers (shell history, a chat). So that a copy found later can't open a
+// recorded pairing, the joiner also sends a one-time X25519 public key, the hub answers with its
+// own, and the machine's key travels sealed with a key from both: the line's secret AND the
+// one-time exchange, whose private halves are gone once pairing ends.
+
+fn fs_key(shared: &[u8; 32], joiner: &[u8; 32], hub: &[u8; 32], line: &[u8; 32]) -> [u8; 32] {
+    let mut m = Vec::with_capacity(128);
+    for part in [shared, joiner, hub, line] {
+        m.extend_from_slice(part);
+    }
+    derive("pair-fs", &m)
+}
+
+/// The joiner's one-time key pair: (private, public as hex for the hello).
+pub fn fs_offer() -> ([u8; 32], String) {
+    let mine: [u8; 32] = random_bytes();
+    let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(mine));
+    (mine, hex(public.as_bytes()))
+}
+
+/// The hub's side: seal `secret` (the machine's key) for the joiner that offered `joiner_hex`.
+/// Returns (the hub's one-time public key, the sealed secret), both hex; None if the offer is bad.
+pub fn fs_wrap(line: &[u8; 32], id: &str, joiner_hex: &str, secret: &[u8]) -> Option<(String, String)> {
+    let joiner: [u8; 32] = unhex(joiner_hex)?.try_into().ok()?;
+    let ours = x25519_dalek::StaticSecret::from(random_bytes::<32>());
+    let hub = x25519_dalek::PublicKey::from(&ours).to_bytes();
+    let shared = ours.diffie_hellman(&x25519_dalek::PublicKey::from(joiner));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let k = fs_key(shared.as_bytes(), &joiner, &hub, line);
+    Some((hex(&hub), hex(&seal(&k, &aad("pair-key", id), secret))))
+}
+
+/// The joiner's side: open what `fs_wrap` sealed.
+pub fn fs_unwrap(line: &[u8; 32], id: &str, mine: &[u8; 32], hub_hex: &str, sealed_hex: &str) -> Option<Vec<u8>> {
+    let hub: [u8; 32] = unhex(hub_hex)?.try_into().ok()?;
+    let secret = x25519_dalek::StaticSecret::from(*mine);
+    let joiner = x25519_dalek::PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(hub));
+    if !shared.was_contributory() {
+        return None;
+    }
+    open(&fs_key(shared.as_bytes(), &joiner, &hub, line), &aad("pair-key", id), &unhex(sealed_hex)?)
 }
 
 /// AAD labels: bind each message to its purpose and to who it is for.
@@ -230,6 +286,21 @@ mod tests {
         assert_eq!(open_json_relayed(&k, &a, &z), Some((1_000, body.clone())));
         assert_eq!(open_json_relayed(&k, &a, &plain), Some((1_000, body)));
         assert!(open_json_relayed(&k, &aad("ingest", "m2"), &z).is_none());
+    }
+
+    #[test]
+    fn join_line_keys_need_the_one_time_exchange_too() {
+        let line = [9u8; 32];
+        let (mine, offer) = fs_offer();
+        let (hub, sealed) = fs_wrap(&line, "p1", &offer, b"machine-key").unwrap();
+        assert_eq!(fs_unwrap(&line, "p1", &mine, &hub, &sealed).as_deref(), Some(&b"machine-key"[..]));
+        // the line alone (a copy found later) doesn't open it, nor does another pairing's id
+        let (other, _) = fs_offer();
+        assert!(fs_unwrap(&line, "p1", &other, &hub, &sealed).is_none());
+        assert!(fs_unwrap(&line, "p2", &mine, &hub, &sealed).is_none());
+        assert!(fs_unwrap(&[8u8; 32], "p1", &mine, &hub, &sealed).is_none());
+        // a low-order point is refused
+        assert!(fs_wrap(&line, "p1", &hex(&[0u8; 32]), b"x").is_none());
     }
 
     #[test]

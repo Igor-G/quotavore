@@ -1,22 +1,22 @@
 #!/bin/sh
-# Tokenhog installer for macOS and Linux.
+# Quotavore installer for macOS and Linux.
 #
-#   curl -fsSL https://github.com/Igor-G/tokenhog/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/Igor-G/quotavore/releases/latest/download/install.sh | sh
 #
-# Installs the `tokenhog` command line (and on macOS the menu bar app) from GitHub Releases.
+# Installs the `quotavore` command line (and on macOS the menu bar app) from GitHub Releases.
 # Every download is checked against the release's SHA256SUMS (and, with the GitHub CLI signed in,
-# SHA256SUMS against GitHub's build attestation) before anything is installed; then it offers to set Tokenhog up.
+# SHA256SUMS against GitHub's build attestation) before anything is installed; then it offers to set Quotavore up.
 #
 # Options (after `sh -s --` when piping):
 #   --yes          set up without asking
 #   --no-setup     only install the files
 #   --no-app       skip the menu bar app (macOS)
 #   --version V    a specific release, e.g. v0.1.0 (default: the latest)
-#   --allow-root   run under sudo anyway (Tokenhog is set up for the user who runs it)
+#   --allow-root   run under sudo anyway (Quotavore is set up for the user who runs it)
 # Environment:
-#   TOKENHOG_BIN_DIR   where the command line goes (default: ~/.local/bin)
-#   TOKENHOG_APP_DIR   where the app goes (default: /Applications if writable, else ~/Applications)
-#   TOKENHOG_DIST      a folder or https URL holding the release files, instead of GitHub (for testing)
+#   QUOTAVORE_BIN_DIR   where the command line goes (default: ~/.local/bin)
+#   QUOTAVORE_APP_DIR   where the app goes (default: /Applications if writable, else ~/Applications)
+#   QUOTAVORE_DIST      a folder or https URL holding the release files, instead of GitHub (for testing)
 #
 # Everything runs from main(), called on the last line, so a download cut off halfway runs nothing.
 set -eu
@@ -27,7 +27,7 @@ for d in /opt/homebrew/bin /usr/local/bin; do
 done
 
 say() { printf '%s\n' "$*"; }
-die() { printf 'tokenhog install: %s\n' "$*" >&2; exit 1; }
+die() { printf 'quotavore install: %s\n' "$*" >&2; exit 1; }
 
 fetch() { # name -> $tmp/name
   case "$base" in
@@ -70,19 +70,44 @@ unpack() { # archive dir: -o keeps the files owned by whoever runs this (GNU tar
 # update, unloading it stops everything in its group.
 reload_agent() {
   [ "$(uname -s)" = Darwin ] || return 0
-  plist="$HOME/Library/LaunchAgents/dev.tokenhog.agent.plist"
+  plist="$HOME/Library/LaunchAgents/dev.quotavore.agent.plist"
   dom="gui/$(id -u)"
-  [ -f "$plist" ] && launchctl print "$dom/dev.tokenhog.agent" > /dev/null 2>&1 || return 0
+  [ -f "$plist" ] && launchctl print "$dom/dev.quotavore.agent" > /dev/null 2>&1 || return 0
   set -m
-  sh -c 'launchctl bootout "$1/dev.tokenhog.agent" 2> /dev/null
+  sh -c 'launchctl bootout "$1/dev.quotavore.agent" 2> /dev/null
          i=0; until launchctl bootstrap "$1" "$2" 2> /dev/null; do i=$((i + 1)); [ $i -ge 10 ] && exit 1; sleep 1; done' \
     _ "$dom" "$plist" < /dev/null > /dev/null 2>&1 &
-  if wait $! 2> /dev/null; then say "  agent: restarted"; else say "  agent: couldn't restart it; run: tokenhog agent install"; fi
+  if wait $! 2> /dev/null; then say "  agent: restarted"; else say "  agent: couldn't restart it; run: quotavore agent install"; fi
   set +m
 }
 
+# Quotavore was called Tokenhog until 0.10. Where that's installed, its app and command line go,
+# and `quotavore migrate` moves its data and login service and re-points Claude Code's settings.
+migrate_tokenhog() {
+  if [ "$(uname -s)" = Darwin ]; then
+    old_data="$HOME/Library/Application Support/tokenhog"
+    old_service="$HOME/Library/LaunchAgents/dev.tokenhog.agent.plist"
+  else
+    old_data="${XDG_DATA_HOME:-$HOME/.local/share}/tokenhog"
+    old_service="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tokenhog-agent.service"
+  fi
+  [ -d "$old_data" ] || [ -f "$old_service" ] || return 0
+  say "  Tokenhog is now Quotavore: moving its data and agent over"
+  if [ "$(uname -s)" = Darwin ]; then
+    pgrep -a -x tokenhog-app > /dev/null 2>&1 && was_open=1
+    pkill -a -x tokenhog-app 2> /dev/null || true
+    rm -rf /Applications/Tokenhog.app "$HOME/Applications/Tokenhog.app"
+  fi
+  "$bin" migrate || say "  run \`quotavore migrate\` once that's sorted"
+  for b in "$bin_dir/tokenhog" "$HOME/.local/bin/tokenhog" "$HOME/.cargo/bin/tokenhog"; do
+    [ -f "$b" ] && rm -f "$b"
+  done
+  [ -d "$old_data" ] || say "  (the Claude Code plugin is now quotavore@quotavore: see the README)"
+  return 0
+}
+
 main() {
-  REPO="Igor-G/tokenhog"
+  REPO="Igor-G/quotavore"
   ASSUME_YES=0 SETUP=1 APP=1 VERSION="" ALLOW_ROOT=0
 
   while [ $# -gt 0 ]; do
@@ -98,11 +123,11 @@ main() {
     shift
   done
 
-  # Tokenhog belongs to the user who runs Claude Code: it goes in their home folder, changes their
+  # Quotavore belongs to the user who runs Claude Code: it goes in their home folder, changes their
   # ~/.claude/settings.json and starts an agent at their login. Under sudo all of that would be
   # root's. Root on its own is fine: in containers and cloud sandboxes it's the only user.
   if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$ALLOW_ROOT" != 1 ]; then
-    die "don't run this with sudo: Tokenhog installs into the home folder of the user who runs it
+    die "don't run this with sudo: Quotavore installs into the home folder of the user who runs it
   and tracks that user's Claude Code, so under sudo it would be set up for root, not $SUDO_USER.
   Run it as yourself, or pass --allow-root if root really is the user who runs Claude Code."
   fi
@@ -126,50 +151,50 @@ main() {
       die "this script is for macOS and Linux; on Windows download the .zip from https://github.com/$REPO/releases" ;;
   esac
 
-  if [ -n "${TOKENHOG_DIST:-}" ]; then
-    base="${TOKENHOG_DIST%/}"
-    case "$base" in http://*) die "TOKENHOG_DIST must be a folder or an https:// URL" ;; esac
+  if [ -n "${QUOTAVORE_DIST:-}" ]; then
+    base="${QUOTAVORE_DIST%/}"
+    case "$base" in http://*) die "QUOTAVORE_DIST must be a folder or an https:// URL" ;; esac
   elif [ -n "$VERSION" ]; then
     base="https://github.com/$REPO/releases/download/$VERSION"
   else
     base="https://github.com/$REPO/releases/latest/download"
   fi
 
-  bin_dir="${TOKENHOG_BIN_DIR:-$HOME/.local/bin}"
-  if [ -n "${TOKENHOG_APP_DIR:-}" ]; then
-    app_dir="$TOKENHOG_APP_DIR"
+  bin_dir="${QUOTAVORE_BIN_DIR:-$HOME/.local/bin}"
+  if [ -n "${QUOTAVORE_APP_DIR:-}" ]; then
+    app_dir="$QUOTAVORE_APP_DIR"
   elif [ -w /Applications ]; then
     app_dir=/Applications
   else
     app_dir="$HOME/Applications"
   fi
 
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tokenhog-install.XXXXXX")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/quotavore-install.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   attest_note=""
 
   # ---- download and check everything before installing anything ---------------------------
-  say "Installing Tokenhog ($target) from $base"
+  say "Installing Quotavore ($target) from $base"
   fetch SHA256SUMS
   attested SHA256SUMS
-  fetch_checked "tokenhog-$target.tar.gz"
-  if [ "$APP" = 1 ]; then fetch_checked Tokenhog-macos.app.tar.gz; fi
+  fetch_checked "quotavore-$target.tar.gz"
+  if [ "$APP" = 1 ]; then fetch_checked Quotavore-macos.app.tar.gz; fi
 
-  unpack "$tmp/tokenhog-$target.tar.gz" "$tmp/cli"
-  [ -f "$tmp/cli/tokenhog-$target/tokenhog" ] || die "tokenhog-$target.tar.gz has no tokenhog inside; nothing was installed"
+  unpack "$tmp/quotavore-$target.tar.gz" "$tmp/cli"
+  [ -f "$tmp/cli/quotavore-$target/quotavore" ] || die "quotavore-$target.tar.gz has no quotavore inside; nothing was installed"
   if [ "$APP" = 1 ]; then
-    unpack "$tmp/Tokenhog-macos.app.tar.gz" "$tmp/app"
-    [ -d "$tmp/app/Tokenhog.app" ] || die "Tokenhog-macos.app.tar.gz has no Tokenhog.app inside; nothing was installed"
+    unpack "$tmp/Quotavore-macos.app.tar.gz" "$tmp/app"
+    [ -d "$tmp/app/Quotavore.app" ] || die "Quotavore-macos.app.tar.gz has no Quotavore.app inside; nothing was installed"
   fi
 
   # ---- command line -----------------------------------------------------------------------
   mkdir -p "$bin_dir"
-  cp "$tmp/cli/tokenhog-$target/tokenhog" "$bin_dir/.tokenhog.new"
-  chmod 755 "$bin_dir/.tokenhog.new"
-  mv -f "$bin_dir/.tokenhog.new" "$bin_dir/tokenhog" # a running agent keeps the old file until it restarts
-  bin="$bin_dir/tokenhog"
+  cp "$tmp/cli/quotavore-$target/quotavore" "$bin_dir/.quotavore.new"
+  chmod 755 "$bin_dir/.quotavore.new"
+  mv -f "$bin_dir/.quotavore.new" "$bin_dir/quotavore" # a running agent keeps the old file until it restarts
+  bin="$bin_dir/quotavore"
   say "  command line: $bin ($("$bin" --version))"
 
   # ---- menu bar app (macOS) ---------------------------------------------------------------
@@ -177,25 +202,27 @@ main() {
   if [ "$APP" = 1 ]; then
     mkdir -p "$app_dir"
     # copy next to the old app first, so the old one goes only once the new one is complete
-    rm -rf "$app_dir/.Tokenhog.app.new"
-    mv "$tmp/app/Tokenhog.app" "$app_dir/.Tokenhog.app.new"
+    rm -rf "$app_dir/.Quotavore.app.new"
+    mv "$tmp/app/Quotavore.app" "$app_dir/.Quotavore.app.new"
     # -a: by default pgrep and pkill skip their own ancestors, and when the app's Update button
     # started this, the app is one (BSD pgrep; this part only runs on macOS)
     was_open=0
-    pgrep -a -x tokenhog-app > /dev/null 2>&1 && was_open=1
-    pkill -a -x tokenhog-app 2> /dev/null || true
-    rm -rf "$app_dir/Tokenhog.app"
-    mv "$app_dir/.Tokenhog.app.new" "$app_dir/Tokenhog.app"
-    app="$app_dir/Tokenhog.app"
+    pgrep -a -x quotavore-app > /dev/null 2>&1 && was_open=1
+    pkill -a -x quotavore-app 2> /dev/null || true
+    rm -rf "$app_dir/Quotavore.app"
+    mv "$app_dir/.Quotavore.app.new" "$app_dir/Quotavore.app"
+    app="$app_dir/Quotavore.app"
     say "  menu bar app: $app"
   fi
+
+  migrate_tokenhog
 
   # ---- set up -----------------------------------------------------------------------------
   setup_now=0
   if [ "$SETUP" = 1 ]; then
     say ""
-    say "Tokenhog needs two things to work:"
-    say "  1. Claude Code's status line runs tokenhog to read your plan limits"
+    say "Quotavore needs two things to work:"
+    say "  1. Claude Code's status line runs quotavore to read your plan limits"
     say "     (your ~/.claude/settings.json is backed up first; an existing status line keeps working)."
     say "  2. A small background agent that starts at login and reads Claude Code's local files."
     if [ "$ASSUME_YES" = 1 ]; then
@@ -207,21 +234,21 @@ main() {
       case "$answer" in ""|y|Y|yes|Yes) setup_now=1 ;; esac
     fi
   fi
-  # `tokenhog update` from 0.8.3 on restarts the agent itself once this is done (TOKENHOG_RELOADS);
+  # `quotavore update` from 0.8.3 on restarts the agent itself once this is done (QUOTAVORE_RELOADS);
   # older ones need it done here
-  if [ "$setup_now" != 1 ] && [ -z "${TOKENHOG_RELOADS:-}" ]; then
+  if [ "$setup_now" != 1 ] && [ -z "${QUOTAVORE_RELOADS:-}" ]; then
     reload_agent
   fi
   if [ "$setup_now" = 1 ]; then
-    [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || say "  (Claude Code's folder doesn't exist yet; Tokenhog starts tracking once you use Claude Code)"
+    [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || say "  (Claude Code's folder doesn't exist yet; Quotavore starts tracking once you use Claude Code)"
     "$bin" setup
     "$bin" agent install
   elif [ "$SETUP" = 1 ]; then
-    say "Skipped. To set up later:  tokenhog setup && tokenhog agent install"
+    say "Skipped. To set up later:  quotavore setup && quotavore agent install"
   fi
 
   # ---- done -------------------------------------------------------------------------------
-  if [ -n "${TOKENHOG_UPDATING:-}" ]; then # `tokenhog update`: no first-run tips, and the app
+  if [ -n "${QUOTAVORE_UPDATING:-}" ]; then # `quotavore update`: no first-run tips, and the app
     # opens again only if it was open (an automatic update shouldn't open it)
     [ -n "$app" ] && [ "${was_open:-0}" = 1 ] && { open "$app" 2> /dev/null || true; }
     return 0
@@ -230,15 +257,15 @@ main() {
   case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *)
-      say "Add $bin_dir to your PATH to run \`tokenhog\`, e.g.:"
+      say "Add $bin_dir to your PATH to run \`quotavore\`, e.g.:"
       say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.$(basename "${SHELL:-sh}")rc"
       ;;
   esac
   if [ -n "$app" ]; then
     open "$app" 2> /dev/null || true
-    say "Tokenhog is in your menu bar. Try \`tokenhog advise\` for ways to spend less."
+    say "Quotavore is in your menu bar. Try \`quotavore advise\` for ways to spend less."
   else
-    say "Done. Try \`tokenhog report\` and \`tokenhog advise\`."
+    say "Done. Try \`quotavore report\` and \`quotavore advise\`."
   fi
 }
 

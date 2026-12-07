@@ -2844,6 +2844,65 @@ dependencies = [
 ]
 
 [[package]]
+name = "quotavore"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "notify",
+ "quotavore-core",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tungstenite",
+ "webpki-roots",
+]
+
+[[package]]
+name = "quotavore-app"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "block2",
+ "chrono",
+ "gethostname",
+ "objc2",
+ "objc2-foundation",
+ "objc2-user-notifications",
+ "png",
+ "quotavore-core",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+]
+
+[[package]]
+name = "quotavore-core"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "chrono",
+ "crc32fast",
+ "dirs",
+ "gethostname",
+ "getrandom 0.4.3",
+ "if-addrs",
+ "memchr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spake2",
+ "ureq",
+ "x25519-dalek",
+ "zstd",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3980,65 +4039,6 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
-name = "tokenhog"
-version = "0.9.1"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "notify",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tokenhog-core",
- "tungstenite",
- "webpki-roots",
-]
-
-[[package]]
-name = "tokenhog-app"
-version = "0.9.1"
-dependencies = [
- "anyhow",
- "block2",
- "chrono",
- "gethostname",
- "objc2",
- "objc2-foundation",
- "objc2-user-notifications",
- "png",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokenhog-core",
-]
-
-[[package]]
-name = "tokenhog-core"
-version = "0.9.1"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "chacha20poly1305",
- "chrono",
- "crc32fast",
- "dirs",
- "gethostname",
- "getrandom 0.4.3",
- "if-addrs",
- "memchr",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "spake2",
- "ureq",
- "x25519-dalek",
- "zstd",
-]
 
 [[package]]
 name = "tokio"

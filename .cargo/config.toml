@@ -1,7 +1,7 @@
 # RUSTSEC-2026-0620: curve25519-dalek 4.1.3's AVX-512 IFMA backend can miscompute when built with a
 # nightly compiler on a CPU that has avx512ifma. Force the portable serial backend everywhere. On
 # stable Rust (what releases use) that backend is never compiled, so this changes nothing there; the
-# cost is a slower X25519, which Tokenhog only uses for pairing.
+# cost is a slower X25519, which Quotavore only uses for pairing.
 #
 # Notes: a RUSTFLAGS environment variable replaces this list (set the --cfg there too if you use
 # one), and `cargo install --git` doesn't read this file, so build from source on stable Rust.

@@ -1,13 +1,13 @@
 {
-  "name": "tokenhog",
-  "version": "0.9.1",
-  "description": "Install Tokenhog, the local tracker of Claude subscription and Claude Code spend, pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations.",
+  "name": "quotavore",
+  "version": "0.10.0",
+  "description": "Install Quotavore, the local tracker of Claude subscription and Claude Code spend, pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations.",
   "author": {
     "name": "Igor-G",
     "url": "https://github.com/Igor-G"
   },
-  "homepage": "https://github.com/Igor-G/tokenhog",
-  "repository": "https://github.com/Igor-G/tokenhog",
+  "homepage": "https://github.com/Igor-G/quotavore",
+  "repository": "https://github.com/Igor-G/quotavore",
   "license": "MIT",
   "keywords": ["usage", "tokens", "cost", "limits", "claude-code"]
 }

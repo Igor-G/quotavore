@@ -1,0 +1,31 @@
+[package]
+name = "quotavore-app"
+description = "Quotavore menu bar app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "quotavore-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+gethostname = "1.1.0"
+serde_json = "1.0.154"
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+quotavore-core = { version = "0.10.0", path = "../quotavore-core" }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSSet"] }
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings", "block2", "bitflags"] }

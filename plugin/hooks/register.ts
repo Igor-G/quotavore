@@ -1,13 +1,13 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-// Tokenhog's mod for Claude Code.
+// Quotavore's mod for Claude Code.
 //
 // - Picks each subagent's model when it starts (`agent.spawn`, after the permission check, so
 //   auto mode never bounces the change), and asks Claude Haiku about a task the rules can't place.
 // - When Claude forks a big conversation, offers a fresh subagent with a briefing instead of a
 //   copy of the whole conversation on the main model.
 //
-// The rules and the settings are the tokenhog command's (`tokenhog taskmodel --from-mod`);
+// The rules and the settings are the quotavore command's (`quotavore taskmodel --from-mod`);
 // without it installed the mod does nothing. Routing only happens where the user turned it on.
 
 type Reply = {
@@ -17,17 +17,17 @@ type Reply = {
   mode?: 'ask' | 'summary' | 'fresh' | 'copy'
 }
 
-// `tokenhog` on PATH, else where the installer and cargo put it.
+// `quotavore` on PATH, else where the installer and cargo put it.
 const FIND = [
   'sh',
   '-c',
-  'for b in "$HOME/.local/bin/tokenhog" "$HOME/.cargo/bin/tokenhog"; do [ -x "$b" ] && exec "$b" "$@"; done; exit 127',
-  'tokenhog',
+  'for b in "$HOME/.local/bin/quotavore" "$HOME/.cargo/bin/quotavore"; do [ -x "$b" ] && exec "$b" "$@"; done; exit 127',
+  'quotavore',
 ]
 let bin: readonly string[] | null | undefined
 
-async function tokenhog($: EngineInterface, args: readonly string[], stdin?: string): Promise<string | undefined> {
-  const tries = bin ? [bin] : bin === null ? [] : [['tokenhog'], FIND]
+async function quotavore($: EngineInterface, args: readonly string[], stdin?: string): Promise<string | undefined> {
+  const tries = bin ? [bin] : bin === null ? [] : [['quotavore'], FIND]
   for (const pre of tries) {
     try {
       const r = await $.process.run([...pre, ...args], { stdin, timeoutMs: 5000 })
@@ -43,7 +43,7 @@ async function tokenhog($: EngineInterface, args: readonly string[], stdin?: str
 }
 
 async function ask($: EngineInterface, call: Record<string, unknown>): Promise<Reply> {
-  const out = await tokenhog($, ['taskmodel', '--from-mod'], JSON.stringify(call))
+  const out = await quotavore($, ['taskmodel', '--from-mod'], JSON.stringify(call))
   try {
     return out ? (JSON.parse(out) as Reply) : {}
   } catch {
@@ -87,10 +87,10 @@ const BRIEF =
   'to know to do it. You have no tools here: answer straight away.\n\n<task>\n'
 
 const AGAIN =
-  'Tokenhog: the user starts fresh subagents instead of forking this big conversation. Call Agent again with the same ' +
+  'Quotavore: the user starts fresh subagents instead of forking this big conversation. Call Agent again with the same ' +
   'description, subagent_type "general-purpose" and a prompt that '
 const REFUSE_SUMMARY =
-  AGAIN + 'stands on its own (it will not see this conversation); Tokenhog adds a briefing from the conversation to it.'
+  AGAIN + 'stands on its own (it will not see this conversation); Quotavore adds a briefing from the conversation to it.'
 const REFUSE_FRESH = AGAIN + 'holds everything it needs from this conversation: it will not see it.'
 
 type Pending = { description: string; at: number; brief: Promise<string> }
@@ -120,7 +120,7 @@ async function choose($: EngineInterface, description: string, tokens: number): 
   try {
     const answer = await asking
     mode = answer === SUMMARY || answer === ALWAYS ? 'summary' : 'copy'
-    if (answer === ALWAYS) await tokenhog($, ['config', 'route.fork', 'summary'])
+    if (answer === ALWAYS) await quotavore($, ['config', 'route.fork', 'summary'])
   } catch {
     // nobody to ask (a -p run) or dismissed: fork as Claude asked
   } finally {

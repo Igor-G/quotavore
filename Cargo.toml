@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/tokenhog-core", "crates/tokenhog", "crates/tokenhog-app"]
+members = ["crates/quotavore-core", "crates/quotavore", "crates/quotavore-app"]
 # the app needs a webview toolkit (WebKitGTK on Linux): plain `cargo build` skips it
-default-members = ["crates/tokenhog-core", "crates/tokenhog"]
+default-members = ["crates/quotavore-core", "crates/quotavore"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Igor-G/tokenhog"
+repository = "https://github.com/Igor-G/quotavore"
 
 [profile.release]
 opt-level = 3

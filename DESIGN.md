@@ -1,4 +1,4 @@
-# tokenhog — design (v0 draft)
+# quotavore — design (v0 draft)
 
 Decisions taken 2026-11-28.
 
@@ -15,6 +15,16 @@ Decisions taken 2026-11-28.
 | Language | **Rust** core (agent + hub) + **Tauri v2** for the tray UI |
 | Auto-apply defaults | Tier 0–1 on, Tier 2 ask once per change, Tier 3 opt-in, "never" list stays manual |
 | Token cost of the tool | Zero. Rule-based recommendations only |
+
+## The name (2026-12-07, 0.10)
+
+Until 0.10 this was Tokenhog. Another, unrelated app took that name first (tokenhog.app), so it
+became Quotavore: the quota-eater, what the tool finds. Everything that carries the name changed with
+it, protocol labels included: there were no other installs to stay compatible with. The one thing
+kept from before is `quotavore migrate` (`rename.rs`), which the installer runs where it finds a
+Tokenhog install: it removes Tokenhog's login service, moves its data folder (`tokenhog.db` becomes
+`quotavore.db`) and the trash in Claude Code's folder, and points the status line and hooks in
+Claude Code's settings at the new binary. The installer removes the old app and command line.
 
 ## Why the plan meter does not need the Keychain token (for now)
 
@@ -33,9 +43,9 @@ Decisions taken 2026-11-28.
 ```
 one Rust workspace
 ├── core      parser (versioned, tolerant), cost model, rule engine, record schema
-├── agent     `tokenhog agent`      — every machine, headless, ~MBs
-│             `tokenhog statusline` — the status line command (records meter, prints a line, exits)
-├── hub       `tokenhog hub`        — main machine: ingest, SQLite, reconciler, actuator, OTLP receiver
+├── agent     `quotavore agent`      — every machine, headless, ~MBs
+│             `quotavore statusline` — the status line command (records meter, prints a line, exits)
+├── hub       `quotavore hub`        — main machine: ingest, SQLite, reconciler, actuator, OTLP receiver
 └── app       Tauri tray app    — main machine: UI over the hub's local API
 ```
 
@@ -44,7 +54,7 @@ one Rust workspace
   Windows) with native file events (FSEvents / inotify / ReadDirectoryChangesW). No polling.
 - Parses only appended bytes (per-file offsets). Emits compact records: request usage, turn origin,
   subagent meta, tool-result sizes, limit-hit events, live session registry. **No prompt or code text.**
-- `tokenhog statusline`: reads stdin JSON → appends a meter sample to the local spool → prints a status
+- `quotavore statusline`: reads stdin JSON → appends a meter sample to the local spool → prints a status
   line → exits. Target < 10 ms, no network on this path. Chains to a pre-existing status line command.
 - Optional `http` hooks to `127.0.0.1` (no process spawn, `async: true`, fail open) — only for nudges.
 - Spool: local append-only log; ships batches to the hub; **store-and-forward** (the hub is a laptop
@@ -55,16 +65,16 @@ one Rust workspace
 ```
 macOS/Linux : curl -fsSL <url>/install.sh | sh        (later: Homebrew, .deb/.rpm)
 Windows     : irm <url>/install.ps1 | iex             (later: winget / scoop)
-then        : tokenhog agent pair <CODE>                  (code shown in the app: "Add machine")
-              tokenhog agent install                      (service + status line entry, with backup)
-undo        : tokenhog agent uninstall                    (removes service, restores settings)
+then        : quotavore agent pair <CODE>                  (code shown in the app: "Add machine")
+              quotavore agent install                      (service + status line entry, with backup)
+undo        : quotavore agent uninstall                    (removes service, restores settings)
 ```
 - Service: launchd LaunchAgent (macOS) · systemd `--user` unit + `loginctl enable-linger` for headless
   boxes (Linux) · Task Scheduler at logon (Windows).
 - Pairing exchanges hub address + per-machine key and pins the hub certificate.
 
 ### Transport — no third-party provider, ever
-The hub is a small HTTPS server inside `tokenhog hub` on the main machine. Agents try, in order:
+The hub is a small HTTPS server inside `quotavore hub` on the main machine. Agents try, in order:
 
 1. **LAN** — hub announced over mDNS; agents find it automatically. Covers most home/office setups.
 2. **Direct address** — any reachable `host:port` of the hub (static IP, router port-forward, VPN the
@@ -75,11 +85,11 @@ The hub is a small HTTPS server inside `tokenhog hub` on the main machine. Agent
 4. **Tunnel** — *(removed in 0.5: the relay covers other networks; see below)* built-in **SSH** (`ssh -R` / `-L`) to any box the user can already SSH into (often the
    remote machine itself); SSH is on every OS and needs no provider. Tunnel tools the user already has
    installed (cloudflared, ngrok, bore, …) are detected and *offered*, never required.
-5. **Self-hosted relay** — `tokenhog relay`, the same binary, runnable on any box the user owns. For when
+5. **Self-hosted relay** — `quotavore relay`, the same binary, runnable on any box the user owns. For when
    nothing above works (laptop behind CGNAT / hotel Wi-Fi). Batches are end-to-end encrypted to the
    hub's key, so the relay is untrusted and sees only ciphertext.
 
-**Connectivity doctor** (`tokenhog doctor net`, and the app's "Add machine" flow): probes LAN discovery,
+**Connectivity doctor** (`quotavore doctor net`, and the app's "Add machine" flow): probes LAN discovery,
 direct reachability, reverse reachability, SSH access and installed tunnel tools on both sides, then
 recommends the first option that works and explains why the others don't.
 
@@ -112,7 +122,7 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   dashboard is populated within seconds. No account, no network, no pairing.
 - **Add a machine:** "Add machine" in the app shows **one line** to paste on the other machine, with the
   pairing code embedded, e.g.
-  `curl -fsSL <release-url>/install.sh | sh -s -- --pair "tokenhog://192.168.1.20:7878#K7Q-4MX"`
+  `curl -fsSL <release-url>/install.sh | sh -s -- --pair "quotavore://192.168.1.20:7878#K7Q-4MX"`
   (PowerShell equivalent on Windows). It installs, pairs, registers the service, done.
 - **Channels:** GitHub Releases (single binaries + checksums) · Homebrew (formula for the CLI, cask for
   the app) · winget + Scoop · `.deb` / `.rpm` / AUR · `cargo install` for developers.
@@ -162,14 +172,14 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
 
 ## M2: login service + hub (built)
 
-- `tokenhog agent install|uninstall|status|restart` — launchd LaunchAgent (`ProcessType=Background`,
+- `quotavore agent install|uninstall|status|restart` — launchd LaunchAgent (`ProcessType=Background`,
   `Nice 10`, low-priority IO, restart on crash only) · systemd `--user` unit · Task Scheduler at logon.
   Service files are pure functions, unit-tested on every OS; Linux/Windows install paths are compiled
   but not yet run on real machines (needs CI runners).
 - Single instance per machine via an OS file lock; a second agent exits 0 so launchd/systemd don't respawn it.
-- `tokenhog hub enable [--port 47800] [--bind ADDR]`, `tokenhog hub pair [--name] [--host] [--ttl]`,
-  `tokenhog hub machines`, `tokenhog join '<line>'`.
-- **Wire protocol `tokenhog-v1`: no TLS.** TLS needs certificates bound to an address, and a laptop's IP
+- `quotavore hub enable [--port 47800] [--bind ADDR]`, `quotavore hub pair [--name] [--host] [--ttl]`,
+  `quotavore hub machines`, `quotavore join '<line>'`.
+- **Wire protocol `quotavore-v1`: no TLS.** TLS needs certificates bound to an address, and a laptop's IP
   changes with every network, so pinned certs would keep breaking. Instead (magic-wormhole model):
   one-time 128-bit secret in the pasted join line → derived pairing key → sealed hello → hub returns a
   sealed per-machine 256-bit key → every batch sealed with XChaCha20-Poly1305 (random nonce, AAD binds
@@ -200,10 +210,10 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
 - Hub import validates column names against its schema and overwrites `machine` with the authenticated
   name (no SQL injection, no impersonation). Remote meter readings lift the hub's shared meter.
 - **Short codes** (`code.rs`): `K7QM-4TZP`, 8 Crockford base32 characters (40 bits), typed instead
-  of pasted. The joiner broadcasts `tokenhog-v1 find` (UDP, port 47800, plus each interface's
+  of pasted. The joiner broadcasts `quotavore-v1 find` (UDP, port 47800, plus each interface's
   broadcast address and loopback); a hub answers with its port and name only while a code is open.
   Then SPAKE2 (`/v1/pake`, the hub keeps the derived key for 60 s), and the usual sealed hello on
-  `/v1/pair` with the session in `X-Tokenhog-Pake`. A hello that doesn't open is a wrong guess: 3
+  `/v1/pair` with the session in `X-Quotavore-Pake`. A hello that doesn't open is a wrong guess: 3
   from one address lock that address out, 10 in all cancel the code. One open code per hub, so the hub knows which password to use. Nothing in the
   broadcast or the exchange lets a listener test guesses offline; a fake hub that answers the
   broadcast gets one guess per joiner attempt and never sees usage, because the joiner saves a hub
@@ -221,16 +231,16 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   the official release address.
 - **Transcripts from containers** (`paths::transcript_roots`): besides `~/.claude/projects`, the agent
   reads ClaudeBox slots (`~/.claudebox/projects/*/*/.claude/projects`), every folder under
-  `~/.tokenhog/containers` (a container mounts one over its `~/.claude/projects`, so only transcripts
+  `~/.quotavore/containers` (a container mounts one over its `~/.claude/projects`, so only transcripts
   reach the host and its login stays inside), and `claude_dirs` from config.json. Requests are keyed
   by (requestId, message.id), so a session found in two places counts once. These folders are
   writable by the container, so the agent never reads a transcript through a symlink. Docker volumes
   aren't read directly: on macOS they live inside Docker's VM.
 - **The plugin suggests, never installs.** Its SessionStart hook (`plugin/scripts/suggest-install.sh`)
-  speaks only when Tokenhog is missing, at most once a day per machine, and never in Cowork or cloud
+  speaks only when Quotavore is missing, at most once a day per machine, and never in Cowork or cloud
   sessions (`CLAUDE_CODE_ENTRYPOINT` local-agent/cowork/remote, or `CLAUDE_CODE_REMOTE`). When it
   says nothing it adds nothing to the conversation. The plugin reaches new machines through
-  claude.ai account sync or an organisation's settings, not through Tokenhog itself.
+  claude.ai account sync or an organisation's settings, not through Quotavore itself.
 - Verified by a 30-check two-machine simulation (`tests/e2e.sh`): pairing, one-time codes,
   owner-only config, wire capture shows no plaintext, dedup, subagent meta, limit hits, -p surface,
   forged/unknown/missing-header requests rejected, hub-down store-and-forward, single instance.
@@ -245,9 +255,9 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
 
 ## M3: recommendations (built)
 
-`tokenhog advise` → numbered findings: evidence, weekly $ impact, estimated saving in $ and
-weekly points (≤, since $/point is a lower bound), and a fix. `tokenhog apply <n|id>` [--dry-run],
-`tokenhog undo [id]` [--force], `tokenhog applied`, `tokenhog auto on|off`.
+`quotavore advise` → numbered findings: evidence, weekly $ impact, estimated saving in $ and
+weekly points (≤, since $/point is a lower bound), and a fix. `quotavore apply <n|id>` [--dry-run],
+`quotavore undo [id]` [--force], `quotavore applied`, `quotavore auto on|off`.
 
 Data added for it (schema v3, re-read once): `tool_calls` (tool + a short target: file path, shell
 program name, host, subagent type; never arguments), `tool_outputs` (text bytes + image count per call),
@@ -275,15 +285,15 @@ behaviour (model, compaction, truncation, permissions). Auto-tier candidates nee
 
 ## M4: menu bar app (built)
 
-`crates/tokenhog-app`, Tauri 2, plain HTML/JS/CSS in `ui/` (no npm, no build step).
-It's excluded from `default-members`, so `cargo build` and `cargo install --path crates/tokenhog`
+`crates/quotavore-app`, Tauri 2, plain HTML/JS/CSS in `ui/` (no npm, no build step).
+It's excluded from `default-members`, so `cargo build` and `cargo install --path crates/quotavore`
 never need a webview toolkit.
 
-- **Shared code.** The app links `tokenhog-core` and reads the same SQLite database the agent
-  writes (WAL allows concurrent readers). Apply and undo moved to `tokenhog_core::actions`, so
-  the app's buttons and `tokenhog apply`/`undo` run identical code: the same backup, journal,
-  "already in place" check and "changed since?" refusal. `tokenhog_core::dash` builds the JSON
-  the popover renders; `tokenhog dash [--recs]` prints the same JSON for debugging.
+- **Shared code.** The app links `quotavore-core` and reads the same SQLite database the agent
+  writes (WAL allows concurrent readers). Apply and undo moved to `quotavore_core::actions`, so
+  the app's buttons and `quotavore apply`/`undo` run identical code: the same backup, journal,
+  "already in place" check and "changed since?" refusal. `quotavore_core::dash` builds the JSON
+  the popover renders; `quotavore dash [--recs]` prints the same JSON for debugging.
 - **Tray.**
   - The icon is drawn at runtime: a ring that fills with the 5-hour window, plus the app icon's
     snout. On macOS it's a template image.
@@ -303,17 +313,17 @@ never need a webview toolkit.
     - **Savings** (was Fixes): recommendations with a two-step Apply (preview of the exact
       setting, then confirm), Undo, and applied history with measured outcome.
     - Settings (the gear): the warning and auto-apply switches, **Machines** (paired machines and
-      pairing, was a tab), and Advanced (every `tokenhog config` key).
+      pairing, was a tab), and Advanced (every `quotavore config` key).
   - Banners appear when the agent isn't running (detected by whether `agent.lock` is held) or
     the status line isn't set up.
-- **Bundle.** `cargo tauri build --bundles app` (in `crates/tokenhog-app`) makes `Tokenhog.app`, 6.6 MB. Bundle id `dev.tokenhog.menubar`.
+- **Bundle.** `cargo tauri build --bundles app` (in `crates/quotavore-app`) makes `Quotavore.app`, 6.6 MB. Bundle id `dev.quotavore.menubar`.
 - **Single instance.** `app.lock` ensures one instance. On macOS there's no Dock icon (Accessory
   activation policy).
 - **Not yet.** Launch at login, one-click pairing, bundling the CLI inside the app (M6).
 
 ## M5: connectivity doctor and pairing (built)
 
-`tokenhog_core::{net, doctor, remote}`. The CLI and the app share all of it.
+`quotavore_core::{net, doctor, remote}`. The CLI and the app share all of it.
 
 - **Addresses.** Every IPv4 address on this machine, classified as same network (RFC 1918),
   VPN/overlay (tun/utun/wg/zt/ppp/ipsec interfaces, 100.64/10) or public. The default-route
@@ -324,7 +334,7 @@ never need a webview toolkit.
   agent down), timeout (firewall, different network or asleep), no route, something else on the
   port, protocol mismatch. A sealed `POST /v1/ping` proves the machine's key is still accepted
   without sending any data.
-- **Doctor** (`tokenhog doctor [--json]`, and the app's Machines tab), by role:
+- **Doctor** (`quotavore doctor [--json]`, and the app's Machines tab), by role:
   - *hub*:
     - agent running (via the `agent.lock` probe)
     - hub answers locally
@@ -341,24 +351,24 @@ never need a webview toolkit.
     optional TCP relays, which see only sealed bytes.
 - **Pairing over SSH** *(removed in 0.5 with the tunnel supervisor below: the relay pairs and sends
   across networks with nothing to keep running or reachable. A 0.5 agent stops a 0.4 tunnel it
-  finds and deletes its files.)* (`tokenhog hub pair --ssh user@host`, or "Other network (SSH)" in the app).
+  finds and deletes its files.)* (`quotavore hub pair --ssh user@host`, or "Other network (SSH)" in the app).
   The main machine is usually the one behind NAT, and it can SSH out. So:
   1. Check SSH key login with `BatchMode=yes` (never prompt) and `StrictHostKeyChecking=accept-new`.
      ssh errors are turned into a fix, e.g. `ssh-copy-id`.
-  2. Find the remote's OS/arch and its tokenhog binary.
+  2. Find the remote's OS/arch and its quotavore binary.
   3. Turn on the hub if needed, bound to 127.0.0.1, which is all a tunnel needs.
   4. Record the tunnel in config.json and restart the agent.
   5. Mint a join code for `127.0.0.1:<port>`, then run
-     `tokenhog join … --install-agent` over SSH, retrying while the tunnel comes up.
+     `quotavore join … --install-agent` over SSH, retrying while the tunnel comes up.
 
-  If tokenhog isn't installed there, it returns the join line to run after installing.
+  If quotavore isn't installed there, it returns the join line to run after installing.
 - **Tunnel supervisor** (in the agent):
   - It runs `ssh -N -R 127.0.0.1:P:127.0.0.1:P` with keepalives and `ExitOnForwardFailure`.
     "Up" means still alive after 5 s. Restarts back off from 5 s to 300 s.
   - stderr is explained the same way. States are written to `tunnels-status.json`.
   - Child pids go in `tunnels.pids`. A restarted agent reaps orphans whose command line is still
     one of our tunnels (so a recycled pid is never touched).
-  - `tokenhog tunnel list|remove`.
+  - `quotavore tunnel list|remove`.
 - **App.**
   - An "Accept other machines" switch (binds 0.0.0.0).
   - Add-a-machine:
@@ -408,7 +418,7 @@ quick tunnel's address changed under the machines that used it. The relay replac
 the main machine is reachable from outside. The LAN address following described here stays, and
 a machine now switches only to an address that proves it holds that machine's key.*
 
-- **`tokenhog hub expose ngrok|bore|cloudflared|https://own.address`** (`core::expose`,
+- **`quotavore hub expose ngrok|bore|cloudflared|https://own.address`** (`core::expose`,
   CLI `tunnel::ExposeSup`) puts the hub on the internet.
   - The agent supervises the tool: backoff restarts, it reads the public address from
     the tool's output, and it reaps an orphaned tool after a crash (matched by command
@@ -417,7 +427,7 @@ a machine now switches only to an address that proves it holds that machine's ke
   - The hub itself stays on 127.0.0.1.
   - Address stability: ngrok gives one fixed free domain. bore's port is pinned after
     the first start. A cloudflared quick tunnel gets a new address on every restart.
-  - Join lines: `tokenhogs://host/CODE` = https.
+  - Join lines: `quotavores://host/CODE` = https.
   - Members talk HTTP(S) via ureq + rustls in core (`net::request_url`, `probe_url`).
 - **The hub on the internet:** a POST is admitted only for a known machine id or a live
   pairing id, checked BEFORE the body is read. Pairing bodies are capped at 64 KB.
@@ -433,7 +443,7 @@ a machine now switches only to an address that proves it holds that machine's ke
     request with its cache TTL;
   - a few indexed queries on that session: the running prompt's cost, Opus subagents
     today, turns you didn't type, MCP results;
-  - unapplied recommendations from advice.json, so a tip can end in `tokenhog apply <id>`.
+  - unapplied recommendations from advice.json, so a tip can end in `quotavore apply <id>`.
   - Status line: a second row fitted to `COLUMNS` (the action is dropped first when it
     doesn't fit), via a read-only DB open; it takes 10–60 ms. `"statusline_tips": false`
     turns it off.
@@ -470,7 +480,7 @@ message after a reset, so they can't be inferred), and weeks from the fixed week
 schedule back to the first tracked request. The app steps through them with ‹ ›, and an
 empty current window links to the one before. Weeks with no meter reading show share of
 spend, not points: today's price of a point doesn't hold for them (one priced out at 127%).
-CLI: `tokenhog dash --window week --back 1`.
+CLI: `quotavore dash --window week --back 1`.
 
 ## App polish pass (built, 2026-12-01)
 
@@ -492,8 +502,8 @@ CLI: `tokenhog dash --window week --back 1`.
 ## Brand: the bitten token (built, 2026-12-01)
 
 The mark is a coin stamped with a snout, bitten on the top-left rim; the bite is the
-5-hour meter in the menu bar. One geometry (`tokenhog_core::brand`) draws the tray icon
-at runtime, and `cargo run -p tokenhog-app --example icons` regenerates the app icons,
+5-hour meter in the menu bar. One geometry (`quotavore_core::brand`) draws the tray icon
+at runtime, and `cargo run -p quotavore-app --example icons` regenerates the app icons,
 the popover's header mark and `brand/*.svg`. The bite is top-left because a right-side
 bite on a round shape is Apple's (EUIPO, May 2026: Apple won against a right-bitten
 round fruit in tech goods despite "very low" similarity), and it is capped short of the
@@ -515,7 +525,7 @@ stretches' worth. Others keep the shared price and say so. Windows and sessions 
 priced kind by kind (`Rate::points`), so a headless-heavy session shows its real weight,
 and "outside Claude Code" is what the per-kind pricing can't explain. The guard that a
 window's price can't be cheaper than its own spend proves now allows for the meter's
-whole-point rounding (tracked / (pct + 1)). `tokenhog calibration` prints the table; the
+whole-point rounding (tracked / (pct + 1)). `quotavore calibration` prints the table; the
 app shows it under "How points are priced".
 
 ## Limit guard (built, 2026-12-02)
@@ -531,7 +541,7 @@ recommendation that fits. The agent runs it every minute (`guard::tick`): writes
 alert.json, and notifies once per window × level (guard.json). It shows in three places:
 a system notification (osascript / notify-send), the popover's banner (Show the session,
 See the fix, Who used it), and the Claude Code status line, ahead of any tip, at no token
-cost (the status line isn't sent to the model). `tokenhog alerts on|off|test`. Considered
+cost (the status line isn't sent to the model). `quotavore alerts on|off|test`. Considered
 and not used yet: a UserPromptSubmit hook `systemMessage` (the docs don't confirm which
 events display it, and hooks need the user's consent to install); OTel `api_error` 429s
 (reactive, not predictive). Next: SessionStart resume fields for the cold-resume tip.
@@ -573,18 +583,18 @@ needn't query).
 
 **Weekly summary.** `summary::week`: use, top sessions in points, outside Claude Code, what fixes
 gave back, the biggest saving left. Notified once in the day after a week resets;
-`tokenhog week [--back N]`.
+`quotavore week [--back N]`.
 
 **Subagents.** `subagents::profile`: each run (agent id) with type, purpose from its tool mix
 (Bash commands count as what they stand in for: grep/sed/cat as reading, curl as fetching),
 model, cost, peak context, cost past 100k, setup cost, nesting depth. Findings: large subagent
 contexts, nested subagents, runs over $10; the subagent-model finding now splits spend by
 purpose and offers a read-only `researcher.md` on Sonnet when research and exploring are 40%+
-of it. `tokenhog subagents [--days N]`; the app shows it under "Who used it".
+of it. `quotavore subagents [--days N]`; the app shows it under "Who used it".
 
 ## Settings registry (`prefs.rs`)
 
-Every knob is one entry in `prefs::ALL`: key, section, label, help, type (on/off, number with range and unit, choice, list) and default. Values live in config.json under the key; a missing key means the default, and out-of-range values are clamped. `tokenhog config` and the app's settings view (the sliders icon) are both generated from the registry, so a new knob appears in both by being listed there. Sections cover recommendations (minimum saving, hidden ids, the cheaper model to suggest, caps, compaction window), automatic fixes, tracking, the limit guard, status-line tips, the output filter, model routing, and privacy.
+Every knob is one entry in `prefs::ALL`: key, section, label, help, type (on/off, number with range and unit, choice, list) and default. Values live in config.json under the key; a missing key means the default, and out-of-range values are clamped. `quotavore config` and the app's settings view (the sliders icon) are both generated from the registry, so a new knob appears in both by being listed there. Sections cover recommendations (minimum saving, hidden ids, the cheaper model to suggest, caps, compaction window), automatic fixes, tracking, the limit guard, status-line tips, the output filter, model routing, and privacy.
 
 ## Tracking whether fixes work (`track.rs`)
 
@@ -592,8 +602,8 @@ A fix is measured per local day: the metric's share of that day's spend, `track.
 
 - **Range, not a point:** spend-weighted means before and after, with a 90% range from how much the days vary. The verdict uses the range: worked or partial only when the whole range is above zero, costs more when it is all below, no effect when even its top is under a quarter of the estimate, otherwise "too early to tell". Automatic fixes are undone on "no effect" or "costs more" (`auto.revert_no_effect`).
 - **Adoption:** settings load when a session starts. Each kind of change has a check that it shows in requests from sessions started after it: subagents on the new model, no output over the cap, cache writes on the new TTL, a shorter skill listing, the filter trimming, the new agent being picked. The result is "in effect", "waiting" or "not in effect", plus the share of spend still in sessions opened before the change ("restart them").
-- **Side effects:** requests per prompt, subagent runs per prompt, failed tool calls and retries after a failure (a shell command run again right after it failed), before vs after. A rise past `track.rework_pct` turns "worked" into "cheaper, more rework". `tokenhog trend` shows the same numbers week by week.
-- **Habits are measurable too:** `tokenhog track <n>` (the Track button) journals an advice recommendation with no changes and measures it the same way. Every recommendation now has a metric.
+- **Side effects:** requests per prompt, subagent runs per prompt, failed tool calls and retries after a failure (a shell command run again right after it failed), before vs after. A rise past `track.rework_pct` turns "worked" into "cheaper, more rework". `quotavore trend` shows the same numbers week by week.
+- **Habits are measurable too:** `quotavore track <n>` (the Track button) journals an advice recommendation with no changes and measures it the same way. Every recommendation now has a metric.
 
 ## Model routing (`route.rs`)
 
@@ -647,9 +657,9 @@ Most of the reading-heavy spend was reviews, so "read-only" doesn't mean "safe o
   - Tracking therefore counts use in any session as a change working.
   - "Not working" is judged only on sessions opened after the change, since not every setting may apply mid-session.
 
-### The Tokenhog mod: routing at spawn, Haiku, forks (`plugin/hooks/register.ts`, built 2026-12-06)
+### The Quotavore mod: routing at spawn, Haiku, forks (`plugin/hooks/register.ts`, built 2026-12-06)
 
-The plugin carries a Claude Code mod (a hooks module, beside its command hooks in `hooks/hooks.json`). The mod stays thin. Rules, settings and records are the binary's: `tokenhog taskmodel --from-mod` takes one JSON object (`op`: `session`, `spawn` or `fork`) and answers one. Without Tokenhog 0.6.2 or later installed the mod does nothing.
+The plugin carries a Claude Code mod (a hooks module, beside its command hooks in `hooks/hooks.json`). The mod stays thin. Rules, settings and records are the binary's: `quotavore taskmodel --from-mod` takes one JSON object (`op`: `session`, `spawn` or `fork`) and answers one. Without Quotavore 0.6.2 or later installed the mod does nothing.
 
 Checked live on Claude Code 2.1.337 (`claude -p --plugin-dir`, Haiku as the main model, auto mode):
 - **`agent.spawn` sets the model after the permission check.** Auto mode doesn't bounce it: a subagent set to Sonnet there ran on Sonnet.
@@ -676,7 +686,7 @@ So:
 
 ## Context filtering (`filter.rs`)
 
-Trimming context on the way in is the only trim that costs nothing, because nothing is cached yet. `tokenhog filter` is a PostToolUse hook on Bash. It returns `hookSpecificOutput.updatedToolOutput` with the tool's own fields and shortened stdout and stderr:
+Trimming context on the way in is the only trim that costs nothing, because nothing is cached yet. `quotavore filter` is a PostToolUse hook on Bash. It returns `hookSpecificOutput.updatedToolOutput` with the tool's own fields and shortened stdout and stderr:
 - strips colour codes;
 - collapses progress bars and redraws;
 - folds runs of repeated lines (numbers may differ only in lines that carry text);
@@ -696,7 +706,7 @@ After a break longer than the cache lifetime, the next message re-writes the who
 
 Claude Code already does part of this: `idleCompaction` (on by default, v2.1.290+) compacts a conversation about an hour after its last request. It only does so on the one-hour cache and from `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (default 200k, floor 100k). Hooks can't run /compact. So there are two recommendations:
 - **`cold-cache:idle`** lowers that threshold to `coldtrim.min_tokens` (default 150k). It is offered when cold returns between the two thresholds were not compacted. Adoption check: idle returns to big one-hour-cache conversations that were compacted since.
-- **`cold-cache:gate`** is a UserPromptSubmit hook (`tokenhog coldcache`) for what idle compaction misses: the five-minute cache, and sessions resumed after they were closed.
+- **`cold-cache:gate`** is a UserPromptSubmit hook (`quotavore coldcache`) for what idle compaction misses: the five-minute cache, and sessions resumed after they were closed.
   - When the last main request is older than the cache lifetime, the context is at least `coldtrim.min_tokens`, and there was no compaction since, the hook blocks the first message. Its reason states the re-write cost and the per-message cost, and suggests /compact, /rewind › Summarize up to here, or /clear. Claude Code echoes the original prompt under the reason.
   - Sending again within `coldtrim.resend_minutes` goes through.
   - `coldtrim.mode` = gate (stop the first message) | remind (a `systemMessage` notice only) | off.
@@ -706,7 +716,7 @@ Both use the `cold_resume` part metric, which measures what re-writing an expire
 
 ## When and where to trim (`trim.rs`, 2026-12-03)
 
-One engine decides the moment, the cut point and what to drop. It feeds the status-line tips, the cold-cache gate and `tokenhog trim [session] [--json]`.
+One engine decides the moment, the cut point and what to drop. It feeds the status-line tips, the cold-cache gate and `quotavore trim [session] [--json]`.
 
 - **Cost model** (r = cache read, w = cache write, o = output):
   - Cold: the next message re-writes everything anyway, so a dropped token saves w once and r on every later request. Only quality is at stake.
@@ -745,7 +755,7 @@ The test wrote a copy of the session transcript under a new id with chosen tool 
 
 ### Smart trim (`smarttrim.rs`, built 2026-12-03)
 
-Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced in the app.
+Off by default: `quotavore config smarttrim.enabled on`, or Settings › Advanced in the app.
 - **Digest:** the transcript after the last `compact_boundary`, main thread only. It has one line per prompt, per remark of Claude's (90 characters) and per tool output.
   - Candidates are numbered. A candidate is a fetchable tool's output (Read, Grep, Glob, Bash, Web*, MCP) of at least 400 tokens, from before the last two prompts. It carries a `superseded` flag (same file re-read or edited later, same command re-run).
   - Other big outputs are listed as "kept".
@@ -755,17 +765,17 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
 - **When:**
   - The agent's minute sweep makes one call at a time, for the biggest conversation of at least `smarttrim.min_tokens` (100k) whose cache expires within 10 minutes or has expired (last request within 2 days), with no compaction since and no current picks.
   - At most `smarttrim.max_per_day` (30) calls in 24 hours. A failed call waits 6 hours.
-  - `tokenhog trim --smart` asks on demand, whether the setting is on or off.
+  - `quotavore trim --smart` asks on demand, whether the setting is on or off.
 - **Use:**
-  - Picked outputs join the plan as `picked` (with Haiku's reason). The `/compact` line is built by Tokenhog from what was picked (file names and commands, stripped of quotes and shell characters), never from the model's text.
-  - The gate adds "or keep the conversation word for word without N stale tool outputs: `! tokenhog trim --fork`, then /resume" when 10k+ tokens are picked.
-- **Fork (`tokenhog trim --fork`):** writes a copy next to the original under a new id, using the smart picks, or else the rule-based stale outputs. Each is re-checked against the candidates.
+  - Picked outputs join the plan as `picked` (with Haiku's reason). The `/compact` line is built by Quotavore from what was picked (file names and commands, stripped of quotes and shell characters), never from the model's text.
+  - The gate adds "or keep the conversation word for word without N stale tool outputs: `! quotavore trim --fork`, then /resume" when 10k+ tokens are picked.
+- **Fork (`quotavore trim --fork`):** writes a copy next to the original under a new id, using the smart picks, or else the rule-based stale outputs. Each is re-checked against the candidates.
   - The copy drops `NOT_COPIED` lines: titles, the remote bridge, frame links, artifact monitors, the cost total, and `api-request*` records.
   - It rewrites `sessionId` and every uuid field (the chain stays intact) and replaces each picked `tool_result` with a stub. The stub is fixed wording: the output's tool and target, its size and the stash path `trimmed/<new>/<tool_use_id>.json`.
   - Its `toolUseResult` is replaced, and it gets a "✂ <title>" `custom-title`. `file-history/<id>` is copied, and the file is written via a temp file and rename.
 - **When a copy can be made (`trim::fork_hold`):** only when nothing has run in the session for a minute (no request, and Claude Code's session registry doesn't say busy) and its cache has expired.
   - A copy starts without a cache, so making it while the cache is warm re-sends the whole conversation early. The CLI refuses that unless `--force` is passed.
-  - Run inside the session (`! tokenhog trim --fork`, which sets `CLAUDE_CODE_SESSION_ID`), the CLI means that session, and ignores the registry's "busy", which the command itself can cause.
+  - Run inside the session (`! quotavore trim --fork`, which sets `CLAUDE_CODE_SESSION_ID`), the CLI means that session, and ignores the registry's "busy", which the command itself can cause.
 - **When the gate stops a message (`coldtrim.fork`, on by default):** if 10k+ tokens can go, the gate makes the copy right away, names it in its message, and puts the stopped message on the clipboard (macOS). Switching (/resume, pick ✂, paste) is the only step left. The original stays byte-identical.
 - **Tokens per byte, measured:** the context grows by an output's tokens when it is the only thing between two requests. Over a month of such outputs (shell, file reads, MCP) the median was about 2.4 bytes per token, so `BYTES_PER_TOKEN` is 2.5, not the prose figure of 4. With 4, trimmed copies came out about 1.6× smaller than estimated.
 - **From the app:** an idle session on this machine, with an expired cache and 10k+ tokens to drop, shows "✂ N old tool outputs can go" and a **Trim and reopen** button (`dash::Live.fork`, cached for a minute per session).
@@ -779,15 +789,15 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
 
 - **Release workflow** (`.github/workflows/release.yml`, on a `v*` tag; run by hand to build without
   publishing): the command line for aarch64/x86_64 macOS, static musl Linux (x86_64, aarch64) and
-  Windows x64; the app as a universal `Tokenhog.app` (ad-hoc signed) in a `.tar.gz` and a `.dmg`;
+  Windows x64; the app as a universal `Quotavore.app` (ad-hoc signed) in a `.tar.gz` and a `.dmg`;
   one `SHA256SUMS`; `install.sh` attached so `releases/latest/download/install.sh` always matches.
   The publish job refuses a tag that differs from the workspace version.
 - **`install.sh`** (macOS, Linux): picks the target (native arm64 under Rosetta), verifies each file
   against `SHA256SUMS` before installing anything, puts the CLI in `~/.local/bin` (atomic rename, so
   a running agent is unaffected until restart) and the app in `/Applications` (or `~/Applications`),
-  then asks on the terminal before `tokenhog setup` + `agent install` (`--yes`, `--no-setup`,
+  then asks on the terminal before `quotavore setup` + `agent install` (`--yes`, `--no-setup`,
   `--no-app`, `--version`). With no terminal it skips setup and prints the two commands.
-  `TOKENHOG_DIST` installs from a local folder, which is how it's tested.
+  `QUOTAVORE_DIST` installs from a local folder, which is how it's tested.
   A file fetched with curl carries no quarantine flag, so the unsigned app opens without the
   Gatekeeper prompt; the `.dmg` from a browser still gets it until there's a Developer ID.
 - **`paths::cli()`** finds the command line for hooks and for the app: this process, then
@@ -799,7 +809,7 @@ Off by default: `tokenhog config smarttrim.enabled on`, or Settings › Advanced
 
 The popover had grown one fact at a time until it said the same thing in several places. The
 redesign keeps every number and moves most of them one tap deeper. Mockups, before and after:
-the "Tokenhog popover redesign" Design canvas.
+the "Quotavore popover redesign" Design canvas.
 
 - **Each fact once.** The meter says when a limit runs out ("▲ Runs out ~14:00 · resets 17:10").
   The warning under it adds only who is using it and what to do, folded to one line. It can be
@@ -839,7 +849,7 @@ the "Tokenhog popover redesign" Design canvas.
 ## The relay (built, 2026-12-05)
 
 Machines on other networks send through a mailbox on the internet, the relay
-([tokenhog-relay](https://github.com/Igor-G/tokenhog-relay): a Cloudflare Worker with one Durable
+([quotavore-relay](https://github.com/Igor-G/quotavore-relay): a Cloudflare Worker with one Durable
 Object per mailbox). Its plan and API are in that repo's PLAN.md. This replaces the self-hosted TCP
 relay from the transport list above.
 
@@ -847,7 +857,7 @@ relay from the transport list above.
   there at most every 30 minutes while it has something new. If the relay is full (507) or
   unreachable, it sends directly for the next 30 minutes, if it can reach the hub. If neither
   works the data stays in its database.
-- **Sized for the free plan.** One relay serves every Tokenhog user from Cloudflare's free
+- **Sized for the free plan.** One relay serves every Quotavore user from Cloudflare's free
   allowance: 100,000 requests and 100,000 rows written a day, 5 GB stored. Machines send at most
   every 30 minutes, the hub collects at most every 30 minutes (batches that arrive meanwhile are
   collected together), and a batch costs the relay three rows written (stored, deleted, the
@@ -879,7 +889,7 @@ relay from the transport list above.
   For machines from before 0.6, whose batches carry no marks, it imports only newer numbers.
 - **A new box costs a little work.** `GET /v1` gives `pow: {bits, day}`. Before `POST /v1/box`
   the hub finds a nonce (lowercase hex) such that
-  `sha256("tokenhog-box:" + read_hash + ":" + day + ":" + nonce)` starts with that many zero
+  `sha256("quotavore-box:" + read_hash + ":" + day + ":" + nonce)` starts with that many zero
   bits, on all cores. It refuses more than 32 bits. If the day changed meanwhile (403 `pow`), it
   tries once more with the new values.
 - **When the relay says wait.** A 429 carries `{"error": "quota"|"busy"|"rate_limited",
@@ -887,7 +897,7 @@ relay from the transport list above.
   collects and registers after it, a machine sends directly meanwhile where it can. Each wait is
   logged once and shown in the app (`relay-status.json`, `send-status.json`).
 - **A box the relay doesn't know** (404: it expired, or was made before 0.6.1): the hub says so
-  once, in its log and the app, and stops using it. `tokenhog relay enable` then makes a new
+  once, in its log and the app, and stops using it. `quotavore relay enable` then makes a new
   one; machines that send only through the relay pair again.
 - **Compressed.** Relayed batches are zstd-compressed before sealing (the caps count bytes).
   Readers tell the two kinds apart by the first byte of the plaintext. Direct sends stay plain
@@ -902,8 +912,8 @@ relay from the transport list above.
   most 64 KiB. A page ends at a size or a number of items, whichever comes first; with more
   waiting, the hub collects again a minute later.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
-  `tokenhog relay enable` reaches existing machines without re-pairing, and `disable` stops them.
-- **Only at relay.tokenhog.dev.** The Worker has no workers.dev or preview address, so every
+  `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
+- **Only at relay.quotavore.dev.** The Worker has no workers.dev or preview address, so every
   request passes the zone's rate-limiting rule. Clients never follow redirects.
 - **Pairing across the internet with nameplates** (as in magic-wormhole). The relay hands the hub a
   small number; the code becomes `42-K7QM-4TZP`. The two machines run the same SPAKE2 exchange as
@@ -920,25 +930,25 @@ relay from the transport list above.
 ## Invites: machines join by themselves (built, 2026-12-05)
 
 Goal: turn the relay on once on the main machine; every other machine signed in to your account
-then joins by itself. A new machine needs only "install Tokenhog"; one that has it needs nothing.
+then joins by itself. A new machine needs only "install Quotavore"; one that has it needs nothing.
 Two things travel with a claude.ai account to every Claude Code it signs in
 to (documented: plugins added on claude.ai load as `<name>@synced`; skills are copied to
 `~/.claude/skills/synced/`):
 
-- **The Tokenhog plugin**, added once on claude.ai from the public marketplace
-  (`Igor-G/tokenhog`). Its session-start hook suggests installing Tokenhog where it's missing.
-  It never installs by itself: that's one sentence from you ("install Tokenhog").
-- **The invite**, a private skill (`tokenhog-invite`) the main machine writes as a zip when the
-  relay is turned on (`connect::enable`; `tokenhog hub invite` shows it) and you upload once. `disable-model-invocation: true` and
-  `user-invocable: false` keep it out of Claude's context and the `/` menu. Tokenhog finds it in
-  `skills/synced/*/tokenhog-invite/` (or `skills/tokenhog-invite/`), nowhere else.
+- **The Quotavore plugin**, added once on claude.ai from the public marketplace
+  (`Igor-G/quotavore`). Its session-start hook suggests installing Quotavore where it's missing.
+  It never installs by itself: that's one sentence from you ("install Quotavore").
+- **The invite**, a private skill (`quotavore-invite`) the main machine writes as a zip when the
+  relay is turned on (`connect::enable`; `quotavore hub invite` shows it) and you upload once. `disable-model-invocation: true` and
+  `user-invocable: false` keep it out of Claude's context and the `/` menu. Quotavore finds it in
+  `skills/synced/*/quotavore-invite/` (or `skills/quotavore-invite/`), nowhere else.
 
 **Why the upload stays manual.** Claude Code downloads the account's skills and never uploads
 them, and the only skills API (`/v1/skills`) is per API workspace, not per claude.ai account. No
 documented way exists for a program to put a skill on a claude.ai account, so the upload is the one
 step left to you. The app and `relay enable` say exactly where, tick it off when the skill comes
 back down to the main machine (its own synced skills hold the same key), and then delete the zip
-(only if it's still exactly the file Tokenhog wrote).
+(only if it's still exactly the file Quotavore wrote).
 
 **Joining with no question asked, by choice.** Whoever writes an invite picks the hub it joins,
 and the account ID in it is whatever its writer put there (account IDs aren't secret:
@@ -947,21 +957,21 @@ into your skills (an organisation admin's skill, a skill shared with you) sends 
 usage to *their* hub. A security review raised this, and for a while each machine asked once. You
 chose joining by itself over that question; what's left to catch it:
 
-- The machine shows a notification ("Tokenhog joined your main machine … Not yours? tokenhog
+- The machine shows a notification ("Quotavore joined your main machine … Not yours? quotavore
   leave"), its next Claude Code session says once where it sends, and the app's Machines page shows
   the hub's name, "joined by itself" and the date.
 - Two invites for the same account (yours and a planted one): the machine joins neither and says
   why.
-- `tokenhog leave` (or Leave in the app) stops it and keeps it from joining by itself again
+- `quotavore leave` (or Leave in the app) stops it and keeps it from joining by itself again
   (`auto_join: false`); Join again undoes that.
 - The machine records how it joined (`hub.joined = "invite"`, `joined_at`).
 
 Why a secret in a skill, and not the Claude account itself: the relay can't check who you are on
-claude.ai without your Claude credentials, and Tokenhog never handles those. So the account
+claude.ai without your Claude credentials, and Quotavore never handles those. So the account
 carries a secret instead, and the account's own login protects it. The account ID (from
 `.claude.json`, nothing else read) is only used to tell whether an invite is yours.
 
-**Protocol** (`enroll.rs`; relay API in tokenhog-relay's PLAN.md):
+**Protocol** (`enroll.rs`; relay API in quotavore-relay's PLAN.md):
 
 - The invite: relay, box, the hub's X25519 public key, a 256-bit secret `E`, the hub's Claude
   account ID. The relay stores `sha256(hex(derive("relay-enroll", E)))`, so only invite holders
@@ -996,7 +1006,7 @@ are dropped). Its OS and version are kept short and printable.
 
 **Residual risk (accepted).** Someone who can put a skill on your claude.ai account gets the usage
 of the machines that join with it, until you notice the notification or the app and run
-`tokenhog leave`. They never get anything from your main machine. The hook and skills only show names Tokenhog
+`quotavore leave`. They never get anything from your main machine. The hook and skills only show names Quotavore
 cleaned (`sanitize_name`).
 
 **Seeing it.** The main machine's app shows the relay (live, or the error), whether the invite is
@@ -1004,10 +1014,10 @@ on the account, and the latest joins; each machine shows "via relay" and "joined
 machine that sends shows where, how, when it last sent and what's wrong if it can't. The agents
 keep this in `relay-status.json` and `send-status.json`; `connect::status` gathers it for the app.
 
-**Undoing it.** The hub logs every request (`tokenhog hub invite` lists the latest)
+**Undoing it.** The hub logs every request (`quotavore hub invite` lists the latest)
 and shows a notification when a machine joins. So does the machine, and its next Claude Code
-session says once that it joined and where. `tokenhog leave` stops a machine and keeps it from joining again;
-`tokenhog hub forget <name>` removes a machine on the hub; `--new` replaces the invite, `--off`
+session says once that it joined and where. `quotavore leave` stops a machine and keeps it from joining again;
+`quotavore hub forget <name>` removes a machine on the hub; `--new` replaces the invite, `--off`
 ends it.
 
 ## Settings that follow the main machine (`sync.rs`, built 2026-12-06)
@@ -1021,31 +1031,31 @@ Goal: a setting is changed once, on any machine, and every paired machine follow
 - **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, when its agent starts, and every 6 hours with nothing to send. A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
 - **Before reading anything from another machine, a machine notes its own changes,** so one made a moment ago isn't lost to an older value arriving.
 - **Routing is a setting now.** `route.by_task` defaults to off and is the opt-in: the plugin routes wherever it's on, with no hook needed. Applying the "Subagent lookups and research" recommendation turns it on, and may be done on the main machine for spend from other machines; undoing it turns it off. The first look on a machine where the routing hook was installed before 0.7 turns it on.
-- **Checked end to end** with two Tokenhog homes on one Mac: over localhost (a change up in 2 s, down within the 30 s check-in) and through a local copy of the relay (`wrangler dev`): up in 4 s, the main machine's push within 20 s, taken when the machine's agent restarted and on its next send. At pairing the new machine took the main machine's settings; `collect_prompts` stayed its own.
+- **Checked end to end** with two Quotavore homes on one Mac: over localhost (a change up in 2 s, down within the 30 s check-in) and through a local copy of the relay (`wrangler dev`): up in 4 s, the main machine's push within 20 s, taken when the machine's agent restarted and on its next send. At pairing the new machine took the main machine's settings; `collect_prompts` stayed its own.
 
 ## Updates and versions per machine (`update.rs`, built 2026-12-06)
 
-Goal: updating Tokenhog is one click or one command on any machine, and the main machine shows which version each machine runs and what to do where it's behind.
+Goal: updating Quotavore is one click or one command on any machine, and the main machine shows which version each machine runs and what to do where it's behind.
 
 - **Knowing the latest release.** The main machine (or a machine on its own) asks GitHub's API for the latest release once a day (`update.check`, on by default): one unauthenticated GET, no ID or usage in it, redirects not followed, a failure tried again the next day. Paired machines never ask: the main machine's replies and receipts (`hub::ack`) carry `latest`, and a machine keeps the highest version it has heard (`update::learn`). Kept in `update.json` next to the database.
-- **The plugin's version.** The plugin's session-start hook already ran `tokenhog hook-notice`; the hook runs with `CLAUDE_PLUGIN_ROOT`, so Tokenhog reads the plugin's own manifest from there and keeps its version (`plugin.json` in Tokenhog's folder). No change to the plugin's script, so an older Tokenhog under a newer plugin just ignores it. Each batch carries it up (`about`), and the main machine keeps the newest report per machine (`machines.plugin_version`, `plugin_at`; schema 12). The plugin is released with Tokenhog, so its target is the latest release, or the Tokenhog it runs with when no release is known.
+- **The plugin's version.** The plugin's session-start hook already ran `quotavore hook-notice`; the hook runs with `CLAUDE_PLUGIN_ROOT`, so Quotavore reads the plugin's own manifest from there and keeps its version (`plugin.json` in Quotavore's folder). No change to the plugin's script, so an older Quotavore under a newer plugin just ignores it. Each batch carries it up (`about`), and the main machine keeps the newest report per machine (`machines.plugin_version`, `plugin_at`; schema 12). The plugin is released with Quotavore, so its target is the latest release, or the Quotavore it runs with when no release is known.
 - **Claude Code's version** per machine comes from the requests already recorded (`cc_version` of the latest one). Shown, not compared: Claude Code updates itself.
 - **Saying so.** The app: a banner when this Mac is behind (closable per version), an Update row and the auto-update switch in Settings, and on the Machines page each machine's three versions with what's out and what to do there. Claude Code: the session-start notice says once per new state, then weekly, what's behind on that machine and how to update it.
-- **`tokenhog update`** runs the release's own `install.sh` for that version with `--no-setup`, into the folder this binary is in and, on macOS, where the app already is (no app installed: `--no-app`). The installer checks every file against the release's checksums, replaces the binary atomically and the app only once the new one is complete, closes and reopens the app. Then the agent restarts through the login service. `--to VERSION` installs a given release (older too); `--check` only says. A failed install is kept (`failed`) and shown in Settings. The app's button runs `tokenhog update --yes` in its own process group with output to `update.log`, since the installer closes the app midway.
-- **`update.auto`** (off by default; a synced setting, so turning it on once turns it on for every machine): the agent's hourly tick installs a newer known release with `tokenhog update --yes --no-restart` (at most one try per version per day), then asks the login service to restart it. Only where the agent runs as a login service, and not on Windows yet. The plugin can't be updated from outside Claude Code, so for the plugin Tokenhog only says.
-- **macOS: load the agent again, don't just restart it.** A login item launchd loaded at login carries a launch constraint for the binary it was loaded with; after the binary is replaced, `launchctl kickstart -k` fails with `OS_REASON_CODESIGNING` and the agent stays down (found upgrading a Mac to 0.8.0; fixed in 0.8.1). So the installer, when it replaced the binary and won't run setup, unloads and loads the job again (`bootout` + `bootstrap`, retried while the old job goes away), in a process group of its own (`set -m`) so it survives when the agent being replaced is the one updating. `tokenhog update` does the same (`service::reload`), and the agent's own update starts `tokenhog agent reload` in a separate process group. From 0.8.3, `tokenhog update` sets `TOKENHOG_RELOADS` so the installer leaves the reload to it (once, not twice), and the installer closes the app with `pkill -a`: BSD `pkill` skips its own ancestors, and when the app's Update button starts the update, the app is one.
-- **Checked end to end** with two Tokenhog homes on one Mac over localhost: the remote learned a newer release from the main machine within seconds, the main machine stored the remote's plugin version, the remote's Claude Code notice named both, and `tokenhog update --to 0.7.0` in a temporary home installed the published 0.7.0 over the new build.
+- **`quotavore update`** runs the release's own `install.sh` for that version with `--no-setup`, into the folder this binary is in and, on macOS, where the app already is (no app installed: `--no-app`). The installer checks every file against the release's checksums, replaces the binary atomically and the app only once the new one is complete, closes and reopens the app. Then the agent restarts through the login service. `--to VERSION` installs a given release (older too); `--check` only says. A failed install is kept (`failed`) and shown in Settings. The app's button runs `quotavore update --yes` in its own process group with output to `update.log`, since the installer closes the app midway.
+- **`update.auto`** (off by default; a synced setting, so turning it on once turns it on for every machine): the agent's hourly tick installs a newer known release with `quotavore update --yes --no-restart` (at most one try per version per day), then asks the login service to restart it. Only where the agent runs as a login service, and not on Windows yet. The plugin can't be updated from outside Claude Code, so for the plugin Quotavore only says.
+- **macOS: load the agent again, don't just restart it.** A login item launchd loaded at login carries a launch constraint for the binary it was loaded with; after the binary is replaced, `launchctl kickstart -k` fails with `OS_REASON_CODESIGNING` and the agent stays down (found upgrading a Mac to 0.8.0; fixed in 0.8.1). So the installer, when it replaced the binary and won't run setup, unloads and loads the job again (`bootout` + `bootstrap`, retried while the old job goes away), in a process group of its own (`set -m`) so it survives when the agent being replaced is the one updating. `quotavore update` does the same (`service::reload`), and the agent's own update starts `quotavore agent reload` in a separate process group. From 0.8.3, `quotavore update` sets `QUOTAVORE_RELOADS` so the installer leaves the reload to it (once, not twice), and the installer closes the app with `pkill -a`: BSD `pkill` skips its own ancestors, and when the app's Update button starts the update, the app is one.
+- **Checked end to end** with two Quotavore homes on one Mac over localhost: the remote learned a newer release from the main machine within seconds, the main machine stored the remote's plugin version, the remote's Claude Code notice named both, and `quotavore update --to 0.7.0` in a temporary home installed the published 0.7.0 over the new build.
 
-## Disk space (`storage.rs`, `tokenhog clean`, built 2026-12-07)
+## Disk space (`storage.rs`, `quotavore clean`, built 2026-12-07)
 
-What Claude Code keeps under `~/.claude` grows with every session, and Tokenhog's own data grew too (a spool that was never trimmed, a meter table taking thousands of rows a day).
+What Claude Code keeps under `~/.claude` grows with every session, and Quotavore's own data grew too (a spool that was never trimmed, a meter table taking thousands of rows a day).
 
-**Tokenhog tidies after itself** (`storage::hourly`, from the agent's hourly tick):
+**Quotavore tidies after itself** (`storage::hourly`, from the agent's hourly tick):
 - **The spool** is moved aside to `meter.ndjson.1` once it's read to the end and over 1 MiB. Both offsets change in one transaction before the rename (put back if the rename fails). A status line that opened the old file just before the move still writes there, so the old file is read first on each pass and deleted after a minute without writes.
-- **Once a day** (`tidy.json`): `raw_rate_limits` and `raw_prompt_cache` (written, never read) are cleared after 2 days. Meter rows older than 14 days are thinned to the last per machine, window and minute, plus each window's first. Readers use the max or min per window and a running max, so the climb survives. Only rows already shipped (rowid ≤ the ship watermark) are thinned on a machine that sends to a hub. VACUUM when whole pages are free or after a big clean-up (shrunk rows leave part-filled pages, not free ones: clearing the raw fields frees about a sixth of the file with a freelist of 0). Settings backups (`*.tokenhog-backup-*`, `*.wmta-backup-*`) beyond the newest 3 per file go after 30 days; undo uses the journal, not these. The cleaning trash is emptied of entries over 7 days old.
-- **`storage.json`**, written hourly: three sizes (Claude Code's data, the left-over part, Tokenhog's own). `about()` sends them sealed to the hub, which keeps them in `machines.storage` (schema 13) for the Machines page. Never paths.
+- **Once a day** (`tidy.json`): `raw_rate_limits` and `raw_prompt_cache` (written, never read) are cleared after 2 days. Meter rows older than 14 days are thinned to the last per machine, window and minute, plus each window's first. Readers use the max or min per window and a running max, so the climb survives. Only rows already shipped (rowid ≤ the ship watermark) are thinned on a machine that sends to a hub. VACUUM when whole pages are free or after a big clean-up (shrunk rows leave part-filled pages, not free ones: clearing the raw fields frees about a sixth of the file with a freelist of 0). Settings backups (`*.quotavore-backup-*`, `*.wmta-backup-*`) beyond the newest 3 per file go after 30 days; undo uses the journal, not these. The cleaning trash is emptied of entries over 7 days old.
+- **`storage.json`**, written hourly: three sizes (Claude Code's data, the left-over part, Quotavore's own). `about()` sends them sealed to the hub, which keeps them in `machines.storage` (schema 13) for the Machines page. Never paths.
 
-**Cleaning is the user's choice**, from `tokenhog clean` or Settings › Storage. Each kind of leftover has a minimum age (unchanged for N days, `--days` to raise it):
+**Cleaning is the user's choice**, from `quotavore clean` or Settings › Storage. Each kind of leftover has a minimum age (unchanged for N days, `--days` to raise it):
 
 | kind | what | days |
 | --- | --- | --- |
@@ -1056,7 +1066,7 @@ What Claude Code keeps under `~/.claude` grows with every session, and Tokenhog'
 | pasted-text | `paste-cache` | 30 |
 | old-sessions | a whole session: transcript, its folder and checkpoints | 30 |
 
-- **Never**: a running session (`sessions/<pid>.json`), a transcript Tokenhog hasn't read to the end (`files.offset`; held and counted), anything outside those four folders (`allowed()`: projects, file-history, shell-snapshots, paste-cache, at least two levels down, no `..`), and skills, memory, settings, plugins, agents, commands, rules, CLAUDE.md, history, sessions, credentials, teams, output styles, hooks. Transcripts aren't rewritten (stripping duplicated tool results and images would save more, but risks a session Claude Code can't load).
-- **The trash** is `~/.claude/.tokenhog-trash/<id>/` (0700, same disk as the files, so a clean is a rename): `files/<n>`, `meta.json` and `moved.ndjson` (from, to, bytes). The list on screen is never trusted: a clean scans again. Undo moves back only what's still in the box and never over something that appeared since. Emptied after 7 days, or now with `--empty`. Not the system Trash: that would keep the space taken until emptied, and putting files back from it can't be exact.
+- **Never**: a running session (`sessions/<pid>.json`), a transcript Quotavore hasn't read to the end (`files.offset`; held and counted), anything outside those four folders (`allowed()`: projects, file-history, shell-snapshots, paste-cache, at least two levels down, no `..`), and skills, memory, settings, plugins, agents, commands, rules, CLAUDE.md, history, sessions, credentials, teams, output styles, hooks. Transcripts aren't rewritten (stripping duplicated tool results and images would save more, but risks a session Claude Code can't load).
+- **The trash** is `~/.claude/.quotavore-trash/<id>/` (0700, same disk as the files, so a clean is a rename): `files/<n>`, `meta.json` and `moved.ndjson` (from, to, bytes). The list on screen is never trusted: a clean scans again. Undo moves back only what's still in the box and never over something that appeared since. Emptied after 7 days, or now with `--empty`. Not the system Trash: that would keep the space taken until emptied, and putting files back from it can't be exact.
 - **Biggest sessions.** Every session is sized (transcript, subagents, tool outputs and the rest of its folder, checkpoints) and the 30 biggest listed, running ones too, since that's usually where the space is. One that has ended can be cleaned whatever its age (`clean_sessions`: looked up in a new scan, by id or its first 8+ characters). Held: running, changed in the last 10 minutes (it may be resuming), or not read to the end.
 - **Only locally.** Machines show each other sizes and session ids, never paths: `storage.json` carries the 15 biggest sessions, `plausible_summary` keeps only the numbers, a well-formed id and `running`, and the main machine adds titles and project names from its own database. No command over the hub or relay cleans anything.

@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          # the two macOS ones are built in the app's job: macOS runners are scarce, and a job
+          # left waiting for one gets cancelled (four times in a row for v0.9.0)
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -70,7 +70,7 @@ jobs:
           path: dist/*
 
   app:
-    name: menu bar app (macOS, universal)
+    name: macOS (menu bar app, command line)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +80,16 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Command line, both Macs
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p tokenhog --target "$target"
+            name=tokenhog-$target
+            mkdir -p "$name"
+            cp README.md LICENSE-MIT LICENSE-APACHE "target/$target/release/tokenhog" "$name"/
+            tar --uid 0 --gid 0 -czf "dist/$name.tar.gz" "$name"
+          done
       - run: cargo install tauri-cli --version "=2.13.0" --locked
       - working-directory: crates/tokenhog-app
         run: cargo tauri build --target universal-apple-darwin --bundles app

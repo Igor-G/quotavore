@@ -271,7 +271,7 @@ Claude Code's, and never `collect_prompts`: whether a machine keeps prompts is d
 quotavore relay enable     # on the main machine
 ```
 
-This creates a mailbox on [relay.quotavore.dev](https://github.com/Igor-G/quotavore-relay), a small
+This creates a mailbox on [relay.quotavore.com](https://github.com/Igor-G/quotavore-relay), a small
 open-source service on Cloudflare. Paired machines then send there first, at most every 30
 minutes, and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
 

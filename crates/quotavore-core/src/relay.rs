@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::wire::{self, hex};
 
 /// The relay Quotavore uses unless told otherwise (a Cloudflare Worker; anyone can run their own).
-pub const DEFAULT_URL: &str = "https://relay.quotavore.dev";
+pub const DEFAULT_URL: &str = "https://relay.quotavore.com";
 /// Largest sealed batch the relay takes.
 pub const MAX_ITEM: usize = 1 << 20;
 /// A batch nobody collected is deleted by the relay after this long.
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn relay_addresses_are_https_or_this_machine() {
-        assert_eq!(clean_url("https://relay.quotavore.dev/").as_deref(), Some("https://relay.quotavore.dev"));
+        assert_eq!(clean_url("https://relay.quotavore.com/").as_deref(), Some("https://relay.quotavore.com"));
         assert_eq!(clean_url("http://127.0.0.1:8787").as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(clean_url("http://localhost:8787").as_deref(), Some("http://localhost:8787"));
         assert!(clean_url("http://relay.example.com").is_none());

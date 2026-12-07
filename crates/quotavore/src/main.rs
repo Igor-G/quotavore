@@ -298,7 +298,7 @@ enum AgentAction {
 enum RelayAction {
     /// Create a box on the relay. Machines learn about it the next time they send.
     Enable {
-        /// The relay to use (default: https://relay.quotavore.dev; or your own, see github.com/Igor-G/quotavore-relay).
+        /// The relay to use (default: https://relay.quotavore.com; or your own, see github.com/Igor-G/quotavore-relay).
         #[arg(long)]
         url: Option<String>,
     },

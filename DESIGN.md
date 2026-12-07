@@ -913,7 +913,7 @@ relay from the transport list above.
   waiting, the hub collects again a minute later.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
-- **Only at relay.quotavore.dev.** The Worker has no workers.dev or preview address, so every
+- **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every
   request passes the zone's rate-limiting rule. Clients never follow redirects.
 - **Pairing across the internet with nameplates** (as in magic-wormhole). The relay hands the hub a
   small number; the code becomes `42-K7QM-4TZP`. The two machines run the same SPAKE2 exchange as

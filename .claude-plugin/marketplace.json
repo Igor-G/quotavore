@@ -9,7 +9,7 @@
       "name": "quotavore",
       "source": {
         "source": "git-subdir",
-        "url": "Igor-G/quotavore",
+        "url": "https://github.com/Igor-G/quotavore.git",
         "path": "plugin",
         "ref": "v0.10.0"
       },

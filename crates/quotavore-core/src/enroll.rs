@@ -536,10 +536,11 @@ mod tests {
         put("synced/a/b/quotavore-invite/SKILL.md", &skill_md(&inv));
         put("synced/big/quotavore-invite/SKILL.md", &"x".repeat(70 * 1024));
         let found = find_in(&d);
-        let mut got: Vec<_> = found.iter().map(|(f, i)| (f.strip_prefix(&d).unwrap().to_string_lossy().into_owned(), i.secret == inv.secret)).collect();
+        assert!(found.iter().all(|(_, i)| i.secret == inv.secret));
+        let mut got: Vec<_> = found.into_iter().map(|(f, _)| f).collect();
         got.sort();
-        assert_eq!(got, [("quotavore-invite/SKILL.md".to_owned(), true),
-                         ("synced/acct_user/quotavore-invite/SKILL.md".to_owned(), true)]);
+        let skill = |at: &str| at.split('/').fold(d.clone(), |p, part| p.join(part)).join("SKILL.md");
+        assert_eq!(got, [skill("quotavore-invite"), skill("synced/acct_user/quotavore-invite")]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -115,10 +115,15 @@ pub fn plugin() -> Option<(String, i64)> {
 
 /// What a batch tells the main machine about this machine besides its usage.
 pub fn about() -> Value {
-    match plugin() {
+    let mut v = match plugin() {
         Some((v, at)) => json!({ "plugin": v, "plugin_at": at }),
         None => json!({}),
+    };
+    // disk use, for the Machines page: three sizes and when they were measured, nothing else
+    if let Some(s) = crate::storage::summary().as_ref().and_then(crate::storage::plausible_summary) {
+        v["storage"] = s;
     }
+    v
 }
 
 /// What's out of date on a machine running `tokenhog`, with its plugin at `plugin` (None: not seen),

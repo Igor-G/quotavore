@@ -1,6 +1,6 @@
 {
   "name": "tokenhog",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "description": "Install Tokenhog, the local tracker of Claude subscription and Claude Code spend, pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations.",
   "author": {
     "name": "Igor-G",

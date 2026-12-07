@@ -230,6 +230,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 12;")?;
     }
+    if v < 13 {
+        // each machine's disk use (sizes only), for the Machines page
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('machines') WHERE name = 'storage'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN storage TEXT;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 13;")?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.

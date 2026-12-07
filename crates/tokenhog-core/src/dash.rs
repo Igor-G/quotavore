@@ -114,6 +114,8 @@ pub struct Machine {
     pub claude_code: Option<String>,
     /// what's out of date there, one line each (`update::behind`)
     pub behind: Vec<String>,
+    /// disk use when last measured: {claude, cleanable, tokenhog, at} in bytes (`storage::summary`)
+    pub storage: Option<serde_json::Value>,
 }
 
 /// Tokenhog's version here, the newest release known, and whether machines update by themselves.
@@ -581,12 +583,13 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     let mut machines = vec![Machine {
         name: this_machine.to_owned(), os: Some(std::env::consts::OS.into()), last_seen: Some(now), this: true,
         version: Some(crate::update::current().into()), plugin: here.as_ref().map(|p| p.0.clone()), plugin_at: here.map(|p| p.1),
-        claude_code: None, behind: Vec::new(),
+        claude_code: None, behind: Vec::new(), storage: crate::storage::summary(),
     }];
-    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at FROM machines ORDER BY last_seen DESC")?;
+    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at, storage FROM machines ORDER BY last_seen DESC")?;
     for r in mq.query_map([], |r| Ok(Machine {
         name: r.get(0)?, os: r.get(1)?, last_seen: r.get(2)?, this: false, version: r.get(3)?, plugin: r.get(4)?,
         plugin_at: r.get(5)?, claude_code: None, behind: Vec::new(),
+        storage: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()),
     }))? {
         machines.push(r?);
     }
@@ -595,6 +598,16 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     for m in &mut machines {
         m.claude_code = cc.query_row([&m.name], |r| r.get(0)).optional()?;
         m.behind = crate::update::behind(m.version.as_deref(), m.plugin.as_deref(), latest.as_deref());
+        // a machine sends only ids and sizes: the names are this database's
+        if let Some(list) = m.storage.as_mut().and_then(|v| v.get_mut("sessions")).and_then(|v| v.as_array_mut()) {
+            for x in list.iter_mut() {
+                let Some(id) = x.get("id").and_then(serde_json::Value::as_str).map(str::to_owned) else { continue };
+                let project: Option<String> = conn.query_row(
+                    "SELECT project FROM requests WHERE session_id = ?1 AND project IS NOT NULL ORDER BY ts DESC LIMIT 1", [&id], |r| r.get(0)).optional()?;
+                x["title"] = session_name(conn, &id).into();
+                x["project"] = project.as_deref().map(short_project).into();
+            }
+        }
     }
     let cfg = crate::config::load();
     let p = crate::prefs::Prefs::from_value(cfg.clone());

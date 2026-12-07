@@ -17,8 +17,10 @@
 //!   tokenhog filter       the output filter hook (Claude Code runs it after each shell command)
 //!   tokenhog trim [id]    when and where to trim a session, and what is stale in it (--smart: ask Haiku; --fork: a trimmed copy)
 //!   tokenhog coldcache    the cold-cache hook (runs on each prompt; suggests trimming an expired big context)
+//!   tokenhog clean        disk space Claude Code's leftovers take; `clean <kind>` moves them to a trash, `--undo` puts them back
 
 mod actions;
+mod clean;
 mod httpd;
 mod hub;
 mod invite;
@@ -234,6 +236,29 @@ enum Cmd {
         /// With --fork: make the copy even though the session's cache is still warm.
         #[arg(long, requires = "fork")]
         force: bool,
+    },
+    /// Disk space: what Claude Code keeps here and which of it is left over from sessions that ended.
+    /// No kind: just show it. A kind (or `leftovers`: all but old-sessions) moves those to a trash for a week.
+    Clean {
+        /// gone-folders, tool-outputs, checkpoints, shell-snapshots, pasted-text, old-sessions, or leftovers
+        kinds: Vec<String>,
+        /// Count only what hasn't changed for this many days (default: each kind's own).
+        #[arg(long)]
+        days: Option<i64>,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+        /// Put a clean back: the latest, or the one with this id.
+        #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["kinds", "empty"])]
+        undo: Option<String>,
+        /// Delete what's in the trash now instead of after a week.
+        #[arg(long, conflicts_with = "kinds")]
+        empty: bool,
+        /// List every item, not just the largest.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// UserPromptSubmit hook: on an expired cache and a big conversation, suggest trimming first
     /// (see `tokenhog config coldtrim`).
@@ -580,6 +605,11 @@ fn agent(once: bool) -> Result<()> {
         if last_auto.elapsed() >= Duration::from_secs(3600) {
             tokenhog_core::actions::auto_tick();
             tokenhog_core::filter::prune_kept();
+            // disk use for the Machines page; once a day, Tokenhog's own upkeep (old meter readings,
+            // the database, its old settings backups, cleaned files a week in the trash). Readings
+            // that haven't reached the main machine yet are left as they are.
+            let shipped = shipper.as_ref().map(|_| tokenhog_core::db::ship_watermark(&ing.conn, "meter").unwrap_or(0));
+            tokenhog_core::storage::hourly(&ing.conn, chrono::Utc::now().timestamp(), shipped);
             // a new release: ask GitHub once a day (main machine), install it with update.auto
             if !updating.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let flag = updating.clone();
@@ -1046,6 +1076,7 @@ fn main() {
         Cmd::Track { which, days } => actions::track(&which, days),
         Cmd::Trend { weeks } => actions::trend(weeks),
         Cmd::Trim { session, json, smart, fork, force } => trim(session.as_deref(), json, smart, fork, force),
+        Cmd::Clean { kinds, days, yes, undo, empty, all, json } => clean::run(&kinds, days, yes, undo.as_deref(), empty, all, json),
         Cmd::Config { key, value, reset, json } => config_cmd(key.as_deref(), value.as_deref(), reset, json),
         Cmd::Hide { id, show } => tokenhog_core::prefs::toggle_in_list("advise.hidden", &id, !show)
             .map(|_| println!("{} {id}", if show { "showing" } else { "hiding" })),

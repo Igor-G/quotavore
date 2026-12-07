@@ -28,6 +28,7 @@ pub mod relay;
 pub mod route;
 pub mod service;
 pub mod smarttrim;
+pub mod storage;
 pub mod taskmodel;
 pub mod subagents;
 pub mod summary;

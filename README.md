@@ -52,6 +52,9 @@ starts there and answers the questions that come next:
 - Besides numbers, Tokenhog keeps session titles, project folders, the paths of files Claude read or
   changed, the hosts it fetched, the program each shell command ran (not its arguments), and the
   names and short descriptions of skills and subagents. These go, sealed, to your main machine.
+- Each machine also tells the main machine how much disk Claude Code and Tokenhog use there, and the
+  sizes of its 15 biggest sessions (by session ID, which the main machine has already). Never which
+  files, and the main machine can't clean anything there.
 - No telemetry. Machines you pair talk to each other end-to-end encrypted: directly, or through a
   relay that only ever holds sealed batches it can't read (see below).
 - One update check a day: your main machine (or a machine on its own) asks GitHub's API for the latest
@@ -141,7 +144,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.4 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.9.0 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)
@@ -193,9 +196,44 @@ tokenhog undo                 # revert the most recent fix
 tokenhog subagents            # what subagents did and what they cost
 tokenhog week                 # a short summary of last week
 tokenhog alerts on            # warn before a plan limit runs out
+tokenhog clean                # what Claude Code keeps on disk, and what's left over
 ```
 
 `tokenhog --help` lists everything.
+
+### Disk space
+
+Claude Code keeps every session's transcript, the tool outputs it saved beside it, edit checkpoints,
+shell snapshots and pasted text. Some of it outlives what it's for: checkpoints of sessions that
+ended weeks ago, snapshots of shells that didn't exit cleanly, whole sessions of temporary folders and
+removed worktrees. `tokenhog clean` (or Settings › Storage in the app) shows how much of each there is
+and what it's for. Nothing is deleted until you pick it:
+
+```sh
+tokenhog clean leftovers      # everything left over (not whole sessions)
+tokenhog clean checkpoints    # one kind; --days 30 for older ones only
+tokenhog clean old-sessions   # whole sessions unused for 30 days: they can't be resumed after
+tokenhog clean sessions       # the biggest sessions: transcript, subagents, tool outputs, checkpoints
+tokenhog clean session 3f2a9c1e  # one session that has ended, whatever its age
+tokenhog clean --undo         # put the last clean back
+tokenhog clean --empty        # free the space now
+```
+
+The biggest sessions are usually the ones in use: a long session with many subagents can take
+gigabytes. A running session can't be cleaned, since Claude Code is still writing to it; once it has
+ended (and 10 minutes have passed), it can. The app shows other machines' biggest sessions too, but
+cleaning only happens on the machine itself.
+
+What you clean waits 7 days in `~/.claude/.tokenhog-trash`, then it's deleted; until then
+`--undo` puts it back. Tokenhog never touches a running session, anything changed in the last week,
+a transcript it hasn't finished reading, or your skills, memory, settings, plugins, agents, commands
+and history. Your usage stays in Tokenhog after a session is cleaned. Claude Code deletes old
+transcripts itself after `cleanupPeriodDays` (30 by default); Tokenhog shows that setting but doesn't
+change it.
+
+Tokenhog tidies its own data once a day: readings of the plan meter older than two weeks are thinned
+to one a minute, the database is compacted when that frees space, and only its 3 newest backups of
+`settings.json` are kept beyond a month.
 
 ### More than one machine
 

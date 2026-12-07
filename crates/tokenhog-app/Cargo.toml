@@ -16,7 +16,7 @@ chrono = "0.4.45"
 gethostname = "1.1.0"
 serde_json = "1.0.154"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
-tokenhog-core = { version = "0.8.4", path = "../tokenhog-core" }
+tokenhog-core = { version = "0.9.0", path = "../tokenhog-core" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

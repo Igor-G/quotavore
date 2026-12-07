@@ -136,6 +136,11 @@ pub fn meter_spool() -> PathBuf {
     spool_dir().join("meter.ndjson")
 }
 
+/// The spool moved aside once read (`Ingestor::ingest_spool`), until nothing writes to it any more.
+pub fn meter_spool_old() -> PathBuf {
+    spool_dir().join("meter.ndjson.1")
+}
+
 /// The merged account-wide meter every status line displays.
 pub fn current_meter() -> PathBuf {
     tokenhog_home().join("meter.current.json")

@@ -195,6 +195,44 @@ fn alerts_on() -> bool {
     tokenhog_core::guard::alerts_on()
 }
 
+// ---- storage ----------------------------------------------------------------------------
+
+/// What Claude Code keeps on this machine and which of it is left over (nothing is moved).
+#[tauri::command]
+async fn storage() -> Result<Value, String> {
+    let conn = db::open_ro(&paths::db_path()).ok();
+    serde_json::to_value(tokenhog_core::storage::scan(conn.as_ref(), None, chrono::Utc::now().timestamp())).map_err(err)
+}
+
+/// Move the chosen kinds to the trash (scanned again first: never from the list on screen).
+#[tauri::command]
+async fn storage_clean(kinds: Vec<String>) -> Result<Value, String> {
+    use tokenhog_core::storage::{self, Kind};
+    let k: Vec<Kind> = kinds.iter().filter_map(|k| Kind::parse(k)).collect();
+    if k.is_empty() {
+        return Err("nothing picked".into());
+    }
+    let conn = db::open_ro(&paths::db_path()).ok();
+    serde_json::to_value(storage::clean(conn.as_ref(), &k, None, chrono::Utc::now().timestamp()).map_err(err)?).map_err(err)
+}
+
+/// Move whole sessions that have ended to the trash (each looked up again: never a running one).
+#[tauri::command]
+async fn storage_clean_sessions(ids: Vec<String>) -> Result<Value, String> {
+    let conn = db::open_ro(&paths::db_path()).ok();
+    serde_json::to_value(tokenhog_core::storage::clean_sessions(conn.as_ref(), &ids, chrono::Utc::now().timestamp()).map_err(err)?).map_err(err)
+}
+
+#[tauri::command]
+async fn storage_undo(id: String) -> Result<Value, String> {
+    serde_json::to_value(tokenhog_core::storage::undo(Some(&id)).map_err(err)?).map_err(err)
+}
+
+#[tauri::command]
+async fn storage_empty() -> Result<u64, String> {
+    Ok(tokenhog_core::storage::empty(None, chrono::Utc::now().timestamp()))
+}
+
 #[tauri::command]
 async fn set_alerts(on: bool) -> Result<bool, String> {
     let mut cfg = config::load();
@@ -544,7 +582,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

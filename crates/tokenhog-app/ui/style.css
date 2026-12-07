@@ -340,3 +340,4 @@ ul.guards { display: flex; flex-wrap: wrap; gap: 4px 10px; list-style: none; pad
 .guards li.warn { color: var(--text); font-weight: 600; }
 .guards li.warn::before { content: "! "; }
 .cdetail .link { padding: 0; margin: 0; font-size: inherit; color: var(--accent); }
+.note code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; user-select: text; }

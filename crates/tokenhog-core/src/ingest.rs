@@ -14,6 +14,9 @@ use crate::meter::MeterSample;
 use crate::paths;
 use crate::transcript::{classify, Line};
 
+/// A spool read to its end is moved aside once it is this big (`ingest_spool`).
+pub const SPOOL_ROTATE: u64 = 1 << 20;
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
     pub files_seen: usize,
@@ -253,12 +256,44 @@ impl Ingestor {
         Ok(st)
     }
 
-    /// Pull new status-line samples from the spool into SQLite.
+    /// Pull new status-line samples from the spool into SQLite. A spool read to its end that has
+    /// grown past `SPOOL_ROTATE` is moved aside, so the status line starts a new one; the old one is
+    /// read once more and deleted when nothing has written to it for a minute (a status line that
+    /// opened it just before the move still writes there).
     pub fn ingest_spool(&mut self) -> Result<Stats> {
-        let mut st = Stats::default();
-        let path = paths::meter_spool();
+        self.ingest_spool_at(&paths::meter_spool(), &paths::meter_spool_old(), SPOOL_ROTATE)
+    }
+
+    fn ingest_spool_at(&mut self, path: &Path, old: &Path, rotate: u64) -> Result<Stats> {
+        let (path, old) = (path.to_path_buf(), old.to_path_buf());
+        let mut st = self.ingest_meter_file(&old)?;
+        let quiet = |p: &Path| fs::symlink_metadata(p).ok().and_then(|m| m.modified().ok())
+            .is_some_and(|t| t.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(60));
+        if quiet(&old) && fs::remove_file(&old).is_ok() {
+            self.conn.execute("DELETE FROM files WHERE path = ?1", [old.to_string_lossy()])?;
+        }
+        st += self.ingest_meter_file(&path)?;
         let key = path.to_string_lossy().into_owned();
-        let Ok(meta) = fs::metadata(&path) else { return Ok(st) };
+        let len = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len >= rotate && fs::symlink_metadata(&old).is_err() && db::file_state(&self.conn, &key)?.0 == len {
+            // offsets first: a crash before the move only means reading the spool again, and a
+            // sample read twice is ignored (meter_unique)
+            let tx = self.conn.transaction()?;
+            db::set_file_state(&tx, &old.to_string_lossy(), len, None, None)?;
+            db::set_file_state(&tx, &key, 0, None, None)?;
+            tx.commit()?;
+            if fs::rename(&path, &old).is_err() {
+                db::set_file_state(&self.conn, &key, len, None, None)?;
+                self.conn.execute("DELETE FROM files WHERE path = ?1", [old.to_string_lossy()])?;
+            }
+        }
+        Ok(st)
+    }
+
+    fn ingest_meter_file(&mut self, path: &Path) -> Result<Stats> {
+        let mut st = Stats::default();
+        let key = path.to_string_lossy().into_owned();
+        let Ok(meta) = fs::metadata(path) else { return Ok(st) };
         let (mut offset, _, _) = db::file_state(&self.conn, &key)?;
         if meta.len() < offset {
             offset = 0;
@@ -266,7 +301,7 @@ impl Ingestor {
         if meta.len() == offset {
             return Ok(st);
         }
-        let mut f = File::open(&path)?;
+        let mut f = File::open(path)?;
         let mid_line = resume(&mut f, offset)?;
         f.seek(SeekFrom::Start(offset))?;
         let mut rd = BufReader::new(f);
@@ -349,6 +384,41 @@ impl Ingestor {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_read_spool_is_moved_aside_and_late_lines_in_it_still_count() {
+        let dir = std::env::temp_dir().join(format!("tokenhog-spool-{}", crate::wire::hex(&crate::wire::random_bytes::<6>())));
+        fs::create_dir_all(&dir).unwrap();
+        let (spool, old) = (dir.join("meter.ndjson"), dir.join("meter.ndjson.1"));
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ing = Ingestor { conn, machine: "m".into(), prompts: false };
+        let line = |ts: i64| format!("{}\n", serde_json::json!({ "ts_ms": ts, "machine": "m", "five_pct": 1.0 }));
+        let add = |p: &Path, ts: i64| fs::OpenOptions::new().create(true).append(true).open(p).unwrap().write_all(line(ts).as_bytes()).unwrap();
+        let count = |ing: &Ingestor| ing.conn.query_row("SELECT COUNT(*) FROM meter", [], |r| r.get::<_, i64>(0)).unwrap();
+        for ts in 1..=20 {
+            add(&spool, ts);
+        }
+        ing.ingest_spool_at(&spool, &old, 100).unwrap();
+        assert_eq!(count(&ing), 20);
+        assert!(!spool.exists() && old.exists(), "read to the end and big: moved aside");
+        // a status line that opened the spool just before the move writes there; a new one starts afresh
+        add(&old, 21);
+        add(&spool, 22);
+        ing.ingest_spool_at(&spool, &old, 100).unwrap();
+        assert_eq!(count(&ing), 22);
+        assert!(old.exists(), "written to within the minute: kept");
+        // a minute of quiet: gone, and nothing is read twice
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::File::options().write(true).open(&old).unwrap().set_modified(t).unwrap();
+        ing.ingest_spool_at(&spool, &old, 100).unwrap();
+        assert!(!old.exists());
+        add(&spool, 23);
+        ing.ingest_spool_at(&spool, &old, 1 << 20).unwrap();
+        assert_eq!(count(&ing), 23);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_over_long_line_is_passed_over_without_being_kept() {

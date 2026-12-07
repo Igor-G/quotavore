@@ -17,7 +17,7 @@ const ORIGINS = [
   ["headless", "Headless (-p / SDK)", "--s6"],
 ];
 
-// tab: now | limit | fixes, or a page under Settings: settings | machines | advanced
+// tab: now | limit | fixes, or a page under Settings: settings | machines | storage | advanced
 const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
   relay: null, relayBusy: false, relayConfirm: null, lastJoin: null,
@@ -570,8 +570,103 @@ function renderSettingsHome(s) {
       ${sw("Apply safe changes by itself", "Only changes that affect cost and nothing else. Each is measured, and undone by itself if it saves nothing.", s.auto_apply, "data-auto")}</div>
     ${renderUpdates(s, sw)}
     <div class="list">${go("Machines", machinesLine(s, n), "machines")}
+      ${go("Storage", storageLine(s), "storage")}
       ${go("Advanced", `Thresholds, tips and measuring${hidden.length ? ` · ${hidden.length} hidden suggestion${hidden.length > 1 ? "s" : ""}` : ""}`, "advanced")}</div>
     <div class="foot"><span id="updated"></span><button class="link" data-refresh>Refresh</button><button class="link" data-quit>Quit Tokenhog</button></div>`;
+}
+
+// ---- storage ----------------------------------------------------------------------
+function bytes(b) {
+  if (b == null) return "";
+  if (b >= 1e9) return (b / 1e9).toFixed(1) + " GB";
+  if (b >= 1e6) return Math.round(b / 1e6) + " MB";
+  if (b >= 1e3) return Math.round(b / 1e3) + " KB";
+  return b + " B";
+}
+function storageOf(m) {
+  const S = m.storage;
+  if (!S) return "";
+  return `Claude Code data ${bytes(S.claude)}${S.cleanable ? ` · ${bytes(S.cleanable)} left over` : ""} · Tokenhog ${bytes(S.tokenhog)}`;
+}
+function storageLine(s) {
+  const me = s.machines.find((m) => m.this);
+  const S = me && me.storage;
+  return S ? `${bytes(S.claude)} of Claude Code data${S.cleanable ? ` · ${bytes(S.cleanable)} can go` : " · nothing left over"}` : "What Claude Code keeps on this Mac, and its leftovers";
+}
+
+function renderStorage(s) {
+  const R = state.storage;
+  if (!R) return `<div class="list"><div class="empty">Measuring…</div></div>`;
+  const C = state.storageConfirm;
+  const cleanBtn = (key, n, label = "Clean", size = "") => !n ? "" : C === key
+    ? `<button class="btn primary" data-sclean="${esc(key)}">Move ${size ? size + " " : ""}to trash</button>`
+    : `<button class="btn" data-sclean="${esc(key)}">${label}</button>`;
+  const left = R.groups.filter((g) => g.kind !== "old-sessions");
+  const old = R.groups.find((g) => g.kind === "old-sessions");
+  const leftBytes = left.reduce((a, g) => a + g.bytes, 0);
+  const leftN = left.reduce((a, g) => a + g.items.length, 0);
+  const row = (g) => `<div class="item"><span class="dot ${g.items.length ? "active" : ""}"></span><span class="title">${esc(g.label)}</span>
+      <span class="right" style="grid-row:span 2">${g.items.length ? bytes(g.bytes) + " " : ""}${cleanBtn(g.kind, g.items.length)}</span>
+      <span class="meta wrap">${esc(g.help)} ${g.items.length ? `${g.items.length} unchanged for ${g.days}+ days.` : `None unchanged for ${g.days}+ days.`}</span></div>`;
+  let h = `<div class="list"><div class="item"><span class="dot"></span><span class="title">Claude Code's data</span><span class="right">${bytes(R.claude_bytes)}</span>
+      <span class="meta">${esc(home(R.claude_dir))}</span></div>
+    <div class="item"><span class="dot"></span><span class="title">Left over, can go</span><span class="right">${bytes(R.cleanable_bytes)}</span>
+      <span class="meta wrap">From sessions that ended. Running sessions are never touched.</span></div>
+    <div class="item"><span class="dot"></span><span class="title">Tokenhog's own data</span><span class="right">${bytes(R.tokenhog_bytes)}</span>
+      <span class="meta wrap">Tidied by itself once a day: old meter readings thinned out, the database compacted.</span></div></div>`;
+  h += `<h3>Leftovers <span class="aside">${leftN ? cleanBtn("leftovers", leftN, "Clean all " + bytes(leftBytes), bytes(leftBytes)) : ""}</span></h3><div class="list">${left.map(row).join("")}</div>`;
+  if (old) h += `<h3>Whole sessions</h3><div class="list">${row(old)}</div>`;
+  if (C === "old-sessions") h += `<p class="note pad">Old sessions can't be resumed with /resume once they're gone. Tokenhog keeps their usage either way.</p>`;
+  h += renderBigSessions(R, s);
+  if (R.held) h += `<p class="note pad">${R.held} left alone: Tokenhog hasn't finished reading ${R.held > 1 ? "them" : "it"} yet.</p>`;
+  if (R.trash.length) {
+    h += `<h3>In the trash <span class="aside"><button class="link" data-sempty>Empty now</button></span></h3><div class="list">` +
+      R.trash.map((t) => `<div class="item"><span class="dot"></span><span class="title">${t.items} item${t.items > 1 ? "s" : ""}, ${bytes(t.bytes)}</span>
+        <span class="right" style="grid-row:span 2"><button class="btn" data-sundo="${esc(t.id)}">Undo</button></span>
+        <span class="meta wrap">Cleaned ${ago(s.now - t.at)} · deleted for good on ${when(t.at + 7 * 86400, s.now)}</span></div>`).join("") + `</div>`;
+  }
+  h += `<p class="note pad">Cleaned items wait in the trash for 7 days, then they're deleted. Until then, Undo puts them back. Claude Code itself deletes transcripts after ${R.cleanup_period_days ?? 30} days (cleanupPeriodDays${R.cleanup_period_days == null ? ", its default" : ""}).</p>`;
+  return h;
+}
+
+const HOLD = { running: "Running now: end it to clean it", "just-used": "Used in the last 10 minutes", unread: "Tokenhog hasn't finished reading it yet" };
+function sessionParts(x) {
+  return [["transcript", x.transcript], ["subagents", x.subagents], ["tool outputs", x.outputs], ["checkpoints", x.checkpoints]]
+    .filter((p) => p[1] >= 1e6).map(([k, b]) => `${k} ${bytes(b)}`).join(" · ");
+}
+function sessionName(x) {
+  return x.title || x.project || x.id.slice(0, 8);
+}
+function renderBigSessions(R, s) {
+  const C = state.storageConfirm;
+  const shown = state.storageAll ? R.sessions : R.sessions.slice(0, 8);
+  const total = R.sessions.reduce((a, x) => a + x.total, 0);
+  let h = `<h3>Biggest sessions <span class="aside">${bytes(total)} in the ${R.sessions.length} biggest</span></h3><div class="list">` + shown.map((x) => {
+    const key = "s:" + x.id;
+    const btn = x.hold ? "" : C === key
+      ? `<button class="btn primary" data-ssess="${esc(x.id)}">Move to trash</button>`
+      : `<button class="btn" data-ssess="${esc(x.id)}">Clean</button>`;
+    const when = x.running ? "running" : `used ${ago(s.now - x.used)}`;
+    return `<div class="item"><span class="dot ${x.running ? "busy" : ""}"></span><span class="title">${esc(sessionName(x))}</span>
+      <span class="right" style="grid-row:span 2">${bytes(x.total)} ${btn}</span>
+      <span class="meta wrap">${esc([x.title && x.project, when, sessionParts(x)].filter(Boolean).join(" · "))}${x.hold && x.hold !== "running" ? `<br>${esc(HOLD[x.hold] || "")}` : ""}${C === key ? "<br>It can't be resumed once it's gone. Tokenhog keeps its usage." : ""}</span></div>`;
+  }).join("") + (R.sessions.length > shown.length ? `<button class="nav-row" data-sall><span class="txt">Show all ${R.sessions.length}</span><span class="chev">›</span></button>` : "") + `</div>`;
+  if (R.sessions.some((x) => x.running && x.total >= 500e6)) {
+    h += `<p class="note pad">A running session can't be cleaned: Claude Code is still writing to it. Once it's ended, it can.</p>`;
+  }
+  for (const m of s.machines.filter((m) => !m.this && m.storage && (m.storage.sessions || []).length)) {
+    h += `<h3>${esc(m.name)} <span class="aside">measured ${ago(s.now - m.storage.at)}</span></h3><div class="list">` +
+      m.storage.sessions.slice(0, 8).map((x) => `<div class="item"><span class="dot ${x.running ? "busy" : ""}"></span><span class="title">${esc(sessionName(x))}</span>
+        <span class="right">${bytes(x.total)}</span>
+        <span class="meta wrap">${esc([x.title && x.project, x.running ? "running" : `used ${ago(s.now - x.used)}`, sessionParts(x)].filter(Boolean).join(" · "))}</span></div>`).join("") +
+      `</div><p class="note pad">Cleaning happens only on the machine itself: there, run <code>tokenhog clean session ${esc(m.storage.sessions[0].id.slice(0, 8))}</code> or open Tokenhog › Storage.</p>`;
+  }
+  return h;
+}
+
+async function loadStorage() {
+  try { state.storage = await invoke("storage"); } catch (e) { toast(String(e)); }
+  render();
 }
 
 function renderUpdates(s, sw) {
@@ -795,6 +890,7 @@ function renderMachines(s) {
       <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2">${m.this && newRelease(s) ? updateBtn(s) : ""}</span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
       <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
+      ${m.storage ? `<span class="meta">${esc(storageOf(m))}</span>` : ""}
       ${behindLines(s, m)}</div>`).join("") + `</div>`;
   h += renderPair(s, d);
   h += renderJoin(s);
@@ -807,7 +903,7 @@ function render() {
   const s = state.snap;
   if (!s) return;
   // Settings and its pages take the whole popover: no meters, warning or tabs behind them
-  const PAGES = { settings: "Settings", machines: "Machines", advanced: "Advanced" };
+  const PAGES = { settings: "Settings", machines: "Machines", storage: "Storage", advanced: "Advanced" };
   const page = PAGES[state.tab];
   $("#shell").classList.toggle("sub", !!page);
   $("#page-title").textContent = page || "";
@@ -820,7 +916,7 @@ function render() {
   const top = panel.scrollTop;
   // the 5 s refresh rebuilds the panel: keep whatever the user expanded
   const opened = new Set([...panel.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
-  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
+  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, storage: renderStorage, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
   panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
   panel.scrollTop = top;
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
@@ -917,7 +1013,46 @@ document.addEventListener("click", async (e) => {
   if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
   const d = t.dataset;
   if (d.tab) { state.tab = d.tab; state.confirm = null; $("#panel").scrollTop = 0; render(); return; }
-  if (d.sub) { state.tab = d.sub; $("#panel").scrollTop = 0; if (d.sub === "machines") { render(); loadDoctor(); loadRelay(); } else loadPrefs(); return; }
+  if (d.sub) {
+    state.tab = d.sub; $("#panel").scrollTop = 0;
+    if (d.sub === "machines") { render(); loadDoctor(); loadRelay(); }
+    else if (d.sub === "storage") { state.storage = null; state.storageConfirm = null; render(); loadStorage(); }
+    else loadPrefs();
+    return;
+  }
+  if (d.sclean) {
+    if (state.storageConfirm !== d.sclean) { state.storageConfirm = d.sclean; render(); return; }
+    state.storageConfirm = null;
+    const kinds = d.sclean === "leftovers" ? state.storage.groups.filter((g) => g.kind !== "old-sessions").map((g) => g.kind) : [d.sclean];
+    return act(async () => {
+      const c = await invoke("storage_clean", { kinds });
+      toast(c.moved ? `Moved ${c.moved} item${c.moved > 1 ? "s" : ""} (${bytes(c.bytes)}) to the trash` : "Nothing to clean any more");
+      await loadStorage();
+    });
+  }
+  if (d.ssess) {
+    const key = "s:" + d.ssess;
+    if (state.storageConfirm !== key) { state.storageConfirm = key; render(); return; }
+    state.storageConfirm = null;
+    return act(async () => {
+      const c = await invoke("storage_clean_sessions", { ids: [d.ssess] });
+      toast(c.moved ? `Moved the session (${bytes(c.bytes)}) to the trash` : (c.failed[0] || "Nothing moved"));
+      await loadStorage();
+    });
+  }
+  if ("sall" in d) { state.storageAll = true; render(); return; }
+  if (d.sundo) {
+    return act(async () => {
+      const r = await invoke("storage_undo", { id: d.sundo });
+      toast(r.kept.length ? `Put back ${r.restored}; ${r.kept.length} left in the trash (something new is in its place)` : `Put back ${r.restored} item${r.restored === 1 ? "" : "s"}`);
+      await loadStorage();
+    });
+  }
+  if ("sempty" in d) {
+    if (state.storageConfirm !== "empty") { state.storageConfirm = "empty"; toast("Click Empty now again to delete them for good"); return; }
+    state.storageConfirm = null;
+    return act(async () => { const freed = await invoke("storage_empty"); toast(`Deleted for good: ${bytes(freed)} freed`); await loadStorage(); });
+  }
   if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if ("quit" in d) { invoke("quit"); return; }

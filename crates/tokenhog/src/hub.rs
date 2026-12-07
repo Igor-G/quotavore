@@ -405,6 +405,10 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
             tx.execute("UPDATE machines SET plugin_version = ?1, plugin_at = ?2 WHERE machine_id = ?3 AND COALESCE(plugin_at, 0) <= ?2",
                        params![v, at, mid])?;
         }
+        // its disk use (from 0.9): only the sizes are kept, whatever else the block holds
+        if let Some(s) = about.and_then(|a| a.get("storage")).and_then(tokenhog_core::storage::plausible_summary) {
+            tx.execute("UPDATE machines SET storage = ?1 WHERE machine_id = ?2", params![s.to_string(), mid])?;
+        }
         tx.commit()?;
 
         // a remote machine's fresher reading lifts the shared meter every local status line shows

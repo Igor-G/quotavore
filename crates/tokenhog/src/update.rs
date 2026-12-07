@@ -55,7 +55,9 @@ fn install(version: &str) -> Result<()> {
         .context("curl is needed to download the update")?;
     anyhow::ensure!(got.success(), "couldn't download the installer for {version}");
     let mut sh = Command::new("sh");
-    sh.arg(&script).args(["--version", &format!("v{version}"), "--no-setup"]).env("TOKENHOG_BIN_DIR", &bin_dir).env("TOKENHOG_UPDATING", "1").current_dir(&tmp);
+    sh.arg(&script).args(["--version", &format!("v{version}"), "--no-setup"]).env("TOKENHOG_BIN_DIR", &bin_dir).env("TOKENHOG_UPDATING", "1")
+        // the agent is restarted once, by `run` or the agent itself, not by the installer too
+        .env("TOKENHOG_RELOADS", "1").current_dir(&tmp);
     match app_dir() {
         Some(d) => {
             sh.env("TOKENHOG_APP_DIR", d);

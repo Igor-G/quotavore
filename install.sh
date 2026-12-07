@@ -5,7 +5,7 @@
 #
 # Installs the `tokenhog` command line (and on macOS the menu bar app) from GitHub Releases.
 # Every download is checked against the release's SHA256SUMS (and, with the GitHub CLI signed in,
-# against GitHub's build attestation) before anything is installed; then it offers to set Tokenhog up.
+# SHA256SUMS against GitHub's build attestation) before anything is installed; then it offers to set Tokenhog up.
 #
 # Options (after `sh -s --` when piping):
 #   --yes          set up without asking
@@ -39,10 +39,11 @@ fetch_checked() { # name
   want=$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
   [ -n "$want" ] || die "$1 isn't listed in SHA256SUMS; nothing was installed"
   [ "$(sha256 "$tmp/$1")" = "$want" ] || die "$1 doesn't match its checksum; nothing was installed"
-  attested "$1"
 }
 # The checksums come from the same place as the files. With the GitHub CLI signed in, also check
-# GitHub's signed record that the file was built by this repository's release workflow.
+# GitHub's signed record that SHA256SUMS was built by this repository's release workflow: every
+# file is then checked against signed checksums, with one verification instead of one per file
+# (each takes several seconds).
 attested() { # name
   case "$base" in https://*) ;; *) return 0 ;; esac
   if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
@@ -147,6 +148,7 @@ main() {
   # ---- download and check everything before installing anything ---------------------------
   say "Installing Tokenhog ($target) from $base"
   fetch SHA256SUMS
+  attested SHA256SUMS
   fetch_checked "tokenhog-$target.tar.gz"
   if [ "$APP" = 1 ]; then fetch_checked Tokenhog-macos.app.tar.gz; fi
 
@@ -172,9 +174,11 @@ main() {
     # copy next to the old app first, so the old one goes only once the new one is complete
     rm -rf "$app_dir/.Tokenhog.app.new"
     mv "$tmp/app/Tokenhog.app" "$app_dir/.Tokenhog.app.new"
+    # -a: by default pgrep and pkill skip their own ancestors, and when the app's Update button
+    # started this, the app is one (BSD pgrep; this part only runs on macOS)
     was_open=0
-    pgrep -x tokenhog-app > /dev/null 2>&1 && was_open=1
-    pkill -x tokenhog-app 2> /dev/null || true
+    pgrep -a -x tokenhog-app > /dev/null 2>&1 && was_open=1
+    pkill -a -x tokenhog-app 2> /dev/null || true
     rm -rf "$app_dir/Tokenhog.app"
     mv "$app_dir/.Tokenhog.app.new" "$app_dir/Tokenhog.app"
     app="$app_dir/Tokenhog.app"
@@ -198,7 +202,9 @@ main() {
       case "$answer" in ""|y|Y|yes|Yes) setup_now=1 ;; esac
     fi
   fi
-  if [ "$setup_now" != 1 ]; then
+  # `tokenhog update` from 0.8.3 on restarts the agent itself once this is done (TOKENHOG_RELOADS);
+  # older ones need it done here
+  if [ "$setup_now" != 1 ] && [ -z "${TOKENHOG_RELOADS:-}" ]; then
     reload_agent
   fi
   if [ "$setup_now" = 1 ]; then

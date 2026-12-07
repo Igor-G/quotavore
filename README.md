@@ -207,7 +207,9 @@ Claude Code keeps every session's transcript, the tool outputs it saved beside i
 shell snapshots and pasted text. Some of it outlives what it's for: checkpoints of sessions that
 ended weeks ago, snapshots of shells that didn't exit cleanly, whole sessions of temporary folders and
 removed worktrees. `quotavore clean` (or Settings › Storage in the app) shows how much of each there is
-and what it's for. Nothing is deleted until you pick it:
+and what it's for, the big sessions you haven't used for 3 days or more, and the disk's free space.
+The app's main screen mentions it only when it's worth a look: a gigabyte or more could go, or the
+disk is nearly full. Nothing is deleted until you pick it:
 
 ```sh
 quotavore clean leftovers      # everything left over (not whole sessions)

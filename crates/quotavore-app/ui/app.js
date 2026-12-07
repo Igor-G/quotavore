@@ -141,6 +141,11 @@ function renderBanner(s) {
     const U = s.updates;
     b = `<div class="banner"><div class="txt"><b>Quotavore ${esc(U.latest)} is out.</b> This Mac has ${esc(U.current)}.${U.auto ? " It installs by itself within a day." : ""}</div>
       ${updateBtn(s)}<button class="icon-btn" data-updateclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
+  } else if (diskNote(s)) {
+    const D = diskNote(s);
+    b = `<div class="banner"><div class="txt">${D.low ? `<b>Your disk is nearly full: ${bytes(D.free)} free.</b> ${bytes(D.can)} of Claude Code's data can go.`
+      : `<b>${bytes(D.can)} of Claude Code's data can go.</b> From sessions that ended.`}</div>
+      <button class="btn" data-diskopen>Review</button><button class="icon-btn" data-diskclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
   }
   $("#banner").innerHTML = b;
 }
@@ -583,15 +588,31 @@ function bytes(b) {
   if (b >= 1e3) return Math.round(b / 1e3) + " KB";
   return b + " B";
 }
+// what could go: leftovers and big finished sessions (machines before 0.10.2 send leftovers only)
+const canGo = (S) => S.reclaimable ?? S.cleanable ?? 0;
+// nearly full: under 20 GB or a tenth of the disk free
+const diskLow = (free, total) => free != null && !!total && (free < 20e9 || free / total < 0.1);
 function storageOf(m) {
   const S = m.storage;
   if (!S) return "";
-  return `Claude Code data ${bytes(S.claude)}${S.cleanable ? ` · ${bytes(S.cleanable)} left over` : ""} · Quotavore ${bytes(S.quotavore)}`;
+  return `Claude Code data ${bytes(S.claude)}${canGo(S) ? ` · ${bytes(canGo(S))} can go` : ""} · Quotavore ${bytes(S.quotavore)}${S.free != null ? ` · ${bytes(S.free)} free` : ""}`;
 }
 function storageLine(s) {
   const me = s.machines.find((m) => m.this);
   const S = me && me.storage;
-  return S ? `${bytes(S.claude)} of Claude Code data${S.cleanable ? ` · ${bytes(S.cleanable)} can go` : " · nothing left over"}` : "What Claude Code keeps on this Mac, and its leftovers";
+  return S ? `${bytes(S.claude)} of Claude Code data${canGo(S) ? ` · ${bytes(canGo(S))} can go` : " · nothing left over"}${diskLow(S.free, S.disk) ? ` · disk nearly full` : ""}` : "What Claude Code keeps on this Mac, and its leftovers";
+}
+// The main screen speaks up only when cleaning would be worth it: a gigabyte or more could go,
+// or the disk is nearly full and 100 MB could. Closed, it waits until twice as much could go.
+function diskNote(s) {
+  const me = s.machines.find((m) => m.this);
+  const S = me && me.storage;
+  if (!S) return null;
+  const can = canGo(S), low = diskLow(S.free, S.disk);
+  if (!(can >= 1e9 || (low && can >= 100e6))) return null;
+  const closed = Number(store.get("disk.closed")) || 0;
+  if (closed && can < closed * 2) return null;
+  return { can, low, free: S.free };
 }
 
 function renderStorage(s) {
@@ -608,12 +629,16 @@ function renderStorage(s) {
   const row = (g) => `<div class="item"><span class="dot ${g.items.length ? "active" : ""}"></span><span class="title">${esc(g.label)}</span>
       <span class="right" style="grid-row:span 2">${g.items.length ? bytes(g.bytes) + " " : ""}${cleanBtn(g.kind, g.items.length)}</span>
       <span class="meta wrap">${esc(g.help)} ${g.items.length ? `${g.items.length} unchanged for ${g.days}+ days.` : `None unchanged for ${g.days}+ days.`}</span></div>`;
-  let h = `<div class="list"><div class="item"><span class="dot"></span><span class="title">Claude Code's data</span><span class="right">${bytes(R.claude_bytes)}</span>
+  const low = diskLow(R.disk_free, R.disk_total);
+  let h = `<div class="list">${R.disk_free != null ? `<div class="item"><span class="dot ${low ? "warn" : ""}"></span><span class="title">Free on this disk</span><span class="right">${bytes(R.disk_free)}</span>
+      <span class="meta wrap">of ${bytes(R.disk_total)}${low ? ". Nearly full: cleaning below helps, once the trash is emptied." : ""}</span></div>` : ""}
+    <div class="item"><span class="dot"></span><span class="title">Claude Code's data</span><span class="right">${bytes(R.claude_bytes)}</span>
       <span class="meta">${esc(home(R.claude_dir))}</span></div>
-    <div class="item"><span class="dot"></span><span class="title">Left over, can go</span><span class="right">${bytes(R.cleanable_bytes)}</span>
-      <span class="meta wrap">From sessions that ended. Running sessions are never touched.</span></div>
+    <div class="item"><span class="dot"></span><span class="title">Can go</span><span class="right">${bytes(R.reclaimable_bytes ?? R.cleanable_bytes)}</span>
+      <span class="meta wrap">${R.finished && R.finished.length ? `Leftovers ${bytes(R.cleanable_bytes)}, and ${R.finished.length} big session${R.finished.length > 1 ? "s" : ""} not used for 3+ days. ` : "Left over from sessions that ended. "}Running sessions are never touched.</span></div>
     <div class="item"><span class="dot"></span><span class="title">Quotavore's own data</span><span class="right">${bytes(R.quotavore_bytes)}</span>
       <span class="meta wrap">Tidied by itself once a day: old meter readings thinned out, the database compacted.</span></div></div>`;
+  h += renderBigSessions(R, s, "finished");
   h += `<h3>Leftovers <span class="aside">${leftN ? cleanBtn("leftovers", leftN, "Clean all " + bytes(leftBytes), bytes(leftBytes)) : ""}</span></h3><div class="list">${left.map(row).join("")}</div>`;
   if (old) h += `<h3>Whole sessions</h3><div class="list">${row(old)}</div>`;
   if (C === "old-sessions") h += `<p class="note pad">Old sessions can't be resumed with /resume once they're gone. Quotavore keeps their usage either way.</p>`;
@@ -637,11 +662,15 @@ function sessionParts(x) {
 function sessionName(x) {
   return x.title || x.project || x.id.slice(0, 8);
 }
-function renderBigSessions(R, s) {
+// part "finished": the big sessions that could go, shown first; otherwise the biggest of the rest
+function renderBigSessions(R, s, part) {
   const C = state.storageConfirm;
-  const shown = state.storageAll ? R.sessions : R.sessions.slice(0, 8);
-  const total = R.sessions.reduce((a, x) => a + x.total, 0);
-  let h = `<h3>Biggest sessions <span class="aside">${bytes(total)} in the ${R.sessions.length} biggest</span></h3><div class="list">` + shown.map((x) => {
+  const fin = new Set(R.finished || []);
+  const done = R.sessions.filter((x) => fin.has(x.id));
+  const rest = R.sessions.filter((x) => !fin.has(x.id));
+  const shown = state.storageAll ? rest : rest.slice(0, 8);
+  const total = rest.reduce((a, x) => a + x.total, 0);
+  const sessRow = (x) => {
     const key = "s:" + x.id;
     const btn = x.hold ? "" : C === key
       ? `<button class="btn primary" data-ssess="${esc(x.id)}">Move to trash</button>`
@@ -650,7 +679,11 @@ function renderBigSessions(R, s) {
     return `<div class="item"><span class="dot ${x.running ? "busy" : ""}"></span><span class="title">${esc(sessionName(x))}</span>
       <span class="right" style="grid-row:span 2">${bytes(x.total)} ${btn}</span>
       <span class="meta wrap">${esc([x.title && x.project, when, sessionParts(x)].filter(Boolean).join(" · "))}${x.hold && x.hold !== "running" ? `<br>${esc(HOLD[x.hold] || "")}` : ""}${C === key ? "<br>It can't be resumed once it's gone. Quotavore keeps its usage." : ""}</span></div>`;
-  }).join("") + (R.sessions.length > shown.length ? `<button class="nav-row" data-sall><span class="txt">Show all ${R.sessions.length}</span><span class="chev">›</span></button>` : "") + `</div>`;
+  };
+  if (part === "finished") return done.length ? `<h3>Finished sessions <span class="aside">${bytes(R.finished_bytes)}</span></h3>
+    <p class="note pad">Big sessions not used for 3 days or more. Clean the ones you won't resume.</p><div class="list">${done.map(sessRow).join("")}</div>` : "";
+  let h = `<h3>Biggest sessions <span class="aside">${bytes(total)} in the ${rest.length} biggest</span></h3><div class="list">` + shown.map(sessRow).join("")
+    + (rest.length > shown.length ? `<button class="nav-row" data-sall><span class="txt">Show all ${rest.length}</span><span class="chev">›</span></button>` : "") + `</div>`;
   if (R.sessions.some((x) => x.running && x.total >= 500e6)) {
     h += `<p class="note pad">A running session can't be cleaned: Claude Code is still writing to it. Once it's ended, it can.</p>`;
   }
@@ -1081,6 +1114,8 @@ async function onClick(e) {
   if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
+  if ("diskopen" in d) { state.back = state.tab; state.direct = true; state.tab = "storage"; state.storage = null; state.storageConfirm = null; $("#panel").scrollTop = 0; render(); loadStorage(); return; }
+  if ("diskclose" in d) { const D = state.snap && diskNote(state.snap); store.set("disk.closed", D ? D.can : 0); render(); return; }
   if ("updateclose" in d) { store.set("update.closed", state.snap && state.snap.updates ? state.snap.updates.latest : null); render(); return; }
   if ("update" in d) {
     if (state.updating) return;
@@ -1274,12 +1309,15 @@ document.addEventListener("change", (e) => {
 });
 
 $("#back").addEventListener("click", () => {
-  state.tab = state.tab === "settings" ? state.back || "now" : "settings";
+  // a page opened straight from the main screen goes back there
+  state.tab = state.tab === "settings" || state.direct ? state.back || "now" : "settings";
+  state.direct = false;
   $("#panel").scrollTop = 0; render();
 });
 $("#settings").addEventListener("click", () => {
   if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
-  state.back = state.tab; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs(); loadRelay();
+  if (!state.direct) state.back = state.tab;
+  state.direct = false; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs(); loadRelay();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") invoke("hide");

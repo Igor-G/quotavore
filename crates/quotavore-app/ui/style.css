@@ -163,6 +163,7 @@ h3 .aside { margin-left: auto; font-weight: 500; color: var(--text-3); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); grid-row: span 2; }
 .dot.busy { background: var(--good); animation: pulse 1.6s ease-out infinite; }
 .dot.active { background: var(--accent); }
+.dot.warn { background: var(--warning); }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10,172,35,.5); } 100% { box-shadow: 0 0 0 6px rgba(10,172,35,0); } }
 details.more > summary { list-style: none; cursor: pointer; color: var(--text-2); padding: 2px 4px 10px; font-size: 12px; font-weight: 500; }
 details.more > summary::-webkit-details-marker { display: none; }

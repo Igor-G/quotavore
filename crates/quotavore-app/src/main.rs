@@ -197,11 +197,14 @@ fn alerts_on() -> bool {
 
 // ---- storage ----------------------------------------------------------------------------
 
-/// What Claude Code keeps on this machine and which of it is left over (nothing is moved).
+/// What Claude Code keeps on this machine and which of it is left over (nothing is moved). It
+/// becomes the summary too, so the main screen's disk notice follows a clean at once.
 #[tauri::command]
 async fn storage() -> Result<Value, String> {
     let conn = db::open_ro(&paths::db_path()).ok();
-    serde_json::to_value(quotavore_core::storage::scan(conn.as_ref(), None, chrono::Utc::now().timestamp())).map_err(err)
+    let r = quotavore_core::storage::scan(conn.as_ref(), None, chrono::Utc::now().timestamp());
+    quotavore_core::storage::save_summary(&r);
+    serde_json::to_value(r).map_err(err)
 }
 
 /// Move the chosen kinds to the trash (scanned again first: never from the list on screen).

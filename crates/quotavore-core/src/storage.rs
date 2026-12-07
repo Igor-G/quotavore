@@ -134,6 +134,10 @@ pub struct SessionSize {
 
 /// A session changed this recently may be starting up or resuming: left alone.
 pub const SESSION_QUIET_SECS: i64 = 10 * 60;
+/// A session not used for this many days, not running and fully read, is finished: it can go
+/// whole (its usage stays in Quotavore). Only the big ones count, as they're worth the bother.
+pub const FINISHED_DAYS: i64 = 3;
+pub const FINISHED_MIN_BYTES: u64 = 100 << 20;
 /// How many of the biggest sessions a report lists.
 pub const SESSIONS_LISTED: usize = 30;
 /// How many of them go into the summary other machines see.
@@ -167,6 +171,14 @@ pub struct Report {
     pub quotavore_bytes: u64,
     /// every group together, each file counted once
     pub cleanable_bytes: u64,
+    /// big finished sessions (`FINISHED_DAYS`), biggest first, and their size together
+    pub finished: Vec<String>,
+    pub finished_bytes: u64,
+    /// the groups and the finished sessions together, each file once: all that could go
+    pub reclaimable_bytes: u64,
+    /// free and total space on the disk Claude Code's folder is on (None: couldn't tell)
+    pub disk_free: Option<u64>,
+    pub disk_total: Option<u64>,
     pub groups: Vec<Group>,
     /// left alone: Quotavore hasn't finished reading a transcript in them yet
     pub held: usize,
@@ -435,21 +447,19 @@ pub fn scan_with(s: &Scan) -> Report {
     }
 
     // each file once: a session's tool outputs are also in the session
-    let mut all: Vec<(PathBuf, u64)> = groups.values().flatten().flat_map(|i| {
+    let in_groups: Vec<(PathBuf, u64)> = groups.values().flatten().flat_map(|i| {
         let one = i.paths.len() == 1;
         i.paths.iter().map(move |p| (p.clone(), if one { i.bytes } else { measure(p).0 }))
     }).collect();
-    all.sort();
-    all.dedup_by(|a, b| a.0 == b.0);
-    let mut cleanable = 0;
-    let mut kept: Vec<&Path> = Vec::new();
-    for (p, b) in &all {
-        if kept.iter().any(|k| p.starts_with(k)) {
-            continue;
-        }
-        kept.push(p);
-        cleanable += b;
-    }
+    let cleanable = once(in_groups.clone());
+    let mut finished: Vec<&SessionSize> = listed.iter()
+        .filter(|x| x.hold.is_none() && !x.running && age(x.used) >= FINISHED_DAYS && x.total >= FINISHED_MIN_BYTES)
+        .collect();
+    finished.sort_by(|a, b| b.total.cmp(&a.total).then(a.id.cmp(&b.id)));
+    let finished_bytes = finished.iter().map(|x| x.total).sum();
+    let reclaimable = once(in_groups.into_iter().chain(finished.iter().flat_map(|x| x.paths.iter().map(|p| (p.clone(), measure(p).0)))).collect());
+    let finished: Vec<String> = finished.iter().map(|x| x.id.clone()).collect();
+    let disk = fs4::statvfs(s.dir).ok();
 
     let trash = s.dir.join(TRASH);
     let claude_bytes = children(s.dir).iter().filter(|p| *p != &trash).map(|p| measure(p).0).sum();
@@ -460,6 +470,11 @@ pub fn scan_with(s: &Scan) -> Report {
         claude_bytes,
         quotavore_bytes: measure(&paths::quotavore_home()).0,
         cleanable_bytes: cleanable,
+        finished,
+        finished_bytes,
+        reclaimable_bytes: reclaimable,
+        disk_free: disk.as_ref().map(|d| d.available_space()),
+        disk_total: disk.as_ref().map(|d| d.total_space()),
         groups: KINDS.iter().map(|&k| {
             let mut items = groups.remove(&k).unwrap_or_default();
             items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
@@ -473,6 +488,22 @@ pub fn scan_with(s: &Scan) -> Report {
             listed
         },
     }
+}
+
+/// The size of these paths together, each file once: a path inside another counts with it.
+fn once(mut all: Vec<(PathBuf, u64)>) -> u64 {
+    all.sort();
+    all.dedup_by(|a, b| a.0 == b.0);
+    let mut total = 0;
+    let mut kept: Vec<&Path> = Vec::new();
+    for (p, b) in &all {
+        if kept.iter().any(|k| p.starts_with(k)) {
+            continue;
+        }
+        kept.push(p);
+        total += b;
+    }
+    total
 }
 
 /// Sessions running now, and when the earliest of them started (ms).
@@ -852,21 +883,31 @@ pub fn plausible_summary(v: &Value) -> Option<Value> {
     Some(json!({
         "claude": n("claude")?, "cleanable": n("cleanable")?, "quotavore": n("quotavore")?,
         "at": v.get("at").and_then(Value::as_i64).filter(|&t| t > 0)?,
+        // from 0.10.2 on; null from older machines
+        "reclaimable": n("reclaimable"), "free": n("free"), "disk": n("disk"),
         "sessions": sessions,
     }))
 }
 
-/// The agent, once an hour: the summary for the Machines page; once a day, the upkeep.
-pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
-    let home = paths::quotavore_home();
-    let r = scan(Some(conn), None, now);
+/// Keep `r` as this machine's summary (`storage.json`), for the Machines page, the main screen's
+/// disk notice and the main machine. The agent does once an hour, the app after each look or clean.
+pub fn save_summary(r: &Report) {
     // sizes and ids only: which session is which, the main machine knows already
     let biggest: Vec<Value> = r.sessions.iter().take(SESSIONS_SHARED).map(|x| json!({
         "id": x.id, "total": x.total, "transcript": x.transcript, "subagents": x.subagents,
         "outputs": x.outputs, "checkpoints": x.checkpoints, "used": x.used, "running": x.running,
     })).collect();
-    let sum = json!({ "at": now, "claude": r.claude_bytes, "cleanable": r.cleanable_bytes, "quotavore": r.quotavore_bytes, "sessions": biggest });
-    let _ = crate::config::write_atomic(&home.join("storage.json"), sum.to_string().as_bytes(), Some(0o600));
+    let sum = json!({
+        "at": r.at, "claude": r.claude_bytes, "cleanable": r.cleanable_bytes, "quotavore": r.quotavore_bytes,
+        "reclaimable": r.reclaimable_bytes, "free": r.disk_free, "disk": r.disk_total, "sessions": biggest,
+    });
+    let _ = crate::config::write_atomic(&paths::quotavore_home().join("storage.json"), sum.to_string().as_bytes(), Some(0o600));
+}
+
+/// The agent, once an hour: the summary (`save_summary`); once a day, the upkeep.
+pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
+    let home = paths::quotavore_home();
+    save_summary(&scan(Some(conn), None, now));
     let state = home.join("tidy.json");
     let last = paths::read_regular(&state, 1 << 16).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("at").and_then(Value::as_i64)).unwrap_or(0);
@@ -974,6 +1015,39 @@ mod tests {
     }
 
     #[test]
+    fn big_sessions_unused_for_days_are_finished_and_count_once_with_their_leftovers() {
+        let t = tmp("finished");
+        let dir = t.root.join(".claude");
+        let work = t.root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        // a long transcript, without writing it: a sparse file is as long as it says
+        let grow = |sid: &str, days_ago: i64| {
+            let p = dir.join("projects/-work").join(format!("{sid}.jsonl"));
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_len(FINISHED_MIN_BYTES + 1).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs((NOW - days_ago * DAY) as u64)).unwrap();
+        };
+        session(&dir, "-work", &work, S1, 20); // big, unused for 20 days: its outputs and checkpoints are leftovers too
+        grow(S1, 20);
+        session(&dir, "-work", &work, S2, 1); // big, but used yesterday
+        grow(S2, 1);
+        session(&dir, "-work", &work, S3, 5); // big and quiet, but running
+        grow(S3, 5);
+        session(&dir, "-work", &work, S4, 16); // quiet for long enough to leave leftovers, but small
+        let read = |_: &Path, _: u64| true;
+        let r = scan_with(&scan_of(&t, &dir, &[S3], &read));
+        assert_eq!(r.finished, [S1]);
+        let s1 = r.sessions.iter().find(|x| x.id == S1).unwrap();
+        assert_eq!(r.finished_bytes, s1.total);
+        assert_eq!(group(&r, Kind::Outputs).items.len(), 2, "S1's and S4's tool outputs");
+        // S1's leftovers are inside S1: counted once; S4's are on their own
+        let s4_left = group(&r, Kind::Outputs).bytes + group(&r, Kind::Checkpoints).bytes - 1000 - 500;
+        assert_eq!(r.reclaimable_bytes, s1.total + s4_left);
+        assert!(r.reclaimable_bytes < r.cleanable_bytes + r.finished_bytes);
+        assert!(r.disk_free.is_some_and(|f| f > 0) && r.disk_total >= r.disk_free);
+    }
+
+    #[test]
     fn another_machine_sends_sizes_and_ids_only() {
         let v = json!({ "claude": 5, "cleanable": 1, "quotavore": 2, "at": 9, "path": "/home/x",
             "sessions": [
@@ -983,6 +1057,7 @@ mod tests {
             ] });
         let p = plausible_summary(&v).unwrap();
         assert!(p.get("path").is_none());
+        assert!(p["free"].is_null() && p["reclaimable"].is_null(), "from a machine before 0.10.2");
         let list = p["sessions"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["id"], S1);

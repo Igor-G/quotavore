@@ -198,8 +198,22 @@ fn clean_sessions(conn: Option<&rusqlite::Connection>, ids: &[String], yes: bool
 
 fn show(r: &storage::Report, all: bool) -> Result<()> {
     println!("Claude Code's data here: {} in {}", size(r.claude_bytes), home(&r.claude_dir));
-    println!("Quotavore's own data:     {}", size(r.quotavore_bytes));
+    println!("Quotavore's own data:    {}", size(r.quotavore_bytes));
     println!("Left over and can go:    {}", size(r.cleanable_bytes));
+    if !r.finished.is_empty() {
+        println!(
+            "Finished sessions:       {} in {} big session{} not used for {}+ days (`quotavore clean session <id>`)",
+            size(r.finished_bytes), r.finished.len(), if r.finished.len() == 1 { "" } else { "s" }, storage::FINISHED_DAYS
+        );
+        for x in r.finished.iter().filter_map(|id| r.sessions.iter().find(|x| &x.id == id)).take(3) {
+            let name = [x.project.as_deref(), x.title.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            println!("    {:>8}  {}  used {:<8} {}", size(x.total), &x.id[..8], ago(r.at - x.used), printable_line(&name));
+        }
+    }
+    if let (Some(free), Some(total)) = (r.disk_free, r.disk_total) {
+        let low = free < 20_000_000_000 || (total > 0 && free * 10 < total);
+        println!("Free on this disk:       {} of {}{}", size(free), size(total), if low { "  (nearly full)" } else { "" });
+    }
     println!();
     for g in &r.groups {
         println!("{:<17} {:>8}  {} item{}, unchanged {}+ days", g.kind, size(g.bytes), g.items.len(), if g.items.len() == 1 { "" } else { "s" }, g.days);

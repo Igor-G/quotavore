@@ -141,7 +141,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.3 tokenhog
+cargo install --locked --git https://github.com/Igor-G/tokenhog --tag v0.8.4 tokenhog
 tokenhog setup && tokenhog agent install
 
 # menu bar app (macOS)

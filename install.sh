@@ -20,6 +20,11 @@
 #
 # Everything runs from main(), called on the last line, so a download cut off halfway runs nothing.
 set -eu
+# Started from the app (its Update button), this gets macOS's bare PATH: look where Homebrew puts
+# the GitHub CLI too, after the system's own folders, so the build attestation is still checked.
+for d in /opt/homebrew/bin /usr/local/bin; do
+  case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac
+done
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'tokenhog install: %s\n' "$*" >&2; exit 1; }

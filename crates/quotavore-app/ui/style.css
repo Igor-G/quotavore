@@ -268,6 +268,14 @@ html.vibrant .av .dot { box-shadow: none; }
 .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .2s; }
 .switch[aria-checked="true"] { background: var(--good); }
 .switch[aria-checked="true"]::after { transform: translateX(14px); }
+/* waiting for the change to take: the switch has moved, its knob spins (see markPending) */
+.switch.pending, .switch.pending:disabled { opacity: 1; cursor: progress; }
+.switch.pending[aria-checked="true"] { background: color-mix(in srgb, var(--good) 55%, var(--fill-2)); }
+.switch.pending::before { content: ""; position: absolute; z-index: 1; top: 5px; left: 5px; width: 12px; height: 12px; box-sizing: border-box;
+  border-radius: 50%; border: 2px solid rgba(0,0,0,.12); border-top-color: rgba(0,0,0,.55); animation: switch-spin .7s linear infinite; }
+.switch.pending[aria-checked="true"]::before { left: 19px; border-top-color: var(--good); }
+@keyframes switch-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .switch.pending::before { animation-duration: 2s; } }
 .nav-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px; border: 0; border-radius: var(--r-row); background: transparent; text-align: left; }
 .nav-row:hover { background: var(--hover); }
 .nav-row .txt { flex: 1; }

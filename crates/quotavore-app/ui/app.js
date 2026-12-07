@@ -919,6 +919,7 @@ function render() {
   panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, storage: renderStorage, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
   panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
   panel.scrollTop = top;
+  markPending();
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
   updated();
 }
@@ -1007,7 +1008,31 @@ function goFix(id) {
 }
 
 // ---- events -----------------------------------------------------------------------
+// A switch answers the click at once: it moves to where it's going and spins until the work is
+// done (turning the relay on takes a few seconds). Redraws in between keep that look; the redraw
+// after it shows what really happened, so one that failed moves back.
+function switchSelector(b) {
+  const a = [...b.attributes].find((x) => x.name.startsWith("data-"));
+  return a ? `button.switch[${a.name}="${CSS.escape(a.value)}"]` : null;
+}
+function markPending() {
+  const P = state.pendingSwitch;
+  const b = P && document.querySelector(P.sel);
+  if (!b) return;
+  b.classList.add("pending");
+  b.setAttribute("aria-checked", String(P.to));
+  b.setAttribute("aria-busy", "true");
+}
 document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button.switch");
+  const sel = b && !b.disabled && !state.busy && !state.pendingSwitch && switchSelector(b);
+  if (!sel) return onClick(e);
+  state.pendingSwitch = { sel, to: b.getAttribute("aria-checked") !== "true" };
+  markPending();
+  try { await onClick(e); } finally { state.pendingSwitch = null; render(); }
+});
+
+async function onClick(e) {
   const t = e.target.closest("button, .use, [data-goperiod], [data-tab]");
   if (!t) return;
   if (t.classList.contains("use") && e.target.closest(".detail")) return; // reading or selecting, not collapsing
@@ -1227,7 +1252,7 @@ document.addEventListener("click", async (e) => {
     t.classList.toggle("open");
     return;
   }
-});
+}
 
 document.addEventListener("input", (e) => {
   const P = state.pair, id = e.target.id;

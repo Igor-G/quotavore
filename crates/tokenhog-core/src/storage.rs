@@ -200,7 +200,8 @@ fn mtime(m: &fs::Metadata) -> i64 {
 /// Size and newest change of everything under `p`, links not followed.
 fn measure(p: &Path) -> (u64, i64) {
     let Ok(m) = fs::symlink_metadata(p) else { return (0, 0) };
-    let (mut bytes, mut newest) = (m.len(), mtime(&m));
+    // files only: a folder's own size differs between file systems (4 KiB on ext4)
+    let (mut bytes, mut newest) = (if m.is_dir() { 0 } else { m.len() }, mtime(&m));
     if m.is_dir() {
         let mut stack = vec![p.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -950,9 +951,7 @@ mod tests {
         assert_eq!(r.sessions.len(), 4);
         let x = &r.sessions[0];
         assert_eq!(x.id, S1, "the biggest first");
-        // the files, and the folders' own few bytes
-        let near = |got: u64, files: u64| got >= files && got < files + 1024;
-        assert!(near(x.subagents, 3003) && near(x.outputs, 1000) && near(x.checkpoints, 500), "{x:?}");
+        assert_eq!((x.subagents, x.outputs, x.checkpoints), (3003, 1000, 500));
         assert_eq!(x.total, x.transcript + x.subagents + x.outputs + x.checkpoints);
         assert_eq!(x.project.as_deref(), Some("work"));
         let hold = |id: &str| r.sessions.iter().find(|x| x.id == id).unwrap().hold;

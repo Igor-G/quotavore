@@ -612,8 +612,7 @@ fn agent(once: bool) -> Result<()> {
             // disk use for the Machines page; once a day, Quotavore's own upkeep (old meter readings,
             // the database, its old settings backups, cleaned files a week in the trash). Readings
             // that haven't reached the main machine yet are left as they are.
-            let shipped = shipper.as_ref().map(|_| quotavore_core::db::ship_watermark(&ing.conn, "meter").unwrap_or(0));
-            quotavore_core::storage::hourly(&ing.conn, chrono::Utc::now().timestamp(), shipped);
+            quotavore_core::storage::hourly(&ing.conn, chrono::Utc::now().timestamp(), shipper.is_some());
             // a new release: ask GitHub once a day (main machine), install it with update.auto
             if !updating.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let flag = updating.clone();

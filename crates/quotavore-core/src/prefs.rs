@@ -148,6 +148,10 @@ pub const ALL: &[Pref] = &[
            help: "Smaller conversations fork as Claude asks.", def: n(50_000.0, 0.0, 1_000_000.0, "tokens") },
     Pref { key: "route.by_task_notice", section: "Model routing", label: "Say when it changes a subagent's model",
            help: "A one-line notice in Claude Code, such as “Docs lookup” runs on Sonnet (looking things up).", def: Def::Bool(true) },
+    // ---- history
+    Pref { key: "history.detail_days", section: "History", label: "Keep every request and tool call for",
+           help: "Older days keep their totals per session, project, model and day, so costs and tokens stay exact; what goes is each request and tool call on its own, which recommendations (the last few weeks) and fix tracking (up to 60 days before a fix) read. Keeps Quotavore's database small.",
+           def: n(60.0, 30.0, 3650.0, "days") },
     // ---- updates
     Pref { key: "update.check", section: "Updates", label: "Check for new versions",
            help: "Once a day the main machine asks GitHub for the latest Quotavore release (one request, nothing about you in it) and tells your other machines. The app and Claude Code then say when this machine or one of your others is behind.", def: Def::Bool(true) },

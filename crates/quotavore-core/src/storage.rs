@@ -796,6 +796,10 @@ const BACKUP_DAYS: i64 = 30;
 pub struct Tidied {
     pub raw_cleared: usize,
     pub meter_thinned: usize,
+    /// old requests folded into one row per session, agent, model and day
+    pub requests_folded: usize,
+    /// old tool calls (and their outputs and filter records) dropped
+    pub tool_rows_dropped: usize,
     pub vacuumed_bytes: u64,
     pub backups_removed: usize,
     pub trash_freed: u64,
@@ -807,11 +811,57 @@ fn db_bytes(conn: &Connection) -> (u64, u64) {
     (q("PRAGMA page_count") * page, q("PRAGMA freelist_count") * page)
 }
 
-/// Fewer old meter readings, the raw fields of old ones dropped, the database compacted when a
-/// good part of it is free. `shipped`: rows above this rowid haven't reached the main machine yet.
-pub fn tidy_db(conn: &Connection, now: i64, shipped: Option<i64>) -> Result<Tidied> {
+/// What makes two old requests the same row once their day is folded (`fold_requests`).
+const FOLD_KEY: [&str; 15] = ["machine", "session_id", "agent_id", "substr(ts, 1, 10)", "project", "model", "entrypoint",
+    "effort", "sidechain", "turn_origin", "fast", "skill", "mcp_server", "mcp_tool", "cc_version"];
+
+/// Requests older than `before` become one row per session, agent, model and day (and the other
+/// columns a reader groups by): tokens and cost summed, so every total stays exact; what goes is
+/// each request on its own (its turn, its tools, its size). The folded row keeps the group's
+/// lowest rowid, so a machine that ships never sends it again; a group already folded folds in
+/// what arrives later.
+fn fold_requests(conn: &Connection, before: &str, upto: i64) -> Result<usize> {
+    let key = format!("'day|' || {}", FOLD_KEY.map(|c| format!("ifnull({c}, '')")).join(" || '|' || "));
+    let group = FOLD_KEY.join(", ");
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("DROP TABLE IF EXISTS temp.fold; DROP TABLE IF EXISTS temp.fold_rows;")?;
+    tx.execute(&format!(
+        "CREATE TEMP TABLE fold AS SELECT {key} AS k, MIN(rowid) AS rid, MIN(ts) AS ts, COUNT(*) AS n,
+             machine, session_id, agent_id, project, model, entrypoint, effort, sidechain, turn_origin, fast,
+             skill, mcp_server, mcp_tool, cc_version,
+             SUM(input) AS input, SUM(cache_read) AS cache_read, SUM(cw5m) AS cw5m, SUM(cw1h) AS cw1h,
+             SUM(output) AS output, SUM(thinking) AS thinking, SUM(web_search) AS web_search,
+             SUM(web_fetch) AS web_fetch, SUM(cost) AS cost
+         FROM requests WHERE ts < ?1 AND rowid <= ?2 GROUP BY {group} HAVING COUNT(*) > 1"),
+        rusqlite::params![before, upto],
+    )?;
+    tx.execute(&format!(
+        "CREATE TEMP TABLE fold_rows AS SELECT rowid AS r FROM requests WHERE ts < ?1 AND rowid <= ?2 AND {key} IN (SELECT k FROM fold)"),
+        rusqlite::params![before, upto],
+    )?;
+    let gone = tx.execute("DELETE FROM requests WHERE rowid IN (SELECT r FROM fold_rows)", [])?;
+    let made = tx.execute(
+        "INSERT INTO requests (rowid, req_id, msg_id, machine, session_id, agent_id, ts, project, model, entrypoint,
+             effort, sidechain, turn_origin, input, cache_read, cw5m, cw1h, output, thinking, web_search, web_fetch,
+             fast, skill, mcp_server, mcp_tool, tools, cc_version, cost, turn_id)
+         SELECT rid, 'day', k, machine, session_id, agent_id, ts, project, model, entrypoint, effort, sidechain,
+             turn_origin, input, cache_read, cw5m, cw1h, output, thinking, web_search, web_fetch, fast, skill,
+             mcp_server, mcp_tool, NULL, cc_version, cost, NULL FROM fold",
+        [],
+    )?;
+    tx.execute_batch("DROP TABLE temp.fold; DROP TABLE temp.fold_rows;")?;
+    tx.commit()?;
+    Ok(gone - made)
+}
+
+/// Fewer old meter readings, the raw fields of old ones dropped, requests and tool calls older
+/// than `detail_days` reduced to daily totals, the database compacted when a good part of it is
+/// free. `ships`: this machine sends its rows to a main machine, so only what has reached it
+/// (each table's ship watermark) is changed.
+pub fn tidy_db(conn: &Connection, now: i64, ships: bool, detail_days: i64) -> Result<Tidied> {
     let mut t = Tidied::default();
-    let upto = shipped.unwrap_or(i64::MAX);
+    let mark = |tbl: &str| if ships { crate::db::ship_watermark(conn, tbl).unwrap_or(0) } else { i64::MAX };
+    let upto = mark("meter");
     t.raw_cleared = conn.execute(
         "UPDATE meter SET raw_rate_limits = NULL, raw_prompt_cache = NULL
          WHERE ts_ms < ?1 AND rowid <= ?2 AND (raw_rate_limits IS NOT NULL OR raw_prompt_cache IS NOT NULL)",
@@ -826,10 +876,19 @@ pub fn tidy_db(conn: &Connection, now: i64, shipped: Option<i64>) -> Result<Tidi
              SELECT MIN(rowid) FROM meter WHERE ts_ms < ?1 GROUP BY machine, five_reset, week_reset)",
         rusqlite::params![(now - THIN_AFTER_DAYS * DAY) * 1000, upto],
     )?;
+    if detail_days > 0 {
+        let before = chrono::DateTime::from_timestamp(now - detail_days * DAY, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        t.requests_folded = fold_requests(conn, &before, mark("requests"))?;
+        for tbl in ["tool_outputs", "filter_events", "tool_calls"] {
+            t.tool_rows_dropped += conn.execute(&format!("DELETE FROM {tbl} WHERE ts < ?1 AND rowid <= ?2"), rusqlite::params![before, mark(tbl)])?;
+        }
+    }
     // rows made smaller leave part-filled pages rather than free ones: compact after a big
     // clean-up too, not only when whole pages are free
     let (total, free) = db_bytes(conn);
-    if t.raw_cleared + t.meter_thinned >= 5_000 || (free >= 8 << 20 && free * 10 >= total) {
+    if t.raw_cleared + t.meter_thinned + t.requests_folded + t.tool_rows_dropped >= 5_000 || (free >= 8 << 20 && free * 10 >= total) {
         conn.execute_batch("VACUUM;")?;
         t.vacuumed_bytes = total.saturating_sub(db_bytes(conn).0);
     }
@@ -907,7 +966,7 @@ pub fn save_summary(r: &Report) {
 }
 
 /// The agent, once an hour: the summary (`save_summary`); once a day, the upkeep.
-pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
+pub fn hourly(conn: &Connection, now: i64, ships: bool) {
     let home = paths::quotavore_home();
     save_summary(&scan(Some(conn), None, now));
     let state = home.join("tidy.json");
@@ -919,7 +978,8 @@ pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
     if now - last < DAY && !(free >= 8 << 20 && free * 10 >= total) {
         return;
     }
-    let mut t = match tidy_db(conn, now, shipped) {
+    let detail_days = crate::prefs::Prefs::load().num("history.detail_days") as i64;
+    let mut t = match tidy_db(conn, now, ships, detail_days) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("quotavore agent: database upkeep: {e:#}");
@@ -928,10 +988,10 @@ pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
     };
     t.backups_removed = prune_backups_in(&paths::claude_dir(), now);
     t.trash_freed = empty(Some(TRASH_DAYS), now);
-    if t.meter_thinned + t.backups_removed > 0 || t.vacuumed_bytes + t.trash_freed > 0 {
+    if t.meter_thinned + t.requests_folded + t.tool_rows_dropped + t.backups_removed > 0 || t.vacuumed_bytes + t.trash_freed > 0 {
         eprintln!(
-            "quotavore agent: upkeep: {} old meter readings thinned out, database {} MB smaller, {} old settings backups removed, {} MB of old trash emptied",
-            t.meter_thinned, t.vacuumed_bytes >> 20, t.backups_removed, t.trash_freed >> 20
+            "quotavore agent: upkeep: {} old meter readings thinned out, {} old requests folded into daily totals, {} old tool calls dropped, database {} MB smaller, {} old settings backups removed, {} MB of old trash emptied",
+            t.meter_thinned, t.requests_folded, t.tool_rows_dropped, t.vacuumed_bytes >> 20, t.backups_removed, t.trash_freed >> 20
         );
     }
     let _ = crate::config::write_atomic(&state, json!({ "at": now, "last": t }).to_string().as_bytes(), Some(0o600));
@@ -1218,7 +1278,7 @@ mod tests {
         }
         c.execute("INSERT INTO meter (ts_ms, machine, session_id, five_pct, five_reset, raw_rate_limits) VALUES (?1, 'm', 's', 50, 300, '{}')",
                   [NOW * 1000]).unwrap();
-        let t = tidy_db(&c, NOW, None).unwrap();
+        let t = tidy_db(&c, NOW, false, 90).unwrap();
         // the 10 minutes fall in 11 clock minutes: the last of each stays, and the window's first
         assert_eq!(t.meter_thinned, 600 - 11 - 1);
         let (lo, hi): (f64, f64) = c.query_row("SELECT MIN(five_pct), MAX(five_pct) FROM meter WHERE five_reset = 100", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1232,6 +1292,84 @@ mod tests {
         for i in 0..100i64 {
             c2.execute("INSERT INTO meter (ts_ms, machine, five_pct, five_reset, week_reset) VALUES (?1, 'm', 1, 1, 1)", [old + i * 100]).unwrap();
         }
-        assert_eq!(tidy_db(&c2, NOW, Some(50)).unwrap().meter_thinned, 49);
+        crate::db::set_ship_watermark(&c2, "meter", 50).unwrap();
+        assert_eq!(tidy_db(&c2, NOW, true, 90).unwrap().meter_thinned, 49);
+    }
+
+    #[test]
+    fn old_days_fold_into_totals_that_still_add_up() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let at = |days: i64, min: i64| chrono::DateTime::from_timestamp(NOW - days * DAY + min * 60, 0).unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let req = |id: &str, ts: &str, sid: &str, model: &str| {
+            c.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, project, model, sidechain, input, cache_read, cw5m, cw1h, output, cost, turn_id, tools)
+                       VALUES (?1, 'm', 'mac', ?2, ?3, 'p', ?4, 0, 10, 100, 5, 0, 7, 0.5, 't', 'Read')", rusqlite::params![id, sid, ts, model]).unwrap();
+            c.execute("INSERT INTO tool_calls (tool_use_id, session_id, req_id, ts, tool) VALUES (?1, ?2, ?1, ?3, 'Read')", rusqlite::params![id, sid, ts]).unwrap();
+            c.execute("INSERT INTO tool_outputs (tool_use_id, session_id, ts, bytes) VALUES (?1, ?2, ?3, 9)", rusqlite::params![id, sid, ts]).unwrap();
+        };
+        // 100 days ago: three requests in one session on one model, one on another, one in another session
+        for i in 0..3 {
+            req(&format!("a{i}"), &at(100, i), "s1", "opus");
+        }
+        req("b", &at(100, 5), "s1", "haiku");
+        req("c", &at(100, 6), "s2", "opus");
+        // last week: left as it is
+        req("d", &at(7, 0), "s1", "opus");
+        req("e", &at(7, 1), "s1", "opus");
+        let sums = |c: &Connection| c.query_row("SELECT SUM(input), SUM(cache_read), SUM(output), ROUND(SUM(cost), 2), COUNT(DISTINCT session_id) FROM requests",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?))).unwrap();
+        let before = sums(&c);
+        let t = tidy_db(&c, NOW, false, 90).unwrap();
+        assert_eq!((t.requests_folded, t.tool_rows_dropped), (2, 10), "a0..a2 became one row; 5 old calls and their outputs went");
+        assert_eq!(sums(&c), before, "every total is unchanged");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 5);
+        let (n, turn): (i64, Option<String>) = c.query_row("SELECT input, turn_id FROM requests WHERE req_id = 'day' AND model = 'opus' AND session_id = 's1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, turn), (30, None));
+        // a late row for a folded day folds in; running again changes nothing else
+        req("a9", &at(100, 9), "s1", "opus");
+        tidy_db(&c, NOW, false, 90).unwrap();
+        assert_eq!(c.query_row("SELECT input FROM requests WHERE req_id = 'day' AND model = 'opus' AND session_id = 's1'", [], |r| r.get::<_, i64>(0)).unwrap(), 40);
+        assert_eq!(tidy_db(&c, NOW, false, 90).unwrap().requests_folded, 0);
+        // a machine that ships: only what the main machine has is folded, and the folded row is
+        // never above the watermark (so it isn't sent again)
+        let c2 = Connection::open_in_memory().unwrap();
+        c2.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c2).unwrap();
+        for i in 0..4 {
+            c2.execute("INSERT INTO requests (req_id, msg_id, session_id, ts, model, input, cost) VALUES (?1, 'm', 's', ?2, 'opus', 1, 1)",
+                       rusqlite::params![format!("r{i}"), at(100, i)]).unwrap();
+        }
+        crate::db::set_ship_watermark(&c2, "requests", 2).unwrap();
+        assert_eq!(tidy_db(&c2, NOW, true, 90).unwrap().requests_folded, 1);
+        let top: i64 = c2.query_row("SELECT MAX(rowid) FROM requests WHERE req_id = 'day'", [], |r| r.get(0)).unwrap();
+        assert!(top <= 2);
+        assert_eq!(c2.query_row("SELECT COUNT(*), SUM(input) FROM requests", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (3, 4));
+        // 0 keeps everything
+        assert_eq!(tidy_db(&c, NOW + 400 * DAY, false, 0).unwrap().requests_folded, 0);
+    }
+
+    #[test]
+    fn a_transcript_read_again_doesnt_count_a_folded_day_twice() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let r = |id: &str, days: i64| crate::transcript::Request {
+            req_id: id.into(), msg_id: "m".into(), session_id: "s".into(), model: "opus".into(), input: 10, cost: 1.0,
+            ts: chrono::DateTime::from_timestamp(now - days * DAY, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ..Default::default()
+        };
+        for id in ["a", "b"] {
+            crate::db::upsert_request(&c, &r(id, 100), "mac", "", None).unwrap();
+        }
+        assert_eq!(tidy_db(&c, now, false, 90).unwrap().requests_folded, 1);
+        crate::db::upsert_request(&c, &r("a", 100), "mac", "", None).unwrap();
+        crate::db::upsert_request(&c, &r("x", 2), "mac", "", None).unwrap();
+        let (n, input): (i64, i64) = c.query_row("SELECT COUNT(*), SUM(input) FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, input), (2, 30), "the folded day still counts 20; today's request is added");
     }
 }

@@ -29,7 +29,15 @@ const H: f64 = 620.0;
 struct State {
     recs: Mutex<Option<(Instant, Value)>>,
     hidden_at: Mutex<Option<Instant>>,
+    /// bumped on every show and hide: a pending close of the hidden popover checks it's still current
+    shown: std::sync::atomic::AtomicU64,
+    /// where to open the popover once a fresh one has loaded
+    open_at: Mutex<Option<Option<Rect>>>,
 }
+
+/// How long a hidden popover is kept before it's closed, which frees its web view (most of the
+/// app's memory). Opening it again within this is instant; after, it loads afresh.
+const KEEP_HIDDEN: Duration = Duration::from_secs(45);
 
 fn err(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
@@ -467,8 +475,30 @@ fn open_thing(what: &str) {
 }
 
 #[tauri::command]
-fn hide(window: WebviewWindow) {
-    let _ = window.hide();
+fn hide(app: AppHandle) {
+    hide_popover(&app);
+}
+
+/// Hide the popover, and close it for good if it's still hidden a little later.
+fn hide_popover(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let Some(win) = app.get_webview_window("main") else { return };
+    let _ = win.hide();
+    let state = app.state::<State>();
+    *state.hidden_at.lock().unwrap() = Some(Instant::now());
+    let _ = app.emit("popover", false);
+    let ticket = state.shown.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(KEEP_HIDDEN);
+        if app.state::<State>().shown.load(Ordering::SeqCst) == ticket {
+            if let Some(w) = app.get_webview_window("main") {
+                if !w.is_visible().unwrap_or(false) {
+                    let _ = w.destroy();
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -526,9 +556,9 @@ fn place(win: &WebviewWindow, rect: &Rect) {
 }
 
 fn toggle(app: &AppHandle, rect: Option<Rect>) {
-    let Some(win) = app.get_webview_window("main") else { return };
-    if win.is_visible().unwrap_or(false) {
-        let _ = win.hide();
+    let win = app.get_webview_window("main");
+    if win.as_ref().is_some_and(|w| w.is_visible().unwrap_or(false)) {
+        hide_popover(app);
         return;
     }
     // the click that blurred (and so hid) the popover must not reopen it
@@ -536,6 +566,20 @@ fn toggle(app: &AppHandle, rect: Option<Rect>) {
     if state.hidden_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
         return;
     }
+    state.shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // a pending close no longer applies
+    match win {
+        Some(win) => show(app, &win, rect),
+        None => {
+            // closed while hidden: load a fresh one, shown once its page is ready (build_window)
+            *state.open_at.lock().unwrap() = Some(rect);
+            if build_window(app).is_err() {
+                state.open_at.lock().unwrap().take();
+            }
+        }
+    }
+}
+
+fn show(app: &AppHandle, win: &WebviewWindow, rect: Option<Rect>) {
     match rect {
         Some(r) => place(&win, &r),
         None => {
@@ -563,15 +607,21 @@ fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         b.transparent(true)
             .effects(EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build())
     };
+    let handle = app.clone();
+    let b = b.on_page_load(move |win, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            if let Some(rect) = handle.state::<State>().open_at.lock().unwrap().take() {
+                show(&handle, &win, rect);
+            }
+        }
+    });
     let win = b.build()?;
     let handle = app.clone();
     win.on_window_event(move |e| {
         if let WindowEvent::Focused(false) = e {
-            if let Some(w) = handle.get_webview_window("main") {
-                let _ = w.hide();
+            if handle.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+                hide_popover(&handle);
             }
-            *handle.state::<State>().hidden_at.lock().unwrap() = Some(Instant::now());
-            let _ = handle.emit("popover", false);
         }
     });
     Ok(win)
@@ -606,7 +656,6 @@ fn main() {
             if alerts_on() {
                 std::thread::spawn(|| notify::authorize(Duration::from_secs(300)));
             }
-            build_window(app.handle())?;
             let open = MenuItem::with_id(app, "open", "Open Quotavore", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Quotavore", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
@@ -646,6 +695,13 @@ fn main() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("quotavore-app failed to start");
+        .build(tauri::generate_context!())
+        .expect("quotavore-app failed to start")
+        .run(|_, e| {
+            // closing the hidden popover closes the last window: the app stays in the menu bar.
+            // Quit (app.exit) carries a code and still ends it.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = e {
+                api.prevent_exit();
+            }
+        });
 }

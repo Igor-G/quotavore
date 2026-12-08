@@ -571,6 +571,17 @@ pub fn insert_session_meta(conn: &Connection, session_id: &str, kind: &str, valu
 /// Upsert keeping the MAX of every counter: if a version ever streams partial
 /// usage on early rows, the final (largest) values win and nothing double counts.
 pub fn upsert_request(conn: &Connection, r: &Request, machine: &str, origin: &str, turn: Option<&str>) -> Result<()> {
+    // a transcript read again from the start (after an upgrade, say): a day the upkeep has
+    // already folded into totals (storage::fold_requests) has this request counted
+    if r.ts.len() >= 10 && r.ts.as_str() < (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339().as_str() {
+        let day = &r.ts[..10];
+        let folded = conn
+            .prepare_cached("SELECT 1 FROM requests WHERE session_id = ?1 AND ts >= ?2 AND ts < ?2 || 'U' AND req_id = 'day' LIMIT 1")?
+            .exists(params![r.session_id, day])?;
+        if folded {
+            return Ok(());
+        }
+    }
     conn.prepare_cached(
         "INSERT INTO requests (req_id, msg_id, machine, session_id, agent_id, ts, project, model, entrypoint,
              effort, sidechain, turn_origin, input, cache_read, cw5m, cw1h, output, thinking, web_search,

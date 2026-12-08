@@ -741,6 +741,8 @@ impl Socket {
         };
         let mut req = url.as_str().into_client_request()?;
         req.headers_mut().insert("Authorization", auth.parse()?);
+        // like every other call, so the relay's edge can tell Quotavore from everything else
+        req.headers_mut().insert("User-Agent", concat!("quotavore/", env!("CARGO_PKG_VERSION")).parse()?);
         let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(WS_MAX)).max_frame_size(Some(WS_MAX));
         let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(limits)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 404 => relay::Gone.into(),

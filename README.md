@@ -144,7 +144,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.3 quotavore
+cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.4 quotavore
 quotavore setup && quotavore agent install
 
 # menu bar app (macOS)

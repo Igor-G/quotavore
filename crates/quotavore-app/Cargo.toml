@@ -16,7 +16,7 @@ chrono = "0.4.45"
 gethostname = "1.1.0"
 serde_json = "1.0.154"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
-quotavore-core = { version = "0.10.3", path = "../quotavore-core" }
+quotavore-core = { version = "0.10.4", path = "../quotavore-core" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

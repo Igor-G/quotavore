@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "quotavore"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2872,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "quotavore-app"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "block2",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "quotavore-core"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

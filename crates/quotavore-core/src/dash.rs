@@ -125,6 +125,10 @@ pub struct Updates {
     pub latest: Option<String>,
     pub auto: bool,
     pub check: bool,
+    /// when this machine last asked GitHub (None on a paired machine: its main one tells it)
+    pub checked_at: Option<i64>,
+    /// this machine asks GitHub itself (it doesn't send to a main machine)
+    pub asks: bool,
     /// the last update that didn't install: {version, error}
     pub failed: Option<serde_json::Value>,
 }
@@ -611,8 +615,11 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     }
     let cfg = crate::config::load();
     let p = crate::prefs::Prefs::from_value(cfg.clone());
+    let ustate = crate::update::state();
+    let asks = cfg.get("hub").is_none();
     let updates = Updates { current: crate::update::current().into(), latest, auto: p.bool("update.auto"), check: p.bool("update.check"),
-                           failed: crate::update::state().get("failed").cloned() };
+                           checked_at: ustate.get("checked_at").and_then(serde_json::Value::as_i64).filter(|_| asks), asks,
+                           failed: ustate.get("failed").cloned() };
     let hub_port = cfg.get("hub_server").and_then(|h| h.get("port")).and_then(serde_json::Value::as_u64);
 
     Ok(Snapshot {

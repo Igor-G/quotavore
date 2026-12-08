@@ -710,8 +710,8 @@ function renderUpdates(s, sw) {
   const failed = U.failed && U.failed.version === U.latest ? `<span class="meta warn">The last try didn't install: ${esc(U.failed.error)}</span>` : "";
   const line = newRelease(s) ? `<div class="item"><span class="dot"></span><span class="title">Quotavore ${esc(U.latest)} is out</span>
         <span class="right" style="grid-row:span 2">${updateBtn(s)}</span><span class="meta">This Mac has ${esc(U.current)}${where}</span>${failed}</div>`
-    : `<div class="item"><span class="dot busy"></span><span class="title">Quotavore ${esc(U.current)}</span><span class="right" style="grid-row:span 2"></span>
-        <span class="meta">${U.latest ? "Up to date" : U.check ? "Checks for new versions once a day" : "Not checking for new versions"}${where}</span></div>`;
+    : `<div class="item"><span class="dot busy"></span><span class="title">Quotavore ${esc(U.current)}</span><span class="right" style="grid-row:span 2">${U.asks ? (state.checking ? `<button class="btn" disabled>Checking…</button>` : `<button class="btn" data-checkupdates>Check now</button>`) : ""}</span>
+        <span class="meta">${U.latest ? "Up to date" : U.check ? "Checks for new versions once a day" : "Not checking for new versions"}${U.checked_at ? ` · checked ${esc(when(U.checked_at, s.now))}` : ""}${where}</span></div>`;
   return `<div class="list">${line}${sw("Update automatically", "Every machine installs new releases by itself, checked like a manual update", U.auto, "data-autoupdate")}</div>`;
 }
 
@@ -1117,6 +1117,17 @@ async function onClick(e) {
   if ("diskopen" in d) { state.back = state.tab; state.direct = true; state.tab = "storage"; state.storage = null; state.storageConfirm = null; $("#panel").scrollTop = 0; render(); loadStorage(); return; }
   if ("diskclose" in d) { const D = state.snap && diskNote(state.snap); store.set("disk.closed", D ? D.can : 0); render(); return; }
   if ("updateclose" in d) { store.set("update.closed", state.snap && state.snap.updates ? state.snap.updates.latest : null); render(); return; }
+  if ("checkupdates" in d) {
+    if (state.checking) return;
+    state.checking = true; render();
+    try {
+      const v = await invoke("check_updates");
+      await load(true);
+      toast(state.snap && newRelease(state.snap) ? `Quotavore ${v} is out` : `Quotavore ${v} is the latest`);
+    } catch (e) { toast(String(e)); }
+    state.checking = false; render();
+    return;
+  }
   if ("update" in d) {
     if (state.updating) return;
     state.updating = true; render();
@@ -1133,7 +1144,7 @@ async function onClick(e) {
       toast(on ? "Every machine now installs new versions by itself." : "Automatic updates off.");
     });
   }
-  if ("refresh" in d) { await load(true); toast("Up to date"); return; }
+  if ("refresh" in d) { await load(true); toast("Refreshed"); return; }
   if ("redoctor" in d) { state.doctor = null; render(); return loadDoctor(); }
   if ("relaycancel" in d) { state.relayConfirm = null; render(); return; }
   if ("relay" in d) {

@@ -295,6 +295,16 @@ async fn update_now() -> Result<(), String> {
     Ok(())
 }
 
+/// Ask GitHub for the latest release now (Settings › Updates › Check now): the same one GET as
+/// the daily check. A paired machine learns it from its main machine instead.
+#[tauri::command]
+async fn check_updates() -> Result<String, String> {
+    if quotavore_core::config::load().get("hub").is_some() {
+        return Err("This Mac learns about new versions from your main machine.".into());
+    }
+    blocking(|| quotavore_core::update::check_now(chrono::Utc::now().timestamp())).await
+}
+
 #[tauri::command]
 async fn doctor() -> Result<Value, String> {
     serde_json::to_value(doctor::run()).map_err(err)
@@ -585,7 +595,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

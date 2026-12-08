@@ -228,8 +228,7 @@ impl Ingestor {
                         turn = t.prompt_id;
                     }
                 }
-                Line::ToolResult { session_id, ts, bytes, sidechain, outputs } => {
-                    db::insert_tool_result(&tx, &session_id, &ts, bytes, sidechain)?;
+                Line::ToolResult { session_id, ts, sidechain, outputs, .. } => {
                     for o in &outputs {
                         db::insert_tool_output(&tx, o, &session_id, &ts, sidechain)?;
                     }

@@ -20,7 +20,6 @@ CREATE TABLE IF NOT EXISTS requests (
     PRIMARY KEY (req_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
-CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id);
 
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY, offset INTEGER NOT NULL, turn_origin TEXT, updated_at TEXT
@@ -46,6 +45,8 @@ CREATE TABLE IF NOT EXISTS limit_hits (
     PRIMARY KEY (ts, session_id)
 );
 
+-- no longer written (tool_outputs has the same sizes per call); kept so an older machine's
+-- batches still import
 CREATE TABLE IF NOT EXISTS tool_results (
     session_id TEXT, ts TEXT, bytes INTEGER, sidechain INTEGER,
     PRIMARY KEY (session_id, ts, bytes)
@@ -72,7 +73,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     tool_use_id TEXT PRIMARY KEY, machine TEXT, session_id TEXT, agent_id TEXT,
     req_id TEXT, turn_id TEXT, ts TEXT, tool TEXT, target TEXT, turn_origin TEXT
 );
-CREATE INDEX IF NOT EXISTS tool_calls_session ON tool_calls(session_id);
 CREATE TABLE IF NOT EXISTS tool_outputs (
     tool_use_id TEXT PRIMARY KEY, session_id TEXT, ts TEXT, bytes INTEGER, images INTEGER,
     is_error INTEGER, sidechain INTEGER, trim INTEGER
@@ -238,6 +238,16 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 13;")?;
     }
+    if v < 14 {
+        // lighter on disk: two indexes the (session_id, ...) ones already cover, and the rows of
+        // tool_results, which tool_outputs repeats. The daily tidy compacts the freed pages.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS requests_session;
+             DROP INDEX IF EXISTS tool_calls_session;
+             DELETE FROM tool_results;
+             PRAGMA user_version = 14;",
+        )?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.
@@ -283,6 +293,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
+    // the write-ahead log is reused but never shrinks by itself: past a checkpoint, cut it back
+    conn.execute_batch("PRAGMA journal_size_limit = 4194304;")?;
     migrate(&conn)?;
     Ok(conn)
 }
@@ -403,6 +415,9 @@ pub fn plausible_meter(obj: &serde_json::Map<String, serde_json::Value>, now_s: 
 /// Rows that break a constraint are skipped; other errors fail the import.
 pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], machine: &str) -> Result<usize> {
     anyhow::ensure!(SHIP_TABLES.contains(&table) || table == "live", "not an importable table: {table}");
+    if table == "tool_results" {
+        return Ok(0); // an older machine still sends these; nothing reads them any more
+    }
     let valid = columns(conn, table)?;
     let verb = if table == "meter" { "INSERT OR IGNORE" } else { "INSERT OR REPLACE" };
     // A machine may replace its own rows only: never one another machine sent (or the hub's).
@@ -587,12 +602,6 @@ pub fn insert_limit_hit(conn: &Connection, h: &LimitHit) -> Result<()> {
     Ok(())
 }
 
-pub fn insert_tool_result(conn: &Connection, session: &str, ts: &str, bytes: u64, side: bool) -> Result<()> {
-    conn.prepare_cached("INSERT OR IGNORE INTO tool_results VALUES (?1,?2,?3,?4)")?
-        .execute(params![session, ts, bytes as i64, side as i64])?;
-    Ok(())
-}
-
 pub fn insert_meter(conn: &Connection, m: &MeterSample) -> Result<()> {
     conn.prepare_cached("INSERT OR IGNORE INTO meter VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)")?
         .execute(params![
@@ -628,6 +637,27 @@ mod tests {
         c.execute_batch(SCHEMA).unwrap();
         migrate(&c).unwrap();
         c
+    }
+
+    #[test]
+    fn an_older_database_drops_what_nothing_reads() {
+        // as 0.10.2 left it: the two covered indexes, and tool_results rows
+        let c = mem();
+        c.execute_batch(
+            "CREATE INDEX requests_session ON requests(session_id);
+             CREATE INDEX tool_calls_session ON tool_calls(session_id);
+             INSERT INTO tool_results VALUES ('s', '2026-12-01T00:00:00Z', 10, 0);
+             PRAGMA user_version = 13;",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('requests_session', 'tool_calls_session')"), 0);
+        assert_eq!(n("SELECT COUNT(*) FROM tool_results"), 0);
+        // and an older machine's batch still imports, without filling the table again
+        let rows = vec![json!({"session_id": "s", "ts": "2026-12-01T00:00:00Z", "bytes": 10, "sidechain": 0})];
+        assert_eq!(import_rows(&c, "tool_results", &rows, "m").unwrap(), 0);
+        assert_eq!(n("SELECT COUNT(*) FROM tool_results"), 0);
     }
 
     #[test]

@@ -829,10 +829,12 @@ pub fn tidy_db(conn: &Connection, now: i64, shipped: Option<i64>) -> Result<Tidi
     // rows made smaller leave part-filled pages rather than free ones: compact after a big
     // clean-up too, not only when whole pages are free
     let (total, free) = db_bytes(conn);
-    if t.raw_cleared + t.meter_thinned >= 5_000 || (free >= 16 << 20 && free * 5 >= total) {
-        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    if t.raw_cleared + t.meter_thinned >= 5_000 || (free >= 8 << 20 && free * 10 >= total) {
+        conn.execute_batch("VACUUM;")?;
         t.vacuumed_bytes = total.saturating_sub(db_bytes(conn).0);
     }
+    // and the write-ahead log back to nothing (a busy reader just leaves it for tomorrow)
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     Ok(t)
 }
 
@@ -911,7 +913,10 @@ pub fn hourly(conn: &Connection, now: i64, shipped: Option<i64>) {
     let state = home.join("tidy.json");
     let last = paths::read_regular(&state, 1 << 16).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("at").and_then(Value::as_i64)).unwrap_or(0);
-    if now - last < DAY {
+    // a day apart, or at once when a good part of the database is free (after an update that
+    // dropped data, say)
+    let (total, free) = db_bytes(conn);
+    if now - last < DAY && !(free >= 8 << 20 && free * 10 >= total) {
         return;
     }
     let mut t = match tidy_db(conn, now, shipped) {

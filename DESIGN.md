@@ -295,8 +295,8 @@ never need a webview toolkit.
   "already in place" check and "changed since?" refusal. `quotavore_core::dash` builds the JSON
   the popover renders; `quotavore dash [--recs]` prints the same JSON for debugging.
 - **Tray.**
-  - The icon is drawn at runtime: a ring that fills with the 5-hour window, plus the app icon's
-    snout. On macOS it's a template image.
+  - The icon is drawn at runtime: the bitten token, its bite growing with the 5-hour window.
+    On macOS it's a template image.
   - The title reads `5h% · week%`. The tooltip gives both reset times. It refreshes every 15 s.
 - **Popover.**
   - A frameless window with native popover vibrancy on macOS. It's placed under the tray icon,
@@ -499,19 +499,31 @@ CLI: `quotavore dash --window week --back 1`.
   out (`net::hub_listen`); the agent re-checks every 3 s and rebinds. Explicit
   `--bind 127.0.0.1` is kept.
 
-## Brand: the bitten token (built, 2026-12-01)
+## Brand: the bitten token (built 2026-12-01, redrawn 2026-12-08)
 
-The mark is a coin stamped with a snout, bitten on the top-left rim; the bite is the
-5-hour meter in the menu bar. One geometry (`quotavore_core::brand`) draws the tray icon
-at runtime, and `cargo run -p quotavore-app --example icons` regenerates the app icons,
-the popover's header mark and `brand/*.svg`. The bite is top-left because a right-side
-bite on a round shape is Apple's (EUIPO, May 2026: Apple won against a right-bitten
-round fruit in tech goods despite "very low" similarity), and it is capped short of the
-snout so a full meter never reads as a crescent moon (a test checks both). Brand pink
-#FF5C8A is the brand only; the UI's action colour stays blue and the only red means
-"over the limit". The design system (tokens from style.css, the brand book, component
-previews) is a Claude Design System artifact. Still to do: a formal trademark search,
-classes 9 and 42.
+The mark is a token, a superellipse of power 4, with a bite out of its top-left corner. The
+bite is the 5-hour meter in the menu bar: a nibble when the window is fresh, the whole corner
+when it is used up, always with three teeth (each side tooth sits where the bite crosses the
+token's edge, so neither disappears at low fill; a test checks it). One geometry
+(`quotavore_core::brand`) draws the tray icon at runtime, and
+`cargo run -p quotavore-app --example icons` regenerates the app icons, the popover's header
+mark and `brand/*.svg`.
+
+- **Why a token.** The Tokenhog mark was a coin stamped with a pig's snout; the snout meant
+  nothing once the name changed. A square token says "tokens" rather than money, and doesn't
+  read as a cookie, a coin or Apple's logo. No logo we found fills up with use, and that is
+  the strongest claim to originality the mark has.
+- **Top-left only.** A right-side bite on a round shape is Apple's (EUIPO, May 2026: Apple won
+  against a right-bitten round fruit in tech goods despite "very low" similarity).
+- **One flat shape.** No rim, no inner detail, no tilt: the same mark from 16 px up.
+- **App icon.** A dark squircle with the token in lit teal and a faint light edge, so it
+  keeps an outline on a dark Dock. Not the bitten shape as the whole icon: since macOS 26 the
+  system puts any non-squircle icon on a grey tile.
+- **Colour.** Teal (#0E8F87 on light, #3CCFC3 lit on dark) is the brand only. It replaced
+  pink, which another Claude tracker's mascot uses (with gold), and orange sits too close to
+  Anthropic's. The UI's action colour stays blue and the only red means "over the limit".
+- **Still to do:** a formal trademark search (classes 9 and 42) and an image search on
+  WIPO's Global Brand Database before registering anything.
 
 ## Plan-% priced per kind of work (built, 2026-12-01)
 
@@ -844,7 +856,7 @@ the "Quotavore popover redesign" Design canvas.
   appears only for amber (on pace for 90%+) and red (runs out before the reset). Sessions carry a
   rounded initial in a soft colour of their own (a fixed set of hues that don't read as a state,
   picked by a hash of the name) with the status dot on its corner. What there is to save is the
-  one pink moment (`brand-tint` behind a `pink-ink` figure). Section heads are sentence case.
+  one brand moment (`brand-tint` behind a `brand-ink` figure). Section heads are sentence case.
 
 ## The relay (built, 2026-12-05)
 

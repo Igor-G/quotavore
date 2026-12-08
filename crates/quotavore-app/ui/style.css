@@ -16,8 +16,9 @@
   --accent: #1a68c7;
   --accent-ink: #ffffff;
   --ink-fill: #1d1d1f;               /* a meter with nothing to worry about: plain ink, no colour */
-  --brand-tint: #ffe4ec;
-  --pink-ink: #a3123f;
+  --brand-mark: #0e8f87;
+  --brand-tint: #dcf3f0;
+  --brand-ink: #0b6b65;
   /* categorical, fixed order: you, subagents, other sessions, background, scheduled, headless */
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17;
   --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
@@ -36,7 +37,7 @@
     --line: rgba(255, 255, 255, 0.08);
     --text: #f2f2f4; --text-2: #babac0; --text-3: #9b9ba1;
     --accent: #4d9cf5; --accent-ink: #0e1a2b; --ink-fill: #f2f2f4;
-    --brand-tint: #3a2030; --pink-ink: #ff9fbc;
+    --brand-mark: #3ccfc3; --brand-tint: #10302c; --brand-ink: #6fe0d6;
     --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23;
     --good-ink: #4cd263; --warning-ink: #fbb315; --critical-ink: #ff7b7b;
     --track: rgba(255, 255, 255, 0.1); --av-l: 76%;
@@ -50,7 +51,7 @@
   --line: rgba(255, 255, 255, 0.08);
   --text: #f2f2f4; --text-2: #babac0; --text-3: #9b9ba1;
   --accent: #4d9cf5; --accent-ink: #0e1a2b; --ink-fill: #f2f2f4;
-  --brand-tint: #3a2030; --pink-ink: #ff9fbc;
+  --brand-mark: #3ccfc3; --brand-tint: #10302c; --brand-ink: #6fe0d6;
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23;
   --good-ink: #4cd263; --warning-ink: #fbb315; --critical-ink: #ff7b7b;
   --track: rgba(255, 255, 255, 0.1); --av-l: 76%;
@@ -81,7 +82,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* ---- header -------------------------------------------------------------------- */
 header { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; min-height: 48px; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; }
-.brand img { width: 20px; height: 20px; }
+.brand .mark { width: 20px; height: 20px; background: var(--brand-mark); -webkit-mask: url(icon.png) center / contain no-repeat; mask: url(icon.png) center / contain no-repeat; }
 #settings { margin-left: auto; }
 .icon-btn { border: 0; background: transparent; padding: 6px; border-radius: 999px; color: var(--text-2); display: grid; place-items: center; }
 .icon-btn:hover { background: var(--fill); color: var(--text); }
@@ -170,14 +171,14 @@ details.more > summary::-webkit-details-marker { display: none; }
 details.more > summary::after { content: " ›"; color: var(--text-3); }
 details.more[open] > summary::after { content: " ⌄"; }
 
-/* the brand moment: what there is to save, in pink */
+/* the brand moment: what there is to save, in teal */
 .promo { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 14px; border-radius: var(--r-group); background: var(--brand-tint); cursor: pointer; }
 .promo:hover { filter: brightness(0.98); }
-.promo .fig, .hero .fig { font-size: 22px; font-weight: 650; letter-spacing: -0.03em; color: var(--pink-ink); font-variant-numeric: tabular-nums; flex: none; }
+.promo .fig, .hero .fig { font-size: 22px; font-weight: 650; letter-spacing: -0.03em; color: var(--brand-ink); font-variant-numeric: tabular-nums; flex: none; }
 .promo .txt, .hero .txt { flex: 1; min-width: 0; }
 .promo b, .hero b { display: block; font-weight: 600; }
 .promo small, .hero small { display: block; font-size: 12px; color: var(--text-2); }
-.promo .chev { color: var(--pink-ink); font-size: 17px; }
+.promo .chev { color: var(--brand-ink); font-size: 17px; }
 .hero { display: flex; align-items: center; gap: 12px; padding: 2px 4px 12px; }
 .hero .fig { font-size: 30px; }
 

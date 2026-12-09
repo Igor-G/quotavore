@@ -72,6 +72,55 @@ fn install(version: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run `claude` with `args`, for at most `limit`: (it succeeded, the last line it printed).
+fn claude(claude: &std::path::Path, args: &[&str], limit: std::time::Duration) -> Result<(bool, String)> {
+    let tmp = private_dir()?;
+    let out = tmp.join("out");
+    let f = std::fs::File::create(&out)?;
+    let mut child = Command::new(claude).args(args).stdin(std::process::Stdio::null())
+        .stdout(f.try_clone()?).stderr(f).spawn().context("starting claude")?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let said = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let last = said.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").chars().take(200).collect::<String>();
+    match status {
+        Some(s) => Ok((s.success(), last)),
+        None => Ok((false, "it took too long".into())),
+    }
+}
+
+/// Bring the Claude Code plugin up to date with Claude Code's own commands: refresh the Quotavore
+/// marketplace (Claude Code only looks at it when auto-update is on for it, which a marketplace
+/// can't turn on), then update the plugin. It takes effect when Claude Code next starts.
+pub fn update_plugin() -> Result<()> {
+    let bin = quotavore_core::smarttrim::claude_bin().context("Claude Code's `claude` command isn't on this machine")?;
+    let limit = std::time::Duration::from_secs(120);
+    let (ok, said) = claude(&bin, &["plugin", "marketplace", "update", "quotavore"], limit)?;
+    anyhow::ensure!(ok, "refreshing the Quotavore marketplace: {said}");
+    let (ok, said) = claude(&bin, &["plugin", "update", "quotavore@quotavore"], limit)?;
+    anyhow::ensure!(ok, "updating the plugin: {said}");
+    Ok(())
+}
+
+/// Say what happened to the plugin, and what's left to do.
+fn plugin_now(target: &str) {
+    match update_plugin() {
+        Ok(()) => println!("The Claude Code plugin updated to {target}: it's used from the next time Claude Code starts (or /reload-plugins)."),
+        Err(e) => println!("Couldn't update the Claude Code plugin ({e:#}): in Claude Code run /plugin, then restart Claude Code."),
+    }
+}
+
 /// `quotavore update [--check] [--yes] [--to VERSION]`.
 pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Result<()> {
     let cfg = quotavore_core::config::load();
@@ -90,16 +139,19 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
     if let Some(p) = &plugin {
         println!("Claude Code plugin here: {p}");
     }
-    for l in &lines {
-        if l.starts_with("the Claude Code plugin") {
-            println!("  {l}: in Claude Code run /plugin (or `claude plugin update quotavore@quotavore`), then restart Claude Code");
-        }
+    let plugin_behind = lines.iter().find(|l| l.starts_with("the Claude Code plugin"));
+    if let Some(l) = plugin_behind {
+        println!("  {l}{}", if check { ": `quotavore update` updates it" } else { "" });
     }
+    let plugin_target = latest.clone().unwrap_or_else(|| here.to_owned());
     if let Some(t) = &to {
         anyhow::ensure!(update::parse(t).is_some(), "--to takes a release version like 0.8.0");
     }
     let Some(target) = to.map(|t| t.trim_start_matches('v').to_owned()).or_else(update::available) else {
         println!("Quotavore is up to date.");
+        if plugin_behind.is_some() && !check {
+            plugin_now(&plugin_target);
+        }
         return Ok(());
     };
     if check {
@@ -135,6 +187,9 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
         println!("The agent restarted on {target}.");
     }
     println!("Updated to Quotavore {target}.");
+    if plugin_behind.is_some() {
+        plugin_now(&plugin_target);
+    }
     Ok(())
 }
 
@@ -151,7 +206,13 @@ pub fn auto_tick() -> bool {
             Err(e) => eprintln!("quotavore agent: checking for a new version: {e:#}"),
         }
     }
-    let Some(target) = update::available() else { return false };
+    let auto = quotavore_core::prefs::Prefs::from_value(cfg.clone()).bool("update.auto");
+    let Some(target) = update::available() else {
+        if auto {
+            auto_plugin(now);
+        }
+        return false;
+    };
     if cfg!(windows) || !quotavore_core::service::installed() || !quotavore_core::prefs::Prefs::from_value(cfg).bool("update.auto") {
         return false;
     }
@@ -189,6 +250,28 @@ pub fn auto_tick() -> bool {
             eprintln!("quotavore agent: the update to {target} failed ({e}); trying again tomorrow");
             false
         }
+    }
+}
+
+/// With `update.auto`, a plugin behind the Quotavore here is updated by the agent too, once a day
+/// per version at most: it says its new version only when Claude Code next starts.
+fn auto_plugin(now: i64) {
+    let here = update::current();
+    let plugin = update::plugin().map(|p| p.0);
+    let latest = update::latest();
+    if !update::behind(Some(here), plugin.as_deref(), latest.as_deref()).iter().any(|l| l.starts_with("the Claude Code plugin")) {
+        return;
+    }
+    let target = latest.unwrap_or_else(|| here.to_owned());
+    let mut s = update::state();
+    if s.get("plugin_tried").and_then(|t| t.get(&target)).and_then(serde_json::Value::as_i64).is_some_and(|t| now - t < update::CHECK_EVERY_S) {
+        return;
+    }
+    s["plugin_tried"] = serde_json::json!({ &target: now });
+    let _ = quotavore_core::config::write_json_atomic(&quotavore_core::paths::quotavore_home().join("update.json"), &s);
+    match update_plugin() {
+        Ok(()) => eprintln!("quotavore agent: updated the Claude Code plugin to {target} (update.auto); Claude Code uses it from its next start"),
+        Err(e) => eprintln!("quotavore agent: updating the Claude Code plugin: {e:#}; trying again tomorrow"),
     }
 }
 

@@ -160,6 +160,7 @@ function verNewer(a, b) {
   return false;
 }
 const updateBtn = (s) => state.updating ? `<button class="btn" disabled>Updating…</button>` : `<button class="btn primary" data-update>Update</button>`;
+const pluginBehind = (m) => (m.behind || []).some((l) => l.startsWith("the Claude Code plugin"));
 // a machine that's behind: what's out, and what to do there
 function behindLines(s, m) {
   const tok = m.behind.some((l) => l.startsWith("Quotavore")), plug = m.behind.some((l) => l.startsWith("the Claude Code plugin"));
@@ -168,7 +169,7 @@ function behindLines(s, m) {
   const out = [tok ? `Quotavore ${latest}` : "", plug ? `plugin ${target}` : ""].filter(Boolean).join(" and ");
   const how = [];
   if (tok && !m.this) how.push(s.updates.auto ? "Quotavore updates by itself within a day" : "run quotavore update there (or say “update Quotavore” in Claude Code)");
-  if (plug) how.push(`/plugin in Claude Code${m.this ? "" : " there"}, then restart it`);
+  if (plug) how.push(m.this ? `Update ${tok ? "brings the plugin along" : "updates it"}; Claude Code uses it once restarted` : "/plugin in Claude Code there, then restart it");
   return `<span class="meta warn">${esc(out)} ${tok && plug ? "are" : "is"} out</span>${how.length ? `<span class="meta wrap">${esc(cap(how.join("; ")))}</span>` : ""}`;
 }
 
@@ -920,7 +921,7 @@ function renderMachines(s) {
   h += `<h3>On this network</h3><div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
   h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
-      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2">${m.this && newRelease(s) ? updateBtn(s) : ""}</span>
+      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : ""}</span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
       <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
       ${m.storage ? `<span class="meta">${esc(storageOf(m))}</span>` : ""}
@@ -1131,7 +1132,8 @@ async function onClick(e) {
   if ("update" in d) {
     if (state.updating) return;
     state.updating = true; render();
-    try { await invoke("update_now"); toast("Updating Quotavore. The app closes and opens again when it's done."); }
+    const app = state.snap && newRelease(state.snap);
+    try { await invoke("update_now"); toast(app ? "Updating Quotavore. The app closes and opens again when it's done." : "Updating the Claude Code plugin. Claude Code uses it once restarted."); }
     catch (e) { state.updating = false; render(); toast(String(e)); }
     setTimeout(() => { state.updating = false; render(); }, 180000);
     return;

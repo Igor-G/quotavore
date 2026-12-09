@@ -430,7 +430,14 @@ async fn invite_file() -> Result<Value, String> {
 /// claude.ai, where the invite is uploaded (Skills).
 #[tauri::command]
 async fn open_claude_ai() -> Result<(), String> {
-    open_thing("https://claude.ai/");
+    open_thing("https://claude.ai/plugins");
+    Ok(())
+}
+
+/// The website's step-by-step guide to the invite, with a picture of claude.ai's Plugins page.
+#[tauri::command]
+async fn open_invite_guide() -> Result<(), String> {
+    open_thing("https://quotavore.com/guides/track-claude-code-usage-across-machines/#invite");
     Ok(())
 }
 
@@ -645,7 +652,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

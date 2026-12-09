@@ -7,6 +7,9 @@ import type { EngineInterface, Register } from 'claude-code'
 // - When Claude forks a big conversation, offers a fresh subagent with a briefing instead of a
 //   copy of the whole conversation on the main model.
 //
+// - On a machine without Quotavore, asks at the start of each session whether to install it, until
+//   it is installed or the user says not to ask again (scripts/suggest-install.sh decides whether to).
+//
 // The rules and the settings are the quotavore command's (`quotavore taskmodel --from-mod`);
 // without it installed the mod does nothing. Routing only happens where the user turned it on.
 
@@ -49,6 +52,29 @@ async function ask($: EngineInterface, call: Record<string, unknown>): Promise<R
   } catch {
     return {}
   }
+}
+
+// ---- installing Quotavore here
+
+const INSTALL = 'Yes, install it'
+const LATER = 'Not now'
+const NEVER = "No, don't ask again"
+
+async function offerInstall($: EngineInterface): Promise<void> {
+  const env = await $.process.hookEnv()
+  const script = `${env.CLAUDE_PLUGIN_ROOT}/scripts/suggest-install.sh`
+  const r = await $.process.run(['sh', script, '--ask'], { env, timeoutMs: 5000 })
+  const what = r.exitCode === 0 ? r.stdout.trim() : ''
+  if (what !== 'invite' && what !== 'plain') return
+  const answer = await $.ui.ask(
+    what === 'invite'
+      ? 'Quotavore isn’t installed on this machine. Your Claude account has an invite from your main machine, ' +
+          'so once it’s installed this machine sends its usage there by itself. Install Quotavore?'
+      : 'Quotavore, which shows where your Claude tokens go, isn’t installed on this machine. Install it?',
+    { header: 'Quotavore', options: [INSTALL, LATER, NEVER] },
+  )
+  if (answer === INSTALL) await $.prompt.submit({ text: 'Install Quotavore on this machine.', asUser: true })
+  else if (answer === NEVER) await $.process.run(['sh', script, '--never'], { env, timeoutMs: 5000 })
 }
 
 // ---- Haiku's read of a task
@@ -144,6 +170,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     await ask($, { op: 'session', session_id: await $.session.id() })
+    // Not awaited here: the first prompt waits for this hook, and the question shouldn't hold it up.
+    if (e.isInteractive && bin === null) $.clock.after(1500, () => void offerInstall($).catch(() => {}))
     return r
   })
 

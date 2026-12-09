@@ -836,7 +836,8 @@ function renderRelay(s) {
     } else {
       h += `<div class="check"><span class="mark status warn">!</span><div><div>One step, once: add the invite to your claude.ai account</div>
         <div class="cdetail">1. <button class="link" data-invitefile>Show the file</button> (quotavore-invite.zip in Downloads)<br>
-        2. <button class="link" data-openclaude>Open claude.ai</button>, go to Skills (Customize › Skills, or Settings › Capabilities) and choose Upload a skill.<br>
+        2. <button class="link" data-openclaude>Open claude.ai</button>, click Plugins in the sidebar, then Add › Upload plugin, and pick the file. (A sidebar with Customize instead: Customize › Skills › + › Create skill › Upload a skill.)<br>
+        3. Check the skill is switched on there. (<button class="link" data-inviteguide>Step by step, with a picture</button>)<br>
         ${inv.on_account === false ? "This Mac ticks this off when the skill arrives, and deletes the file." : "Claude Code isn't signed in to claude.ai on this Mac, so it can't tell when that's done."}
         Keep the file to yourself: anyone with it could add a machine here.</div></div></div>`;
     }
@@ -845,7 +846,7 @@ function renderRelay(s) {
         <div class="cdetail">Other machines can't tell the invite is theirs, so they won't join by themselves. Sign in to Claude Code here, then make a new invite.</div></div></div>`;
     }
     h += `<div class="check"><span class="mark status dim">·</span><div><div>On machines without Quotavore</div>
-      <div class="cdetail">Add the Quotavore plugin on claude.ai too (Plugins › Add marketplace), and Claude Code there offers to install it.</div>
+      <div class="cdetail">Add the Quotavore plugin on claude.ai too (Plugins, then add the marketplace Igor-G/quotavore), and Claude Code there asks whether to install it. <button class="link" data-inviteguide>How it looks</button></div>
       <div class="cmd"><code>Igor-G/quotavore</code><button class="btn" data-copy="Igor-G/quotavore">Copy</button></div></div></div>`;
     const confirm = state.relayConfirm === "invitenew";
     h += `<div class="acts pad">${confirm
@@ -1161,6 +1162,7 @@ async function onClick(e) {
   }
   if ("invitefile" in d) { try { state.relay = await invoke("invite_file"); render(); } catch (e) { toast(String(e)); } return; }
   if ("openclaude" in d) { invoke("open_claude_ai"); return; }
+  if ("inviteguide" in d) { invoke("open_invite_guide"); return; }
   if ("invitenew" in d) {
     if (state.relayConfirm !== "invitenew") { state.relayConfirm = "invitenew"; render(); return; }
     state.relayConfirm = null;

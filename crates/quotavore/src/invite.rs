@@ -141,9 +141,11 @@ pub fn explain(inv: Option<&Invite>, zip: Option<&std::path::Path>) {
         (Some(true), _) => println!("The invite is on your claude.ai account: machines signed in to it join this one by themselves."),
         (_, Some(z)) => {
             println!();
-            println!("One step, once: add the invite to your claude.ai account. On claude.ai, open Skills (Customize ›");
-            println!("Skills, or Settings › Capabilities), choose Upload a skill, and pick");
+            println!("One step, once: add the invite to your claude.ai account. On claude.ai, click Plugins in the");
+            println!("sidebar (claude.ai/plugins), then Add › Upload plugin, and pick");
             println!("  {}", z.display());
+            println!("(A sidebar with Customize instead: Customize › Skills › + › Create skill › Upload a skill.) Check the");
+            println!("skill is switched on.");
             println!("Claude Code then brings it to every machine you sign in on, and Quotavore there joins this one by");
             println!("itself. Quotavore deletes the file once the skill shows up here. Don't share it with anyone.");
         }

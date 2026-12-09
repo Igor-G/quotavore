@@ -1,7 +1,14 @@
 #!/bin/sh
-# Quotavore plugin, at session start: if this machine doesn't have Quotavore yet, say so once a day.
-# The plugin often arrives on its own (synced from a claude.ai account, or an organisation), so a
-# new machine is where this matters. It never installs anything: it only suggests.
+# Quotavore plugin, at session start: if this machine doesn't have Quotavore yet, say so, each session
+# until it's installed or the user says not to. The plugin often arrives on its own (synced from a
+# claude.ai account, or an organisation), so a new machine is where this matters. It never installs
+# anything: it only suggests.
+#
+# Where Claude Code runs the plugin's module (hooks/register.ts), that asks instead, with a question
+# the user answers, and runs this with:
+#   --ask    prints `invite` or `plain` when there is something to ask, nothing otherwise
+#   --never  records "don't suggest Quotavore again"
+mode="${1:-hook}"
 
 # Only where Claude Code runs on the user's own computer. Cowork and cloud sessions run in a VM that
 # Quotavore would never be installed in, so a suggestion there is noise.
@@ -17,9 +24,16 @@ bin() {
 }
 # Installed: Quotavore says, once, that this machine joined its main machine by itself.
 if t=$(bin); then
-  "$t" hook-notice 2>/dev/null
+  [ "$mode" = hook ] && "$t" hook-notice 2>/dev/null
   exit 0
 fi
+
+dir="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/quotavore}"
+if [ "$mode" = --never ]; then
+  mkdir -p "$dir" && touch "$dir/never"
+  exit
+fi
+[ -e "$dir/never" ] && exit 0
 
 # Is there an invite on this account? Then once installed, Quotavore joins the main machine by itself.
 invite=""
@@ -27,11 +41,14 @@ for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/skills/synced/*/quotavore-invite/
   [ -f "$f" ] && { invite=1; break; }
 done
 
-dir="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/quotavore}"
-[ -e "$dir/never" ] && exit 0
-today=$(date +%Y-%m-%d)
-[ "$(cat "$dir/suggested" 2>/dev/null)" = "$today" ] && exit 0
-mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$today" > "$dir/suggested" 2>/dev/null
+if [ "$mode" = --ask ]; then
+  mkdir -p "$dir" 2>/dev/null && touch "$dir/asks" 2>/dev/null
+  if [ -n "$invite" ]; then echo invite; else echo plain; fi
+  exit 0
+fi
+# The module asked in a recent session, so it asks in this one too: no second suggestion.
+[ -n "$(find "$dir/asks" -mtime -7 2>/dev/null)" ] && exit 0
+rm -f "$dir/suggested" 2>/dev/null
 
 never=$(printf '%s' "$dir/never" | sed 's/\\/\\\\/g; s/"/\\"/g')
 if [ -n "$invite" ]; then

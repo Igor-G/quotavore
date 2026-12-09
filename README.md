@@ -79,9 +79,10 @@ when a new version is released.
 **Every machine you sign in on:** at claude.ai, go to Customize > Plugins > Add > Add marketplace,
 enter `Igor-G/quotavore`, and turn on the Quotavore plugin. Claude Code then picks it up on every computer
 where you sign in with that claude.ai account (Claude Code 2.1.273 or later; not when it signs in with an
-API key). On a machine that doesn't have Quotavore yet, a new session says so once a day, and "install
-Quotavore" does the rest. It never installs anything without a yes, and it stays quiet in Cowork and
-cloud sessions, which run in a VM rather than on your computer.
+API key). On a machine that doesn't have Quotavore yet, each new session asks whether to install it,
+until you say yes or "don't ask again" (older Claude Code versions show a one-line suggestion instead,
+and "install Quotavore" does the rest). It never installs anything without a yes, and it stays quiet in
+Cowork and cloud sessions, which run in a VM rather than on your computer.
 
 **What the plugin does in your sessions** (Claude Code 2.1.337 or later, with Quotavore 0.6.2 or later
 installed):
@@ -307,10 +308,12 @@ minutes, and the main machine collects whenever it's awake. Nothing needs to be 
 Turn the relay on once, on the main machine (Settings › Machines › Connect my machines anywhere,
 or `quotavore relay enable`). That also writes the invite, `Downloads/quotavore-invite.zip`.
 
-Upload that file on claude.ai (Customize › Skills › Upload a skill), and add the Quotavore plugin
-there too (Customize › Plugins › Add marketplace: `Igor-G/quotavore`). Claude Code brings both to
-every machine you sign in on. On a new machine, Claude Code suggests installing Quotavore; once it's
-installed, it joins your main machine by itself. Where Quotavore is already installed, it joins
+Upload that file on claude.ai (Plugins in the sidebar › Add › Upload plugin; where the sidebar shows
+Customize instead, Customize › Skills › + › Create skill › Upload a skill), check the skill is switched
+on, and add the Quotavore plugin there too (Plugins, then add the marketplace `Igor-G/quotavore`). Claude Code brings both to
+every machine you sign in on. On a new machine, Claude Code asks whether to install Quotavore; once
+it's installed, it joins your main machine by itself. [The guide](https://quotavore.com/guides/track-claude-code-usage-across-machines/#invite)
+shows how claude.ai's Plugins page looks once both are there. Where Quotavore is already installed, it joins
 within minutes. The main machine ticks off the upload when the skill reaches it, and deletes the
 file.
 

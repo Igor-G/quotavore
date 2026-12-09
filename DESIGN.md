@@ -236,10 +236,17 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   by (requestId, message.id), so a session found in two places counts once. These folders are
   writable by the container, so the agent never reads a transcript through a symlink. Docker volumes
   aren't read directly: on macOS they live inside Docker's VM.
-- **The plugin suggests, never installs.** Its SessionStart hook (`plugin/scripts/suggest-install.sh`)
-  speaks only when Quotavore is missing, at most once a day per machine, and never in Cowork or cloud
-  sessions (`CLAUDE_CODE_ENTRYPOINT` local-agent/cowork/remote, or `CLAUDE_CODE_REMOTE`). When it
-  says nothing it adds nothing to the conversation. The plugin reaches new machines through
+- **The plugin asks, never installs.** Where Quotavore is missing, each interactive session asks
+  "Install Quotavore?" (the module's `session.start`, through `$.ui.ask`, 1.5 s after start so the
+  first prompt never waits on it): yes submits "Install Quotavore on this machine." and the install
+  skill asks again before it changes anything; "don't ask again" leaves a `never` file in the plugin's
+  data folder. (Until 0.10.9 it was one line at most once a day, easy to scroll past.) Whether to ask is
+  `plugin/scripts/suggest-install.sh --ask`, so one script holds the rules: never in Cowork or cloud
+  sessions (`CLAUDE_CODE_ENTRYPOINT` local-agent/cowork/remote, or `CLAUDE_CODE_REMOTE`), never after
+  "don't ask again". The same script as the SessionStart command hook prints the one-line suggestion
+  for a Claude Code that doesn't run modules; it stays quiet when the module asked within the last
+  week (an `asks` file the `--ask` run touches). When it says nothing it adds nothing to the
+  conversation. The plugin reaches new machines through
   claude.ai account sync or an organisation's settings, not through Quotavore itself.
 - Verified by a 30-check two-machine simulation (`tests/e2e.sh`): pairing, one-time codes,
   owner-only config, wire capture shows no plaintext, dedup, subagent meta, limit hits, -p surface,

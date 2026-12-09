@@ -34,7 +34,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -635,7 +635,7 @@ fn doctor(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(());
     }
-    let color = std::env::var_os("NO_COLOR").is_none();
+    let color = std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
     let paint = |code: &str, s: &str| if color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_owned() };
     println!("QUOTAVORE DOCTOR · {} · {}", printable_line(&r.machine), match r.role { "hub" => "main machine (hub)", "member" => "paired with a hub", _ => "standalone" });
     for c in &r.checks {
@@ -732,7 +732,7 @@ fn subagents(days: i64) -> Result<()> {
         println!("no subagent runs in the last {days} days");
         return Ok(());
     }
-    let m = |x: f64| if x < 100.0 { format!("${x:.2}") } else { format!("${x:.0}") };
+    let m = |x: f64| { let x = if x.abs() < 0.005 { 0.0 } else { x }; if x < 100.0 { format!("${x:.2}") } else { format!("${x:.0}") } };
     println!("{} subagent runs in the last {days} days, {} at list price ({} a run at the median).", p.runs, m(p.usd), m(p.median_usd));
     for (title, groups) in [("by type", &p.by_type), ("by what they did", &p.by_purpose)] {
         println!("\n  {title:<22} {:>5} {:>9} {:>9} {:>9} {:>6}", "runs", "spend", "median", "p90", "Opus");
@@ -796,6 +796,7 @@ fn week(back: usize) -> Result<()> {
                 println!("  {}", printable_line(l)); // names sessions
             }
         }
+        None if back <= 1 => println!("no plan week has reset since Quotavore started: the first summary comes after the weekly limit resets"),
         None => println!("no plan week on record that far back"),
     }
     Ok(())

@@ -9,6 +9,7 @@ use quotavore_core::transcript::printable;
 use quotavore_core::{db, paths};
 
 fn money(x: f64) -> String {
+    let x = if x.abs() < 0.005 { 0.0 } else { x }; // no "$-0.00"
     if x < 100.0 {
         return format!("${x:.2}");
     }
@@ -105,6 +106,11 @@ pub fn report(days: i64) -> Result<()> {
     let (reqs, total): (i64, f64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [&since], |r| Ok((r.get(0)?, r.get(1)?)))?;
     println!("\nLAST {days} DAYS: {reqs} API requests, {} at list price (proxy, not a bill)", money(total));
+    if reqs == 0 {
+        println!("  nothing recorded yet: Quotavore records Claude Code's activity on this machine while its");
+        println!("  agent runs (`quotavore agent status` says whether it does; `quotavore agent install` starts it)");
+        return Ok(());
+    }
 
     println!("  who started the turn:");
     let mut q = conn.prepare(
@@ -134,7 +140,7 @@ pub fn report(days: i64) -> Result<()> {
 
     println!("  subagents by type:");
     let mut q = conn.prepare(
-        "SELECT COALESCE(a.agent_type,'(no meta)'), COUNT(DISTINCT r.agent_id), SUM(r.cost)
+        "SELECT COALESCE(a.agent_type,'general-purpose'), COUNT(DISTINCT r.agent_id), SUM(r.cost)
          FROM requests r LEFT JOIN agents a ON a.session_id = r.session_id AND a.agent_id = r.agent_id
          WHERE r.sidechain = 1 AND r.ts >= ?1 GROUP BY 1 ORDER BY 3 DESC LIMIT 6")?;
     for r in q.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)))? {

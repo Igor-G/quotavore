@@ -4,6 +4,8 @@
 
 **Where are my Claude tokens going?**
 
+<p align="center"><img src="docs/screenshot.png" width="760" alt="The Quotavore menu bar app: the 5-hour and weekly limits with their pace, the sessions working now on two machines, and which sessions used the current 5-hour window"><br><sub>The menu bar app, with example data.</sub></p>
+
 Quotavore tracks what your Claude subscription and Claude Code usage costs, shows how close you are to
 your plan limits, and tells you what to change to spend less. It runs on your own machines, needs no
 account and sends nothing to anyone unless you pair machines through the relay (end-to-end encrypted),

@@ -20,9 +20,10 @@ If it's installed and the user only wanted it installed, say so and stop.
 release is out): tell the user it downloads the newest release from the project's GitHub releases,
 checks every file against the release's checksums, keeps their data and settings, and restarts the
 agent. With their yes, run `quotavore update --yes` and stop. If `quotavore update` doesn't exist
-(older than 0.8), continue below: the installer replaces the files and keeps the data. If the
-Claude Code plugin is behind too, tell them to run `/plugin` and restart Claude Code; you can't
-update the plugin yourself.
+(older than 0.8), continue below: the installer replaces the files and keeps the data.
+`quotavore update` brings the Claude Code plugin up to date too (from 0.10.8), installing Quotavore's
+own copy of it where the plugin came from the user's claude.ai account; it's used once Claude Code
+restarts.
 
 ## 2. Say what will happen, and ask
 
@@ -34,6 +35,8 @@ Tell the user, in plain words, and wait for a yes:
 - It sets Claude Code's status line to run Quotavore, which reads the plan limits. `~/.claude/settings.json`
   is backed up first, and a status line they already have keeps working.
 - It starts a small background agent at login that follows Claude Code's activity on this machine.
+  The agent also keeps this Claude Code plugin at the same version as Quotavore: where the plugin
+  came from their claude.ai account, that means installing it here from the Quotavore marketplace.
 - If the user's claude.ai account has a Quotavore invite (check with
   `ls -d ~/.claude/skills/synced/*/quotavore-invite ~/.claude/skills/quotavore-invite 2>/dev/null`;
   never read the file itself, it holds a key), ask whether to also join their main Quotavore

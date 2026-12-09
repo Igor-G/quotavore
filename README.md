@@ -168,8 +168,14 @@ the same after asking. `quotavore update --check` only says whether there's a ne
 update.auto on`). Like every setting, it follows the main machine, so each paired machine then installs
 new releases by itself within a day. It's off by default.
 
-**The plugin** updates through Claude Code: `/plugin` (or `claude plugin update quotavore@quotavore`),
-then restart Claude Code. Quotavore can't do that part for you.
+**The plugin** follows the Quotavore installed on each machine, by itself: when it falls behind,
+Quotavore's agent updates it within the hour with Claude Code's own commands (`quotavore update` and the
+app's Update button do it at once), and Claude Code uses it from its next start. A plugin that came
+from your claude.ai account only changes when claude.ai fetches the marketplace again, so on a machine
+with Quotavore, Quotavore installs its own copy of the plugin from the marketplace, which Claude Code
+loads in place of the synced one and Quotavore keeps current. On machines without Quotavore, the copy
+on claude.ai is what runs: to bring it up to date, remove the quotavore marketplace on claude.ai's
+Plugins page and add `Igor-G/quotavore` again.
 
 **Which machine runs what:** the app's Machines page shows each machine's Quotavore, plugin and Claude
 Code versions, and says what's out of date there and how to update it. A machine that's behind also

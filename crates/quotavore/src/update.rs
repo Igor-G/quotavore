@@ -74,6 +74,12 @@ fn install(version: &str) -> Result<()> {
 
 /// Run `claude` with `args`, for at most `limit`: (it succeeded, the last line it printed).
 fn claude(claude: &std::path::Path, args: &[&str], limit: std::time::Duration) -> Result<(bool, String)> {
+    let (ok, said) = claude_all(claude, args, limit)?;
+    Ok((ok, said.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").chars().take(200).collect()))
+}
+
+/// Run `claude` with `args`, for at most `limit`: (it succeeded, everything it printed).
+fn claude_all(claude: &std::path::Path, args: &[&str], limit: std::time::Duration) -> Result<(bool, String)> {
     let tmp = private_dir()?;
     let out = tmp.join("out");
     let f = std::fs::File::create(&out)?;
@@ -93,9 +99,8 @@ fn claude(claude: &std::path::Path, args: &[&str], limit: std::time::Duration) -
     };
     let said = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&tmp);
-    let last = said.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").chars().take(200).collect::<String>();
     match status {
-        Some(s) => Ok((s.success(), last)),
+        Some(s) => Ok((s.success(), said)),
         None => Ok((false, "it took too long".into())),
     }
 }
@@ -103,21 +108,52 @@ fn claude(claude: &std::path::Path, args: &[&str], limit: std::time::Duration) -
 /// Bring the Claude Code plugin up to date with Claude Code's own commands: refresh the Quotavore
 /// marketplace (Claude Code only looks at it when auto-update is on for it, which a marketplace
 /// can't turn on), then update the plugin. It takes effect when Claude Code next starts.
+///
+/// A plugin that came from the claude.ai account (`quotavore@synced`) only changes when claude.ai
+/// fetches the marketplace again, which it may not do by itself. So where the plugin isn't
+/// installed from the marketplace here, this adds the marketplace and installs it: Claude Code loads
+/// a copy installed on the machine in place of the synced one with the same name, and from then on
+/// this keeps it current.
 pub fn update_plugin() -> Result<()> {
     let bin = quotavore_core::smarttrim::claude_bin().context("Claude Code's `claude` command isn't on this machine")?;
     let limit = std::time::Duration::from_secs(120);
-    let (ok, said) = claude(&bin, &["plugin", "marketplace", "update", "quotavore"], limit)?;
+    let listed = |args: &[&str], key: &str, want: &str| -> Result<bool> {
+        let (ok, out) = claude_all(&bin, args, limit)?;
+        anyhow::ensure!(ok, "`claude {}` failed", args.join(" "));
+        Ok(has_entry(&out, key, want))
+    };
+    let (ok, said) = if listed(&["plugin", "marketplace", "list", "--json"], "name", "quotavore")? {
+        claude(&bin, &["plugin", "marketplace", "update", "quotavore"], limit)?
+    } else {
+        claude(&bin, &["plugin", "marketplace", "add", MARKETPLACE], limit)?
+    };
     anyhow::ensure!(ok, "refreshing the Quotavore marketplace: {said}");
-    let (ok, said) = claude(&bin, &["plugin", "update", "quotavore@quotavore"], limit)?;
+    let (ok, said) = if listed(&["plugin", "list", "--json"], "id", "quotavore@quotavore")? {
+        claude(&bin, &["plugin", "update", "quotavore@quotavore"], limit)?
+    } else {
+        claude(&bin, &["plugin", "install", "quotavore@quotavore"], limit)?
+    };
     anyhow::ensure!(ok, "updating the plugin: {said}");
     Ok(())
+}
+
+/// Where the plugin is published: the marketplace in Quotavore's own repository.
+const MARKETPLACE: &str = "Igor-G/quotavore";
+
+/// Whether `claude … list --json` output (a JSON array of objects) has one whose `key` is `want`.
+fn has_entry(json: &str, key: &str, want: &str) -> bool {
+    let start = json.find('[').unwrap_or(0);
+    serde_json::from_str::<serde_json::Value>(&json[start..])
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .is_some_and(|a| a.iter().any(|e| e.get(key).and_then(serde_json::Value::as_str) == Some(want)))
 }
 
 /// Say what happened to the plugin, and what's left to do.
 fn plugin_now(target: &str) {
     match update_plugin() {
         Ok(()) => println!("The Claude Code plugin updated to {target}: it's used from the next time Claude Code starts (or /reload-plugins)."),
-        Err(e) => println!("Couldn't update the Claude Code plugin ({e:#}): in Claude Code run /plugin, then restart Claude Code."),
+        Err(e) => println!("Couldn't update the Claude Code plugin ({e:#}): the agent tries again within a day, or in Claude Code run /plugin, then restart Claude Code."),
     }
 }
 
@@ -206,11 +242,10 @@ pub fn auto_tick() -> bool {
             Err(e) => eprintln!("quotavore agent: checking for a new version: {e:#}"),
         }
     }
-    let auto = quotavore_core::prefs::Prefs::from_value(cfg.clone()).bool("update.auto");
+    // Quotavore here is current: the plugin follows it, update.auto or not (it's the version the
+    // user already installed, and a plugin from the claude.ai account can't follow by itself)
     let Some(target) = update::available() else {
-        if auto {
-            auto_plugin(now);
-        }
+        auto_plugin(now);
         return false;
     };
     if cfg!(windows) || !quotavore_core::service::installed() || !quotavore_core::prefs::Prefs::from_value(cfg).bool("update.auto") {
@@ -253,8 +288,8 @@ pub fn auto_tick() -> bool {
     }
 }
 
-/// With `update.auto`, a plugin behind the Quotavore here is updated by the agent too, once a day
-/// per version at most: it says its new version only when Claude Code next starts.
+/// A plugin behind the Quotavore here is brought up to it by the agent, once a day per version at
+/// most: it says its new version only when Claude Code next starts.
 fn auto_plugin(now: i64) {
     let here = update::current();
     let plugin = update::plugin().map(|p| p.0);
@@ -270,7 +305,7 @@ fn auto_plugin(now: i64) {
     s["plugin_tried"] = serde_json::json!({ &target: now });
     let _ = quotavore_core::config::write_json_atomic(&quotavore_core::paths::quotavore_home().join("update.json"), &s);
     match update_plugin() {
-        Ok(()) => eprintln!("quotavore agent: updated the Claude Code plugin to {target} (update.auto); Claude Code uses it from its next start"),
+        Ok(()) => eprintln!("quotavore agent: updated the Claude Code plugin to {target}; Claude Code uses it from its next start"),
         Err(e) => eprintln!("quotavore agent: updating the Claude Code plugin: {e:#}; trying again tomorrow"),
     }
 }
@@ -278,6 +313,17 @@ fn auto_plugin(now: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_quotavore_marketplace_and_plugin_in_claudes_lists() {
+        let markets = r#"[{"name":"claude-plugins-official","source":"github"},{"name":"quotavore","source":"github","repo":"Igor-G/quotavore"}]"#;
+        assert!(has_entry(markets, "name", "quotavore"));
+        let plugins = "Checking…\n[{\"id\":\"quotavore@synced\",\"version\":\"0.10.8\"}]";
+        assert!(!has_entry(plugins, "id", "quotavore@quotavore"), "the synced copy isn't one installed here");
+        assert!(has_entry(plugins, "id", "quotavore@synced"));
+        assert!(!has_entry("[]", "name", "quotavore"));
+        assert!(!has_entry("not json", "name", "quotavore"));
+    }
 
     #[test]
     fn the_download_folder_is_new_unguessable_and_private() {

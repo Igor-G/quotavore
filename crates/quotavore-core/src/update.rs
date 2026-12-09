@@ -189,7 +189,11 @@ pub fn notice(now: i64) -> Option<String> {
         });
     }
     if lines.iter().any(|l| l.starts_with("the Claude Code plugin")) {
-        how.push("for the plugin run /plugin, then restart Claude Code");
+        how.push(if how.is_empty() {
+            "Quotavore updates the plugin by itself within the hour (or run `quotavore update` now), then restart Claude Code"
+        } else {
+            "that updates the plugin too"
+        });
     }
     let what = lines.join(", and ");
     let what = if what.starts_with("Quotavore") { format!("{what} on this machine") } else { format!("Quotavore: {what} on this machine") };

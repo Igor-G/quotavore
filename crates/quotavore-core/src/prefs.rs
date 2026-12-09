@@ -156,7 +156,7 @@ pub const ALL: &[Pref] = &[
     Pref { key: "update.check", section: "Updates", label: "Check for new versions",
            help: "Once a day the main machine asks GitHub for the latest Quotavore release (one request, nothing about you in it) and tells your other machines. The app and Claude Code then say when this machine or one of your others is behind.", def: Def::Bool(true) },
     Pref { key: "update.auto", section: "Updates", label: "Update automatically",
-           help: "Each machine installs a new release by itself within a day, checked against the release's checksums like `quotavore update`. The Claude Code plugin still updates through Claude Code (/plugin).", def: Def::Bool(false) },
+           help: "Each machine installs a new release by itself within a day, checked against the release's checksums like `quotavore update`. The Claude Code plugin follows the Quotavore installed on each machine either way.", def: Def::Bool(false) },
     // ---- privacy
     Pref { key: "collect_prompts", section: "Privacy", label: "Keep your last prompt per session",
            help: "Used only to name sessions in the app on this machine; never sent to your other machines, the relay or anywhere else.", def: Def::Bool(true) },

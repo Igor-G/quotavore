@@ -2855,11 +2855,12 @@ dependencies = [
 
 [[package]]
 name = "quotavore"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libc",
  "notify",
  "quotavore-core",
  "rusqlite",
@@ -2872,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "quotavore-app"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "block2",
@@ -2890,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "quotavore-core"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

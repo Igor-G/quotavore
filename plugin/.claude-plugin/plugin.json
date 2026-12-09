@@ -1,6 +1,6 @@
 {
   "name": "quotavore",
-  "version": "0.10.9",
+  "version": "0.10.10",
   "description": "Install Quotavore, the local tracker of Claude subscription and Claude Code spend, pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations.",
   "author": {
     "name": "Igor-G",

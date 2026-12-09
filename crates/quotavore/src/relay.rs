@@ -38,6 +38,24 @@ const MAX_PAGES: usize = 8;
 /// The relay's notices are a few bytes; nothing bigger is read.
 const WS_MAX: usize = 64 * 1024;
 const PING: Duration = Duration::from_secs(50);
+/// A connection that held this long was fine: after it drops, reconnect almost at once.
+const STEADY: Duration = Duration::from_secs(60);
+/// The longest wait before reconnecting, for a connection that keeps dropping right away.
+const REDIAL_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// After a live connection dropped, having held for `lived`: how long until reconnecting, and the
+/// wait to use if the next one drops soon too. Cloudflare closes WebSockets now and then (a
+/// restart, a deploy): those come back in 5 seconds. Only one that drops again and again within a
+/// minute backs off, doubling up to 5 minutes: each connection is a call from the box's daily
+/// allowance, so that's at most about 300 a day however bad the network.
+fn redial(lived: Duration, wait: Duration) -> (Duration, Duration) {
+    let first = Duration::from_secs(5);
+    if lived >= STEADY {
+        (first, first * 2)
+    } else {
+        (wait, (wait * 2).min(REDIAL_MAX))
+    }
+}
 const TICK: Duration = Duration::from_secs(2);
 
 /// How long to wait before looking at a pairing code's nameplate again, by how long it has been
@@ -73,9 +91,38 @@ pub fn spawn(cfg: &Value, local: String) {
 
 /// What the app shows about the relay: live (WebSocket open) or checking on a timer, the last
 /// error, and when it last collected.
+/// How much of today's allowance the relay last said the box has used, in percent (-1: not known).
+static USED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// The UTC day it was said on: the relay's day starts over at midnight UTC.
+static USED_DAY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
 fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
+    let today = USED_DAY.load(std::sync::atomic::Ordering::Relaxed) == now().div_euclid(86_400);
+    let used = Some(USED.load(std::sync::atomic::Ordering::Relaxed)).filter(|u| *u >= 0 && today);
     quotavore_core::connect::write_status(&quotavore_core::connect::hub_status_path(),
-        &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "at": now() }));
+        &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "used_pct": used, "at": now() }));
+}
+
+/// Notes what the relay said the box has used today; says so in the log when it passes 50% and 80%.
+/// True if it changed.
+fn note_used(u: i64) -> bool {
+    let day = now().div_euclid(86_400);
+    let old = if USED_DAY.swap(day, std::sync::atomic::Ordering::Relaxed) == day { USED.swap(u, std::sync::atomic::Ordering::Relaxed) } else {
+        USED.store(u, std::sync::atomic::Ordering::Relaxed);
+        0
+    };
+    for mark in [50, 80] {
+        if u >= mark && old < mark && old >= 0 {
+            eprintln!("quotavore relay: {u}% of today's relay allowance used (it starts over at {})", reset_at());
+        }
+    }
+    old != u
+}
+
+/// When the relay's day starts over (midnight UTC), local time.
+fn reset_at() -> String {
+    let next = (chrono::Utc::now() + chrono::Duration::days(1)).date_naive().and_hms_opt(0, 0, 0).unwrap_or_default().and_utc();
+    next.with_timezone(&chrono::Local).format("%H:%M").to_string()
 }
 
 /// When to try again after `e`: when the relay said, if it asked us to wait; else after `default`.
@@ -113,11 +160,12 @@ fn box_gone(collected: Option<i64>) -> Result<()> {
 fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: String) -> Result<()> {
     let mut conn = db::open(&paths::db_path())?;
     let mut ws: Option<Socket> = None;
-    let (mut next_ws, mut ws_wait) = (Instant::now(), Duration::from_secs(30));
+    let (mut next_ws, mut ws_wait) = (Instant::now(), Duration::from_secs(5));
     let mut next_collect = Instant::now();
     let mut last_collect: Option<Instant> = None;
     let mut next_register = Instant::now();
     let mut last_ping = Instant::now();
+    let mut connected_at = Instant::now();
     let mut last_err: Option<String> = None;
     let mut serving: Option<(String, std::thread::JoinHandle<()>)> = None;
     // the invite: tell the relay its key (once), then answer requests when the relay says some wait
@@ -205,10 +253,10 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
         if ws.is_none() && Instant::now() >= next_ws {
             match Socket::connect(&owner) {
                 Ok(s) => {
+                    // no collect here: the relay's first message says whether anything waits
                     ws = Some(s);
                     report(true, None, collected);
-                    ws_wait = Duration::from_secs(30);
-                    next_collect = Instant::now();
+                    connected_at = Instant::now();
                     last_ping = Instant::now();
                 }
                 Err(e) if relay::gone(&e) => return box_gone(collected),
@@ -230,7 +278,10 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
         }
         match ws.as_mut() {
             Some(s) => match s.next() {
-                Ok(Some((n, e))) => {
+                Ok(Some((n, e, u))) => {
+                    if u.is_some_and(note_used) {
+                        report(true, None, collected);
+                    }
                     if n > 0 {
                         // soon, but not more often than every half hour
                         let due = last_collect.map_or(Instant::now(), |t| (t + gather()).max(Instant::now()));
@@ -245,14 +296,17 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
                         last_ping = Instant::now();
                         if s.ping().is_err() {
                             ws = None;
+                            let (after, wait) = redial(connected_at.elapsed(), ws_wait);
+                            (next_ws, ws_wait) = (Instant::now() + after, wait);
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("quotavore relay: connection closed ({e:#}); reconnecting");
+                    let (after, wait) = redial(connected_at.elapsed(), ws_wait);
+                    eprintln!("quotavore relay: connection closed ({e:#}); reconnecting in {}s", after.as_secs());
                     report(false, None, collected);
                     ws = None;
-                    next_ws = Instant::now() + Duration::from_secs(5);
+                    (next_ws, ws_wait) = (Instant::now() + after, wait);
                 }
             },
             None => std::thread::sleep(TICK),
@@ -761,12 +815,15 @@ impl Socket {
 
     /// The next notice: Some((batches waiting, join requests waiting)), or None when nothing came
     /// within a tick.
-    fn next(&mut self) -> Result<Option<(i64, i64)>> {
+    /// The relay's next message: items waiting, invite requests waiting, and the box's use of
+    /// today's allowance in percent (relays from before it was sent leave it out).
+    fn next(&mut self) -> Result<Option<(i64, i64, Option<i64>)>> {
         match self.0.read() {
             Ok(tungstenite::Message::Text(t)) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
                 let get = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
-                Ok(v.is_object().then(|| (get("n"), get("e"))))
+                let used = v.get("u").and_then(Value::as_i64).filter(|u| (0..=100).contains(u));
+                Ok(v.is_object().then(|| (get("n"), get("e"), used)))
             }
             Ok(tungstenite::Message::Close(_)) => anyhow::bail!("closed by the relay"),
             Ok(_) => Ok(None),
@@ -830,6 +887,14 @@ pub fn status() -> Result<()> {
         let (all, reg): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COUNT(CASE WHEN relay_box = ?1 THEN 1 END) FROM machines", [&o.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         println!("{reg} of {all} paired machines can send through it.");
+        let st: Value = std::fs::read(quotavore_core::connect::hub_status_path()).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let today = |t: i64| t.div_euclid(86_400) == now().div_euclid(86_400);
+        if let (Some(u), Some(at)) = (st.get("used_pct").and_then(Value::as_i64), st.get("at").and_then(Value::as_i64)) {
+            if today(at) {
+                println!("today it has used {u}% of its relay allowance (starts over at {}).", reset_at());
+            }
+        }
     }
     match cfg.get("hub").and_then(|h| relay::from_value(h.get("relay"))) {
         Some((url, bx)) => {
@@ -855,6 +920,24 @@ pub(crate) fn restart_agent() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_connection_that_keeps_dropping_backs_off() {
+        let s = Duration::from_secs;
+        // one that held: back in 5 s, and the backoff starts over
+        assert_eq!(redial(s(3600), s(300)), (s(5), s(10)));
+        assert_eq!(redial(s(60), s(300)), (s(5), s(10)));
+        // ones that drop right away: 5, 10, 20, 40 s… then every 5 minutes, never faster
+        let (mut after, mut wait) = redial(s(3600), s(300));
+        let mut waits = vec![after.as_secs()];
+        for _ in 0..8 {
+            (after, wait) = redial(s(20), wait);
+            waits.push(after.as_secs());
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        // a day of nothing but that stays well inside a new box's 600 calls
+        assert!(86_400 / 300 + 9 < 300);
+    }
 
     #[test]
     fn a_quiet_code_is_looked_at_less_often() {

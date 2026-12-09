@@ -260,10 +260,17 @@ pub fn join(invite: &Invite, hello: &Value, wait: std::time::Duration) -> Result
     let t0 = std::time::Instant::now();
     loop {
         match answer(invite, &p)? {
-            Answer::Waiting if t0.elapsed() < wait => std::thread::sleep(std::time::Duration::from_secs(3)),
+            Answer::Waiting if t0.elapsed() < wait => std::thread::sleep(answer_poll(t0.elapsed())),
             a => return Ok(a),
         }
     }
+}
+
+/// How long to wait before looking for the answer again. Every look counts against the main
+/// machine's daily relay allowance: a main machine that's there answers within seconds, so look
+/// often only at first (a 3-minute wait costs 20 looks, not 60).
+pub fn answer_poll(waited: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(if waited.as_secs() < 30 { 3 } else { 15 })
 }
 
 // ---- where invites come from -----------------------------------------------------------------
@@ -416,6 +423,20 @@ pub fn remember(reply: &Value) -> Result<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_joining_machine_looks_for_the_answer_often_only_at_first() {
+        let s = std::time::Duration::from_secs;
+        let mut waited = s(0);
+        let mut looks = 0;
+        while waited < s(180) {
+            waited += super::answer_poll(waited);
+            looks += 1;
+        }
+        assert_eq!(super::answer_poll(s(0)), s(3));
+        assert_eq!(super::answer_poll(s(60)), s(15));
+        assert!(looks <= 20, "{looks} looks in 3 minutes");
+    }
+
     use super::*;
 
     const ACCT: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";

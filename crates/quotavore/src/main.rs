@@ -24,6 +24,7 @@ mod clean;
 mod httpd;
 mod hub;
 mod invite;
+mod logstamp;
 mod relay;
 mod report;
 mod settings;
@@ -1059,7 +1060,12 @@ fn main() {
             statusline();
             Ok(())
         }
-        Cmd::Agent { action: None, once } => agent(once),
+        Cmd::Agent { action: None, once } => {
+            let stamped = logstamp::start();
+            let r = agent(once);
+            drop(stamped);
+            r
+        }
         Cmd::Agent { action: Some(a), .. } => match a {
             AgentAction::Install => service::install(),
             AgentAction::Uninstall => service::uninstall(),

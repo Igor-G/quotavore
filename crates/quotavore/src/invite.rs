@@ -274,6 +274,8 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
             eprintln!("quotavore agent: {}", printable_line(&m));
             said = m;
         };
+        // tries in a row the main machine didn't answer
+        let mut unanswered = 0u32;
         loop {
             // stop if something else changed the config meanwhile (a join by hand, `leave`)
             if !wanted(&crate::config()) {
@@ -300,14 +302,32 @@ pub fn spawn_auto(cfg: &Value) -> Option<Arc<AtomicBool>> {
                         say(format!("'{}' didn't let this machine join: {}", inv.hub, refusal(&why)));
                         wait = every.max(Duration::from_secs(3600));
                     }
-                    Ok(Answer::Waiting) => say(format!("'{}' didn't answer the invite yet; asking again later", inv.hub)),
-                    Err(e) => say(format!("joining with the invite: {e:#}")),
+                    Ok(Answer::Waiting) => {
+                        unanswered += 1;
+                        wait = unanswered_wait(every, unanswered);
+                        say(format!("'{}' didn't answer the invite yet (is it on, with Quotavore's agent running?); asking again in {} minutes",
+                            inv.hub, wait.as_secs() / 60));
+                    }
+                    Err(e) => {
+                        // the relay asked to wait: no use asking before then
+                        if let Some(b) = quotavore_core::relay::waiting(&e) {
+                            let left = b.until_ms - chrono::Utc::now().timestamp_millis();
+                            wait = wait.max(Duration::from_millis(left.max(0) as u64 + 60_000));
+                        }
+                        say(format!("joining with the invite: {e:#}"));
+                    }
                 },
             }
             std::thread::sleep(wait);
         }
     }).ok()?;
     Some(done)
+}
+
+/// How long to wait after the main machine left `n` tries in a row unanswered: each try costs its
+/// relay allowance, so after three, once an hour (it's off, or asleep) instead of every `every`.
+fn unanswered_wait(every: Duration, n: u32) -> Duration {
+    if n >= 3 { every.max(Duration::from_secs(3600)) } else { every }
 }
 
 /// For the Claude Code plugin's session start: say once that this machine joined by itself.
@@ -334,4 +354,16 @@ pub fn hook_notice() -> Result<()> {
         println!("{}", json!({ "systemMessage": said.join("\n") }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_main_machine_that_doesnt_answer_is_asked_hourly_after_three_tries() {
+        let ten = std::time::Duration::from_secs(600);
+        assert_eq!(super::unanswered_wait(ten, 1), ten);
+        assert_eq!(super::unanswered_wait(ten, 2), ten);
+        assert_eq!(super::unanswered_wait(ten, 3), std::time::Duration::from_secs(3600));
+        assert_eq!(super::unanswered_wait(ten, 9), std::time::Duration::from_secs(3600));
+    }
 }

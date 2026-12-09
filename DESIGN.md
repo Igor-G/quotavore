@@ -938,6 +938,20 @@ relay from the transport list above.
   6 hours in case a notice was missed. It reads at most 8 pages per collection and messages of at
   most 64 KiB. A page ends at a size or a number of items, whichever comes first; with more
   waiting, the hub collects again a minute later.
+- **Every call into a box counts, so none is wasted (0.10.10).** Cloudflare closes WebSockets now
+  and then (a restart, a deploy: "reset without closing handshake" in the log), and unloads a box
+  seconds after each call while its socket hibernates. The relay used to count a box's unspent
+  grant as used whenever it saved its counters, so each reload cost a whole grant: a new box was
+  out of its day's allowance after about 17 wake-ups, and the first machine joining with the
+  invite got "used up its daily allowance". The relay now stores its exact counters and the grant
+  after every call (one row written, counted), so a reload costs nothing. On the hub, a socket that
+  held a minute comes back in 5 s; one that keeps dropping at once backs off 5, 10, 20 s… up to
+  5 minutes, at most about 300 calls a day; a reconnect doesn't collect (the relay's first message
+  says what waits). The relay's messages carry `u`, the share of today's allowance used, which
+  `quotavore relay` shows and the log notes at 50% and 80%. A machine joining with the invite looks
+  for the answer every 3 s for 30 s, then every 15 s, and after three unanswered tries asks hourly;
+  it waits out a relay that said wait. The agent's log lines carry the date and time. Tested with
+  the relay's own code under wrangler dev, restarted every 75 s with a hub and a joining machine.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every

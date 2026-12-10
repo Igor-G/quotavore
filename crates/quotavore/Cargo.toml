@@ -12,7 +12,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 notify = "9.0.0"
 rusqlite = "0.43.0"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-quotavore-core = { version = "0.10.12", path = "../quotavore-core" }
+quotavore-core = { version = "0.10.13", path = "../quotavore-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

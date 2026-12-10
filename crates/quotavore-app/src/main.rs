@@ -441,6 +441,19 @@ async fn open_invite_guide() -> Result<(), String> {
     Ok(())
 }
 
+/// Ask a paired machine (`name`), or every machine behind (`None`), to install the newest release.
+/// Returns {latest, asked: [names], not: [[name, why]]}. This Mac's own update is `update_now`.
+#[tauri::command]
+async fn update_machines(name: Option<String>) -> Result<Value, String> {
+    blocking(move || {
+        let conn = db::open(&paths::db_path())?;
+        let (latest, out) = connect::ask_update(&conn, name.as_deref(), chrono::Utc::now().timestamp())?;
+        let asked: Vec<&String> = out.iter().filter(|(_, r)| r.is_ok()).map(|(n, _)| n).collect();
+        let not: Vec<(&String, &String)> = out.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| (n, e))).collect();
+        Ok(json!({ "latest": latest, "asked": asked, "not": not }))
+    }).await
+}
+
 /// Rename a paired machine here, its usage so far included. Returns the new name.
 #[tauri::command]
 async fn rename_machine(name: String, new_name: String) -> Result<String, String> {
@@ -661,7 +674,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, rename_machine, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, rename_machine, update_machines, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

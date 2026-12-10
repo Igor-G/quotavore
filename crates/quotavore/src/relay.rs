@@ -183,21 +183,25 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
     let shared = quotavore_core::connect::invite(&crate::config());
     let mut collected: Option<i64> = None;
     let mut waits = Waits(0);
-    // the settings machines last heard of: when they change, every machine gets a new receipt
+    // the settings machines last heard of, and the last update asked for: when either changes,
+    // every machine gets a new receipt
     let mut pushed = quotavore_core::sync::version(&quotavore_core::sync::refresh());
+    let mut asked = crate::hub::last_ask(&conn);
     let mut next_push = Instant::now() + SETTINGS_CHECK;
     report(false, None, None);
     loop {
         if Instant::now() >= next_push {
             next_push = Instant::now() + SETTINGS_CHECK;
             let v = quotavore_core::sync::version(&quotavore_core::sync::refresh());
-            if v > pushed {
+            let a = crate::hub::last_ask(&conn);
+            if v > pushed || a > asked {
                 match push_settings(&conn, &owner) {
                     Ok(n) => {
-                        pushed = v;
                         if n > 0 {
-                            eprintln!("quotavore relay: settings changed; told {n} machine{}", if n == 1 { "" } else { "s" });
+                            let what = if v > pushed { "settings changed" } else { "an update was asked for" };
+                            eprintln!("quotavore relay: {what}; told {n} machine{}", if n == 1 { "" } else { "s" });
                         }
+                        (pushed, asked) = (v, a);
                     }
                     Err(e) if relay::gone(&e) => return box_gone(collected),
                     Err(e) => {
@@ -397,6 +401,7 @@ fn push_settings(conn: &Connection, owner: &Owner) -> Result<usize> {
         if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
             v["marks"] = Value::Object(m);
         }
+        crate::hub::ask_for(conn, &mid, &mut v);
         receipts.push((mid.clone(), receipt(&key, &mid, v)));
     }
     if !receipts.is_empty() {
@@ -424,8 +429,7 @@ fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
 const MAX_AGE_S: i64 = relay::EXPIRY_S + 86_400;
 
 /// Collect what's waiting (up to MAX_PAGES pages, each cut by size or by number of items), import
-/// it, confirm it. Returns rows imported, and whether more is waiting.
-/// Collect what waits: (rows imported, more waiting, any batch taken).
+/// it, confirm it. Returns rows imported, whether more is waiting, and whether any batch was taken.
 pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool, bool)> {
     let (mut total, mut after) = (0, 0);
     for _ in 0..MAX_PAGES {
@@ -444,6 +448,7 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool, boo
             if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
                 v["marks"] = Value::Object(m);
             }
+            crate::hub::ask_for(conn, &mid, &mut v);
             receipts.push((mid.clone(), receipt(&key, &mid, v)));
         }
         if page.upto > after {

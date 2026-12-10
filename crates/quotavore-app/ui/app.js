@@ -161,6 +161,13 @@ function verNewer(a, b) {
 }
 const updateBtn = (s) => state.updating ? `<button class="btn" disabled>Updating…</button>` : `<button class="btn primary" data-update>Update</button>`;
 const pluginBehind = (m) => (m.behind || []).some((l) => l.startsWith("the Claude Code plugin"));
+const quotavoreBehind = (m) => (m.behind || []).some((l) => l.startsWith("Quotavore"));
+// another machine's Update button: asked already (and not failed) shows that instead
+function machineUpdateBtn(s, m) {
+  if (m.this || !quotavoreBehind(m) || !m.asks) return "";
+  if (m.update && !m.update.why) return `<button class="btn" disabled>Updating…</button>`;
+  return `<button class="btn primary" data-updatemachine="${esc(m.name)}">${m.update ? "Try again" : "Update"}</button>`;
+}
 // a machine that's behind: what's out, and what to do there
 function behindLines(s, m) {
   const tok = m.behind.some((l) => l.startsWith("Quotavore")), plug = m.behind.some((l) => l.startsWith("the Claude Code plugin"));
@@ -168,7 +175,13 @@ function behindLines(s, m) {
   const latest = s.updates.latest, target = tok ? latest : m.version;
   const out = [tok ? `Quotavore ${latest}` : "", plug ? `plugin ${target}` : ""].filter(Boolean).join(" and ");
   const how = [];
-  if (tok && !m.this) how.push(s.updates.auto ? "Quotavore updates by itself within a day" : "run quotavore update there (or say “update Quotavore” in Claude Code)");
+  if (tok && !m.this) {
+    if (m.update && m.update.why) return `<span class="meta warn">Couldn't install Quotavore ${esc(m.update.to)}</span><span class="meta wrap">${esc(cap(m.update.why))}</span>`;
+    if (m.update) return `<span class="meta wrap">Installing Quotavore ${esc(m.update.to)}, asked ${esc(ago(s.now - m.update.at))}: it starts once ${esc(m.name)} next hears from this Mac, within the hour</span>`;
+    how.push(m.os === "windows" ? "run quotavore update there (Windows doesn't update itself yet)"
+      : !m.asks ? "updating it from here needs 0.10.12 there: run quotavore update there once (or turn on Update automatically)"
+      : s.updates.auto ? "it updates by itself within a day, or Update does it now" : "Update installs it there");
+  }
   if (plug) how.push(m.this ? `Update ${tok ? "brings the plugin along" : "updates it"}; Claude Code uses it once restarted` : "/plugin in Claude Code there, then restart it");
   return `<span class="meta warn">${esc(out)} ${tok && plug ? "are" : "is"} out</span>${how.length ? `<span class="meta wrap">${esc(cap(how.join("; ")))}</span>` : ""}`;
 }
@@ -931,11 +944,13 @@ function renderMachines(s) {
   if (!member) h += renderRelay(s);
   h += `<h3>On this network</h3><div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
-  h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
+  const behindN = s.machines.filter((m) => m.this ? newRelease(s) : quotavoreBehind(m) && m.asks && !(m.update && !m.update.why)).length;
+  const all = behindN > 1 ? `<span class="aside"><button class="btn primary" data-updateall ${state.updating ? "disabled" : ""}>Update all (${behindN})</button></span>` : "";
+  h += `<h3>Machines${all}</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
       ${state.renaming === m.name && !m.this
         ? `<span class="title rename"><input id="rename-input" value="${esc(state.renameTo)}" maxlength="40" spellcheck="false" autocomplete="off" aria-label="New name for ${esc(m.name)}">
            <button class="btn primary" data-renamesave>Save</button><button class="btn" data-renamecancel>Cancel</button></span>`
-        : `<span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}${m.this ? "" : ` <button class="link" data-rename="${esc(m.name)}">Rename</button>`}</span>`}<span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : ""}</span>
+        : `<span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}${m.this ? "" : ` <button class="link" data-rename="${esc(m.name)}">Rename</button>`}</span>`}<span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : machineUpdateBtn(s, m)}</span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
       <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
       ${m.storage ? `<span class="meta">${esc(storageOf(m))}</span>` : ""}
@@ -1142,6 +1157,30 @@ async function onClick(e) {
     } catch (e) { toast(String(e)); }
     state.checking = false; render();
     return;
+  }
+  if (d.updatemachine) {
+    return act(async () => {
+      const r = await invoke("update_machines", { name: d.updatemachine });
+      toast(r.asked.length ? `Asked ${d.updatemachine} to install Quotavore ${r.latest}.` : `${d.updatemachine}: ${r.not.length ? r.not[0][1] : "nothing to do"}.`);
+      await load(true);
+    });
+  }
+  if ("updateall" in d) {
+    if (state.updating) return;
+    const snap = state.snap;
+    return act(async () => {
+      const r = await invoke("update_machines", { name: null });
+      const others = r.asked.length ? `Asked ${r.asked.length === 1 ? r.asked[0] : r.asked.length + " machines"} to install Quotavore ${r.latest}` : "";
+      if (snap && newRelease(snap)) {
+        state.updating = true; render();
+        try { await invoke("update_now"); toast((others ? others + ". " : "") + "Updating this Mac: the app closes and opens again when it's done."); }
+        catch (e) { state.updating = false; render(); toast(String(e)); }
+        setTimeout(() => { state.updating = false; render(); }, 180000);
+      } else {
+        toast(others ? others + "." : "Nothing to update.");
+      }
+      await load(true);
+    });
   }
   if ("update" in d) {
     if (state.updating) return;

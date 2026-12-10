@@ -88,8 +88,8 @@ fn due(rows: usize, live: &BTreeMap<String, (String, bool)>, sent: Option<&BTree
     if backlog || after(steady) || ((new || settings) && after(quick)) { Due::Send } else { Due::Wait }
 }
 /// How often a machine that sends through the relay but has nothing to send reads its receipt
-/// anyway, for the main machine's settings.
-const SETTINGS_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// anyway, for the main machine's settings and an update asked for there: one call an hour.
+const SETTINGS_EVERY: Duration = Duration::from_secs(3600);
 /// The batch counter lives with the watermarks.
 const COUNTER: &str = "#relay-batch";
 
@@ -293,16 +293,18 @@ impl Shipper {
             from.push((t, confirmed.max(sent.get(*t).and_then(Value::as_i64).unwrap_or(0))));
         }
         let (settings, version, due) = settings();
+        // why an update asked for didn't install: news like a changed setting
+        let report = quotavore_core::update::REPORT.load(std::sync::atomic::Ordering::SeqCst);
         let live = live_now(conn, machine)?;
         let since = self.relay_sent.map(|t| t.elapsed());
         // nothing may go yet, whatever is waiting: no need to read it (this runs every few seconds)
-        if self::due(1, &live, self.relay_live.as_ref(), due, self.relay_backlog, since, self.relay_used) == Due::Wait {
+        if self::due(1, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) == Due::Wait {
             return Ok(Relayed::Idle);
         }
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (body, marks, total) = self.export(conn, machine, &from, limit)?;
-            match self::due(total, &live, self.relay_live.as_ref(), due, self.relay_backlog, since, self.relay_used) {
+            match self::due(total, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) {
                 Due::Send => {}
                 Due::Wait => return Ok(Relayed::Idle),
                 Due::Nothing => {
@@ -350,6 +352,9 @@ impl Shipper {
         if due {
             quotavore_core::sync::sent(version);
         }
+        if report {
+            quotavore_core::update::REPORT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         self.last_live = Some(Instant::now());
         self.settle(conn, receipts)?;
         Ok(Relayed::Sent(total, total >= limit, due))
@@ -372,6 +377,7 @@ impl Shipper {
             };
             quotavore_core::sync::take(body.get("settings"), true, "the main machine");
             quotavore_core::update::learn(body.get("latest"));
+            quotavore_core::update::take_ask(body.get("update"));
             let top = body.get("batches").and_then(Value::as_array).and_then(|b| b.iter().filter_map(Value::as_i64).max());
             if let Some(hub) = body.get("marks").and_then(Value::as_object) {
                 settle_marks(conn, hub, top)?;
@@ -464,10 +470,11 @@ impl Shipper {
         // in the path can't confirm this batch
         let nonce = quotavore_core::wire::hex(&quotavore_core::wire::random_bytes::<16>());
         let (settings, version, due) = settings();
+        let report = quotavore_core::update::REPORT.load(std::sync::atomic::Ordering::SeqCst);
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (mut body, marks, total) = self.export(conn, machine, &from, limit)?;
-            if total == 0 && !live_due && !due {
+            if total == 0 && !live_due && !due && !report {
                 return Ok((0, false));
             }
             body["nonce"] = json!(nonce);
@@ -497,8 +504,12 @@ impl Shipper {
         if due {
             quotavore_core::sync::sent(version);
         }
+        if report {
+            quotavore_core::update::REPORT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         quotavore_core::sync::take(ack.get("settings"), true, "the main machine");
         quotavore_core::update::learn(ack.get("latest"));
+        quotavore_core::update::take_ask(ack.get("update"));
         self.remember_urls(&ack);
         for (t, m) in &marks {
             if let Some(m) = m.as_i64() {

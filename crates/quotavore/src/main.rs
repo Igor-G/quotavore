@@ -335,6 +335,15 @@ enum HubAction {
     Machines,
     /// Remove a paired machine: it can't send here any more (what it sent stays).
     Forget { name: String },
+    /// Ask a paired machine (or all of them) to install the newest release: it does within a
+    /// minute of hearing from this machine (from 0.10.12 there).
+    Update {
+        /// The machine (see `quotavore hub machines`).
+        name: Option<String>,
+        /// Every machine behind, and this one.
+        #[arg(long)]
+        all: bool,
+    },
     /// Rename a paired machine here: its sessions and usage, past and to come, show under the new name.
     Rename {
         /// Its name now (see `quotavore hub machines`).
@@ -613,6 +622,17 @@ fn agent(once: bool) -> Result<()> {
         }
         if let Some(s) = shipper.as_mut() {
             s.tick(&ing.conn, &machine);
+        }
+        // the main machine asked for an update: install it now, not at the next hourly look
+        if quotavore_core::update::ASKED.load(std::sync::atomic::Ordering::SeqCst)
+            && !updating.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            quotavore_core::update::ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let flag = updating.clone();
+            std::thread::spawn(move || {
+                update::auto_tick();
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
         if last_auto.elapsed() >= Duration::from_secs(3600) {
             quotavore_core::actions::auto_tick();
@@ -1086,6 +1106,7 @@ fn main() {
             HubAction::Pair { name, host, ttl } => hub::pair(name, host, ttl),
             HubAction::Machines => hub::machines(),
             HubAction::Forget { name } => invite::forget(&name),
+            HubAction::Update { name, all } => hub::update(name.as_deref(), all),
             HubAction::Rename { name, new_name } => hub::rename(&name, &new_name),
             HubAction::Invite { new, off, out, text } =>
                 invite::command(invite::InviteOpts { new, off, out, text }),

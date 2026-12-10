@@ -10,10 +10,23 @@
 //! - **Updating** is `quotavore update` (or the app's button): the release's installer, which checks
 //!   every file against the release's checksums. `update.auto` (off by default; it follows the main
 //!   machine like every setting) lets each machine's agent do that by itself within a day.
+//! - **Updating another machine from the main one** (from 0.10.12): the main machine notes the
+//!   release it asks a machine for (`connect::ask_update`) and its replies and receipts carry it
+//!   (`update`). The machine's agent installs it at once, `update.auto` or not, and its batches say
+//!   why when it can't (`about`, `update_error`), so the Machines page can tell.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// The first release that installs an update asked for on the main machine.
+pub const ASKS_FROM: &str = "0.10.12";
+/// Set when the main machine has just asked for an update: the agent installs it now rather than
+/// at its next hourly look.
+pub static ASKED: AtomicBool = AtomicBool::new(false);
+/// Set when an asked-for update couldn't install: the next batch goes soon, to say why.
+pub static REPORT: AtomicBool = AtomicBool::new(false);
 
 pub const REPO: &str = "Igor-G/quotavore";
 /// How often the main machine asks GitHub.
@@ -66,6 +79,59 @@ pub fn learn(v: Option<&Value>) {
         s["latest"] = json!(v.trim_start_matches('v'));
         save(&s);
     }
+}
+
+/// The main machine asks this machine to install `to` (`{"to", "at"}` in its reply or receipt).
+/// Kept until this machine runs `to` or later; the same ask read again changes nothing.
+pub fn take_ask(v: Option<&Value>) {
+    let mut s = state();
+    let Some(to) = note_ask(&mut s, v) else { return };
+    save(&s);
+    learn(Some(&json!(to)));
+    if newer(&to, current()) {
+        ASKED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `take_ask` on the state `s`: the release asked for, when the ask is new.
+fn note_ask(s: &mut Value, v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    let to = v.get("to").and_then(Value::as_str).filter(|t| parse(t).is_some())?.trim_start_matches('v').to_owned();
+    let at = v.get("at").and_then(Value::as_i64)?;
+    if s.pointer("/asked/at").and_then(Value::as_i64).is_some_and(|t| t >= at) {
+        return None;
+    }
+    s["asked"] = json!({ "to": to, "at": at });
+    Some(to)
+}
+
+/// An update the main machine asked for that isn't installed yet: (release, when asked).
+pub fn asked() -> Option<(String, i64)> {
+    pending_ask(&state(), current())
+}
+
+fn pending_ask(s: &Value, here: &str) -> Option<(String, i64)> {
+    let a = s.get("asked")?;
+    let to = a.get("to")?.as_str().filter(|t| newer(t, here))?;
+    Some((to.to_owned(), a.get("at")?.as_i64()?))
+}
+
+/// The agent couldn't install `to` (asked for, or with `update.auto`): `why`, for the main machine.
+/// `None` clears it.
+pub fn note_failed(to: &str, why: Option<&str>, now: i64) {
+    let mut s = state();
+    match why {
+        Some(w) => {
+            s["failed_auto"] = json!({ "to": to, "at": now, "why": w });
+            REPORT.store(true, Ordering::SeqCst);
+        }
+        None => {
+            if let Some(o) = s.as_object_mut() {
+                o.remove("failed_auto");
+            }
+        }
+    }
+    save(&s);
 }
 
 /// Should this machine ask GitHub now? Only a machine that doesn't send to another (the main
@@ -122,6 +188,14 @@ pub fn about() -> Value {
     // disk use, for the Machines page: three sizes and when they were measured, nothing else
     if let Some(s) = crate::storage::summary().as_ref().and_then(crate::storage::plausible_summary) {
         v["storage"] = s;
+    }
+    // why the release the main machine asked for didn't install, while it still isn't here
+    let s = state();
+    if let Some(f) = s.get("failed_auto").filter(|f| f.get("to").and_then(Value::as_str).is_some_and(|t| newer(t, current()))) {
+        v["update_error"] = json!({
+            "to": f.get("to"), "at": f.get("at"),
+            "why": f.get("why").and_then(Value::as_str).map(|w| w.chars().take(200).collect::<String>()),
+        });
     }
     v
 }
@@ -203,6 +277,22 @@ pub fn notice(now: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ask is taken once (read again, or an older one, changes nothing) and stays until the
+    /// machine runs that release.
+    #[test]
+    fn an_ask_from_the_main_machine_holds_until_its_release_runs() {
+        let mut s = json!({});
+        assert_eq!(note_ask(&mut s, Some(&json!({ "to": "v0.10.13", "at": 100 }))), Some("0.10.13".into()));
+        assert_eq!(note_ask(&mut s, Some(&json!({ "to": "0.10.13", "at": 100 }))), None, "the same receipt read again");
+        assert_eq!(note_ask(&mut s, Some(&json!({ "to": "0.10.12", "at": 50 }))), None, "an older ask");
+        assert_eq!(note_ask(&mut s, Some(&json!({ "to": "nonsense", "at": 200 }))), None);
+        assert_eq!(note_ask(&mut s, None), None);
+        assert_eq!(pending_ask(&s, "0.10.12"), Some(("0.10.13".into(), 100)));
+        assert_eq!(pending_ask(&s, "0.10.13"), None, "installed");
+        // asked again later (Try again): new
+        assert_eq!(note_ask(&mut s, Some(&json!({ "to": "0.10.13", "at": 300 }))), Some("0.10.13".into()));
+    }
 
     #[test]
     fn versions_compare_as_numbers() {

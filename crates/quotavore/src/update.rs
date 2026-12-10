@@ -230,8 +230,10 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
 }
 
 /// The agent, hourly: ask GitHub when it's due (main machine only), and with `update.auto` install a
-/// newer release (once a day at most per version). Returns true when it installed one; the login
-/// service is then asked to restart the agent on it.
+/// newer release (once a day at most per version). An update the main machine asked for installs
+/// whatever `update.auto` says, and a new ask tries again at once. Returns true when it installed
+/// one; the login service is then asked to restart the agent on it. When an ask can't be done, the
+/// next batch tells the main machine why (`update::note_failed`).
 pub fn auto_tick() -> bool {
     let cfg = quotavore_core::sync::refresh();
     let now = chrono::Utc::now().timestamp();
@@ -248,17 +250,31 @@ pub fn auto_tick() -> bool {
         auto_plugin(now);
         return false;
     };
-    if cfg!(windows) || !quotavore_core::service::installed() || !quotavore_core::prefs::Prefs::from_value(cfg).bool("update.auto") {
+    let asked = update::asked();
+    if asked.is_none() && !quotavore_core::prefs::Prefs::from_value(cfg).bool("update.auto") {
+        return false;
+    }
+    let cant = if cfg!(windows) {
+        Some("Quotavore doesn't update itself on Windows yet: run quotavore update there")
+    } else if !quotavore_core::service::installed() {
+        Some("its agent doesn't run as a login service (quotavore agent install), so it can't restart on a new version: run quotavore update there")
+    } else {
+        None
+    };
+    if let Some(why) = cant {
+        if asked.is_some() {
+            update::note_failed(&target, Some(why), now);
+        }
         return false;
     }
     let mut s = update::state();
     let tried = s.get("tried").and_then(|t| t.get(&target)).and_then(serde_json::Value::as_i64);
-    if tried.is_some_and(|t| now - t < update::CHECK_EVERY_S) {
+    if tried.is_some_and(|t| now - t < update::CHECK_EVERY_S && asked.as_ref().is_none_or(|(_, at)| *at <= t)) {
         return false;
     }
     s["tried"] = serde_json::json!({ &target: now });
     let _ = quotavore_core::config::write_json_atomic(&quotavore_core::paths::quotavore_home().join("update.json"), &s);
-    eprintln!("quotavore agent: installing Quotavore {target} (update.auto)");
+    eprintln!("quotavore agent: installing Quotavore {target} ({})", if asked.is_some() { "asked for on the main machine" } else { "update.auto" });
     let Ok(exe) = std::env::current_exe() else { return false };
     // in a process group of its own: the installer reloads the login service, which stops this agent
     // and everything in its group
@@ -271,6 +287,7 @@ pub fn auto_tick() -> bool {
     }
     match cmd.status() {
         Ok(st) if st.success() => {
+            update::note_failed(&target, None, now);
             eprintln!("quotavore agent: updated to {target}; restarting");
             if let Err(e) = quotavore_core::service::reload_detached() {
                 eprintln!("quotavore agent: restarting: {e:#}");
@@ -279,10 +296,12 @@ pub fn auto_tick() -> bool {
         }
         Ok(st) => {
             eprintln!("quotavore agent: the update to {target} failed ({st}); trying again tomorrow");
+            update::note_failed(&target, Some(&format!("the installer failed ({st}); see quotavore update there")), now);
             false
         }
         Err(e) => {
             eprintln!("quotavore agent: the update to {target} failed ({e}); trying again tomorrow");
+            update::note_failed(&target, Some(&format!("the installer didn't start ({e})")), now);
             false
         }
     }

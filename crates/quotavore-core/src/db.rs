@@ -248,6 +248,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
              PRAGMA user_version = 14;",
         )?;
     }
+    if v < 15 {
+        // an update asked for on the main machine (`connect::ask_update`): the release, when, and
+        // why the machine said it couldn't install it
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('machines') WHERE name = 'update_to'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN update_to TEXT; ALTER TABLE machines ADD COLUMN update_at INTEGER; ALTER TABLE machines ADD COLUMN update_error TEXT;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 15;")?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.

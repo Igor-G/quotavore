@@ -116,6 +116,10 @@ pub struct Machine {
     pub behind: Vec<String>,
     /// disk use when last measured: {claude, cleanable, quotavore, at} in bytes (`storage::summary`)
     pub storage: Option<serde_json::Value>,
+    /// an update asked for here that it hasn't installed yet: {to, at, why?} (`connect::ask_update`)
+    pub update: Option<serde_json::Value>,
+    /// it installs an update asked for here (from `update::ASKS_FROM`; not on Windows yet)
+    pub asks: bool,
 }
 
 /// Quotavore's version here, the newest release known, and whether machines update by themselves.
@@ -587,14 +591,31 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     let mut machines = vec![Machine {
         name: this_machine.to_owned(), os: Some(std::env::consts::OS.into()), last_seen: Some(now), this: true,
         version: Some(crate::update::current().into()), plugin: here.as_ref().map(|p| p.0.clone()), plugin_at: here.map(|p| p.1),
-        claude_code: None, behind: Vec::new(), storage: crate::storage::summary(),
+        claude_code: None, behind: Vec::new(), storage: crate::storage::summary(), update: None, asks: true,
     }];
-    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at, storage FROM machines ORDER BY last_seen DESC")?;
-    for r in mq.query_map([], |r| Ok(Machine {
-        name: r.get(0)?, os: r.get(1)?, last_seen: r.get(2)?, this: false, version: r.get(3)?, plugin: r.get(4)?,
-        plugin_at: r.get(5)?, claude_code: None, behind: Vec::new(),
-        storage: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()),
-    }))? {
+    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at, storage, update_to, update_at, update_error FROM machines ORDER BY last_seen DESC")?;
+    for r in mq.query_map([], |r| {
+        let version: Option<String> = r.get(3)?;
+        let (to, at, error): (Option<String>, Option<i64>, Option<String>) = (r.get(7)?, r.get(8)?, r.get(9)?);
+        // asked for and not there yet; the reason it gave, if it was about this release
+        let update = match (to, at) {
+            (Some(to), Some(at)) if version.as_deref().is_none_or(|v| crate::update::newer(&to, v)) => {
+                let why = error.and_then(|e| serde_json::from_str::<serde_json::Value>(&e).ok())
+                    .filter(|e| e.get("to").and_then(serde_json::Value::as_str) == Some(to.as_str()))
+                    .and_then(|e| e.get("why").cloned());
+                Some(serde_json::json!({ "to": to, "at": at, "why": why }))
+            }
+            _ => None,
+        };
+        let os: Option<String> = r.get(1)?;
+        let asks = os.as_deref() != Some("windows")
+            && version.as_deref().is_some_and(|v| !crate::update::newer(crate::update::ASKS_FROM, v) && crate::update::parse(v).is_some());
+        Ok(Machine {
+            name: r.get(0)?, os, last_seen: r.get(2)?, this: false, version, plugin: r.get(4)?,
+            plugin_at: r.get(5)?, claude_code: None, behind: Vec::new(),
+            storage: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()), update, asks,
+        })
+    })? {
         machines.push(r?);
     }
     let latest = crate::update::latest();

@@ -164,7 +164,14 @@ against the release's checksums), keeps your data and settings, and restarts the
 **Update** button when a new version is out, and in Claude Code with the plugin, "update Quotavore" does
 the same after asking. `quotavore update --check` only says whether there's a newer one.
 
-**Every machine at once:** turn on *Update automatically* in the app's Settings (or `quotavore config
+**Other machines, from the main one:** on the app's Machines page, **Update** next to a machine that's
+behind installs the new release there, and **Update all** does every machine behind, this one included
+(or `quotavore hub update <name>` / `--all`). The machine installs it as soon as it next hears from the
+main machine: within a minute on the same network, within the hour through the relay. If it can't (its
+agent isn't a login service, or it runs Windows), the Machines page says why. This needs 0.10.12 or
+later on that machine; an older one needs `quotavore update` there once.
+
+**Every machine, always:** turn on *Update automatically* in the app's Settings (or `quotavore config
 update.auto on`). Like every setting, it follows the main machine, so each paired machine then installs
 new releases by itself within a day. It's off by default.
 
@@ -272,7 +279,7 @@ networks, turn on the relay (below). `quotavore doctor` checks connectivity and 
 machine's settings. After that, a setting changed on any machine (in the app, with `quotavore config`, or
 by answering the plugin's fork question with "always") reaches the main machine with that machine's
 next batch, and every other machine with its next reply from the main one: within a minute on the same
-network, and through the relay when that machine next has something to send, or within 6 hours. If two
+network, and through the relay when that machine next has something to send, or within the hour. If two
 machines change the same setting, the later change wins. Only Quotavore's own settings travel, never
 Claude Code's, and never `collect_prompts`: whether a machine keeps prompts is decided on that machine.
 

@@ -986,6 +986,25 @@ relay from the transport list above.
   id, so the rename rewrites every table with a `machine` column in one transaction; batches are
   taken under the name the hub keeps for the machine's id, so what arrives later follows. A name
   is at most 40 characters, without control characters, and can't be this machine's or another's.
+- **Updating other machines from the main one (0.10.12).** The Machines page has **Update** on each
+  machine that's behind and **Update all** (this machine too) once more than one is; the CLI is
+  `quotavore hub update <name>` / `--all`. Asking writes the release and the time to the machine's row
+  (`machines.update_to`, `update_at`); every reply and receipt to that machine carries it as `update`
+  until the machine reports that version (`hub::ask_for`), and a newer ask makes the hub's relay loop
+  leave a fresh receipt for each relayed machine within 30 s, as a settings change does. The machine
+  keeps the ask (`update.json` `asked`) and installs at once, through the same path as `update.auto`
+  (`update --yes --no-restart`, then the login service restarts the agent), whatever `update.auto`
+  says. When it can't (no login service to restart it, Windows) or the installer fails, it says why in
+  its next batch (`about.update_error`), sent within the minute like a changed setting, and the page
+  shows it with Try again. Delivery is as quick as the machine hears from the main one: on the same
+  network a machine sends every 30 s; through the relay a machine with nothing to send now reads its
+  receipt every hour instead of every 6 (24 calls a day each, of a young box's 600). Tested end to end
+  through the relay's own code under wrangler dev: the ask reached a joined machine, and its answer
+  (no login service in the test) was on the main machine 102 s later, with nothing installed. A
+  machine before 0.10.12 ignores the field, so the page tells the user to run `quotavore update` there
+  once; Windows machines get no button. Asking isn't a new kind of trust: the main machine could
+  already turn `update.auto` on for every machine, and what's installed is the same
+  release from GitHub, checked against its checksums, never anything the main machine supplies.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every
@@ -1103,7 +1122,7 @@ Goal: a setting is changed once, on any machine, and every paired machine follow
 - **Clocks per setting:** `sync.at` holds when each setting last changed (ms), `sync.seen` what this machine saw last. A machine notices its own changes by comparing the two, whoever wrote config.json (CLI, app, plugin). The first look stamps nothing: what was set before counts as old.
 - **Up:** each batch carries the settings this machine changed (`settings`: key → [value, at]); a changed setting alone is reason to send one (no rows). The main machine takes a setting only if its time is later than its own. Times more than a minute ahead of the main machine's clock count as a minute ahead, so a fast clock can't win for long.
 - **Down:** every reply and receipt from the main machine (`hub::ack`) carries all its settings. A machine takes those at least as new as its own, so at pairing (both at 0) the main machine's values win: a new machine takes on the main machine's settings. When the values already match it takes the main machine's time, so a time capped on the way agrees again.
-- **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, when its agent starts, and every 6 hours with nothing to send. A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
+- **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, when its agent starts, and every hour with nothing to send (every 6 hours before 0.10.12). A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
 - **Before reading anything from another machine, a machine notes its own changes,** so one made a moment ago isn't lost to an older value arriving.
 - **Routing is a setting now.** `route.by_task` defaults to off and is the opt-in: the plugin routes wherever it's on, with no hook needed. Applying the "Subagent lookups and research" recommendation turns it on, and may be done on the main machine for spend from other machines; undoing it turns it off. The first look on a machine where the routing hook was installed before 0.7 turns it on.
 - **Checked end to end** with two Quotavore homes on one Mac: over localhost (a change up in 2 s, down within the 30 s check-in) and through a local copy of the relay (`wrangler dev`): up in 4 s, the main machine's push within 20 s, taken when the machine's agent restarted and on its next send. At pairing the new machine took the main machine's settings; `collect_prompts` stayed its own.

@@ -352,10 +352,30 @@ fn handle_ingest(conn: &mut Connection, req: &Head, body: &[u8]) -> (u16, Vec<u8
             if let Some(m) = marks {
                 v["marks"] = Value::Object(m);
             }
+            ask_for(conn, &mid, &mut v);
             (200, seal_json(&key, &aad("ingest-ok", &mid), &ack(v), now()))
         }
         Err(e) => (500, format!("{e}").into_bytes()),
     }
+}
+
+/// An update asked for on this machine (`connect::ask_update`) that `mid` hasn't installed yet goes
+/// in its reply or receipt as `update`.
+pub(crate) fn ask_for(conn: &Connection, mid: &str, v: &mut Value) {
+    let row: Option<(Option<String>, Option<i64>, Option<String>)> = conn
+        .query_row("SELECT update_to, update_at, version FROM machines WHERE machine_id = ?1", [mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .unwrap_or(None);
+    if let Some((Some(to), Some(at), version)) = row {
+        if version.as_deref().is_none_or(|v| quotavore_core::update::newer(&to, v)) {
+            v["update"] = json!({ "to": to, "at": at });
+        }
+    }
+}
+
+/// When an update was last asked for, any machine: a later one is passed on through the relay at once.
+pub(crate) fn last_ask(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COALESCE(MAX(update_at), 0) FROM machines", [], |r| r.get(0)).unwrap_or(0)
 }
 
 /// What every confirmation tells a machine besides its own news: the hub's addresses, and
@@ -408,6 +428,12 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
         // its disk use (from 0.9): only the sizes are kept, whatever else the block holds
         if let Some(s) = about.and_then(|a| a.get("storage")).and_then(quotavore_core::storage::plausible_summary) {
             tx.execute("UPDATE machines SET storage = ?1 WHERE machine_id = ?2", params![s.to_string(), mid])?;
+        }
+        // why an update asked for here didn't install there (from 0.10.12; none: it hasn't failed)
+        if let Some(a) = about {
+            let e = a.get("update_error").filter(|e| e.get("why").and_then(Value::as_str).is_some())
+                .map(|e| json!({ "to": e.get("to"), "at": e.get("at"), "why": e.get("why") }).to_string());
+            tx.execute("UPDATE machines SET update_error = ?1 WHERE machine_id = ?2", params![e, mid])?;
         }
         tx.commit()?;
 
@@ -674,6 +700,30 @@ fn print_code(code: &str, ttl_min: i64) {
 }
 
 
+/// `quotavore hub update NAME` / `--all`: ask paired machines to install the newest release; with
+/// `--all`, this machine installs it too.
+pub fn update(name: Option<&str>, all: bool) -> Result<()> {
+    anyhow::ensure!(name.is_some() != all, "name a machine, or --all for every machine");
+    let conn = db::open(&paths::db_path())?;
+    let (latest, asked) = quotavore_core::connect::ask_update(&conn, name, now())?;
+    let p = quotavore_core::transcript::printable_line;
+    for (n, r) in &asked {
+        match r {
+            Ok(()) => println!("{}: asked to install {latest}; it does within a minute of hearing from this machine.", p(n)),
+            Err(why) => println!("{}: not asked, {why}.", p(n)),
+        }
+    }
+    if all {
+        if asked.is_empty() {
+            println!("Every paired machine runs {latest} already.");
+        }
+        if quotavore_core::update::newer(&latest, quotavore_core::update::current()) {
+            return crate::update::run(false, true, false, None);
+        }
+    }
+    Ok(())
+}
+
 /// `quotavore hub rename OLD NEW`.
 pub fn rename(name: &str, new_name: &str) -> Result<()> {
     let mut conn = db::open(&paths::db_path())?;
@@ -742,6 +792,33 @@ mod tests {
         add("code-2", Some("ABCD-EFGH"), t + 20);
         spend(&conn, "older-line", t + 30).unwrap();
         assert_eq!(exp("code-2"), t + 30);
+    }
+
+    /// An update asked for here rides on the machine's replies until it runs that release; why it
+    /// couldn't install it comes back with its next batch, and a batch without one clears it.
+    #[test]
+    fn an_asked_update_rides_on_replies_until_it_lands() {
+        let mut conn = db::open(&std::env::temp_dir().join(format!("quotavore-ask-{}.db", std::process::id()))).unwrap();
+        conn.execute_batch("DELETE FROM machines").unwrap();
+        conn.execute("INSERT INTO machines(machine_id, name, key_hex, version) VALUES ('m1', 'box', 'k', '0.10.12')", []).unwrap();
+        let reply = |c: &Connection| { let mut v = json!({}); ask_for(c, "m1", &mut v); v.get("update").cloned() };
+        assert_eq!(reply(&conn), None, "nothing asked");
+        assert_eq!(last_ask(&conn), 0);
+        conn.execute("UPDATE machines SET update_to = '0.10.13', update_at = 1000 WHERE machine_id = 'm1'", []).unwrap();
+        assert_eq!(reply(&conn), Some(json!({ "to": "0.10.13", "at": 1000 })));
+        assert_eq!(last_ask(&conn), 1000);
+
+        let err = |c: &Connection| c.query_row("SELECT update_error FROM machines WHERE machine_id = 'm1'", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+        let batch = json!({ "version": "0.10.12", "about": { "update_error": { "to": "0.10.13", "at": 1001, "why": "no login service", "extra": "dropped" } } });
+        import_batch(&mut conn, "m1", "box", &batch, None).unwrap();
+        let e: Value = serde_json::from_str(&err(&conn).unwrap()).unwrap();
+        assert_eq!(e, json!({ "to": "0.10.13", "at": 1001, "why": "no login service" }));
+        import_batch(&mut conn, "m1", "box", &json!({ "version": "0.10.12", "about": {} }), None).unwrap();
+        assert_eq!(err(&conn), None, "it stopped failing");
+
+        // it runs the release now: nothing more to say
+        import_batch(&mut conn, "m1", "box", &json!({ "version": "0.10.13", "about": {} }), None).unwrap();
+        assert_eq!(reply(&conn), None);
     }
 
     /// A real hub on loopback, in a home of its own: find it, guess wrong, pair, and the code is spent.

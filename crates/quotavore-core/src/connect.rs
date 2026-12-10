@@ -294,6 +294,45 @@ pub fn status() -> Value {
     out
 }
 
+/// Ask paired machines to install the newest release: the one called `name`, or every machine
+/// behind it. Their next reply or receipt carries the ask (`hub::ask_for`). Returns the release and,
+/// per machine, whether it was asked or why not.
+pub fn ask_update(conn: &rusqlite::Connection, name: Option<&str>, now: i64) -> Result<(String, Vec<(String, std::result::Result<(), String>)>)> {
+    let latest = crate::update::latest().context("no release is known yet: check for updates first (Settings › Updates › Check now)")?;
+    Ok((latest.clone(), ask_update_to(conn, name, &latest, now)?))
+}
+
+fn ask_update_to(conn: &rusqlite::Connection, name: Option<&str>, latest: &str, now: i64) -> Result<Vec<(String, std::result::Result<(), String>)>> {
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = conn
+        .prepare("SELECT machine_id, name, version, os FROM machines ORDER BY name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(n) = name {
+        anyhow::ensure!(rows.iter().any(|r| r.1 == n), "no paired machine called '{n}' (see quotavore hub machines)");
+    }
+    let mut out = Vec::new();
+    for (mid, n, version, os) in rows.into_iter().filter(|r| name.is_none_or(|x| x == r.1)) {
+        let v = version.as_deref().unwrap_or("");
+        let outcome = if !crate::update::newer(latest, v) && crate::update::parse(v).is_some() {
+            if name.is_none() {
+                continue;
+            }
+            Err(format!("it already runs {v}"))
+        } else if os.as_deref() == Some("windows") {
+            Err("Quotavore doesn't update itself on Windows yet: run `quotavore update` there".into())
+        } else if crate::update::parse(v).is_none() || crate::update::newer(crate::update::ASKS_FROM, v) {
+            Err(format!("it runs {}, which can't be updated from here: run `quotavore update` there once, or turn on Update automatically",
+                        if v.is_empty() { "an old version" } else { v }))
+        } else {
+            conn.execute("UPDATE machines SET update_to = ?1, update_at = ?2, update_error = NULL WHERE machine_id = ?3",
+                         rusqlite::params![latest, now, mid])?;
+            Ok(())
+        };
+        out.push((n, outcome));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +362,28 @@ mod tests {
         assert!(rename_machine(&mut c, "nobody", "x").unwrap_err().to_string().contains("no paired machine"));
         // the same name again changes nothing
         assert_eq!(rename_machine(&mut c, "server", "server").unwrap(), "server");
+    }
+
+    /// Every machine behind is asked, one too old to understand is told how instead, one already
+    /// there is left alone (or, named, says so).
+    #[test]
+    fn asking_machines_to_update() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&c).unwrap();
+        c.execute("INSERT INTO machines(machine_id, name, key_hex, version) VALUES
+                   ('m1', 'box', 'k', '0.10.12'), ('m2', 'old', 'k', '0.10.9'), ('m3', 'done', 'k', '0.10.13'), ('m4', 'never', 'k', NULL)", []).unwrap();
+        c.execute("INSERT INTO machines(machine_id, name, key_hex, version, os) VALUES ('m5', 'win', 'k', '0.10.12', 'windows')", []).unwrap();
+        let out = ask_update_to(&c, None, "0.10.13", 500).unwrap();
+        let got: Vec<(&str, bool)> = out.iter().map(|(n, r)| (n.as_str(), r.is_ok())).collect();
+        assert_eq!(got, [("box", true), ("never", false), ("old", false), ("win", false)]);
+        assert!(out[3].1.as_ref().unwrap_err().contains("Windows"));
+        assert!(out[2].1.as_ref().unwrap_err().contains("run `quotavore update` there"));
+        let asked: (String, i64) = c.query_row("SELECT update_to, update_at FROM machines WHERE name = 'box'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(asked, ("0.10.13".into(), 500));
+        let none: i64 = c.query_row("SELECT COUNT(*) FROM machines WHERE update_to IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(none, 1, "only the one that can is asked");
+        assert!(ask_update_to(&c, Some("done"), "0.10.13", 600).unwrap()[0].1.as_ref().unwrap_err().contains("already runs"));
+        assert!(ask_update_to(&c, Some("nobody"), "0.10.13", 600).is_err());
     }
 }

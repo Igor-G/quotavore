@@ -263,9 +263,10 @@ pub fn status() -> Value {
                     .map(|it| it.filter_map(|r| r.ok()).collect()))
                 .unwrap_or_default();
             out["joins"] = json!(joins);
-            // per machine: does it send through the relay, did it join with the invite
+            // per machine: does it send through the relay (it has: every machine is registered
+            // with the box, so a machine on the same network could), did it join with the invite
             let via: serde_json::Map<String, Value> = c.prepare(
-                "SELECT m.name, m.relay_box IS NOT NULL, EXISTS(SELECT 1 FROM enroll_log e WHERE e.machine_id = m.machine_id AND e.outcome = 'joined') FROM machines m")
+                "SELECT m.name, m.relay_box IS NOT NULL AND m.relay_batch > 0, EXISTS(SELECT 1 FROM enroll_log e WHERE e.machine_id = m.machine_id AND e.outcome = 'joined') FROM machines m")
                 .and_then(|mut q| q.query_map([], |r| Ok((r.get::<_, String>(0)?, json!({ "relay": r.get::<_, bool>(1)?, "invite": r.get::<_, bool>(2)? }))))
                     .map(|it| it.filter_map(|r| r.ok()).collect()))
                 .unwrap_or_default();

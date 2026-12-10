@@ -179,12 +179,31 @@ pub fn plugin() -> Option<(String, i64)> {
     Some((v.get("version")?.as_str()?.to_owned(), v.get("at")?.as_i64()?))
 }
 
+/// The newest Quotavore plugin Claude Code has installed on this machine
+/// (`plugins/installed_plugins.json`). Sessions already running keep the one they started with,
+/// so this runs ahead of [`plugin`] until the next session starts.
+pub fn plugin_installed() -> Option<String> {
+    let path = crate::paths::claude_dir().join("plugins").join("installed_plugins.json");
+    let v: Value = serde_json::from_slice(&crate::paths::read_regular(&path, 1 << 20).ok()?).ok()?;
+    installed_in(&v)
+}
+
+fn installed_in(v: &Value) -> Option<String> {
+    v.get("plugins")?.get("quotavore@quotavore")?.as_array()?.iter()
+        .filter_map(|e| e.get("version")?.as_str().filter(|s| parse(s).is_some()))
+        .fold(None, |best: Option<&str>, s| match best { Some(b) if !newer(s, b) => Some(b), _ => Some(s) })
+        .map(str::to_owned)
+}
+
 /// What a batch tells the main machine about this machine besides its usage.
 pub fn about() -> Value {
     let mut v = match plugin() {
         Some((v, at)) => json!({ "plugin": v, "plugin_at": at }),
         None => json!({}),
     };
+    if let Some(i) = plugin_installed() {
+        v["plugin_installed"] = json!(i);
+    }
     // disk use, for the Machines page: three sizes and when they were measured, nothing else
     if let Some(s) = crate::storage::summary().as_ref().and_then(crate::storage::plausible_summary) {
         v["storage"] = s;
@@ -280,6 +299,15 @@ mod tests {
 
     /// An ask is taken once (read again, or an older one, changes nothing) and stays until the
     /// machine runs that release.
+    #[test]
+    fn the_installed_plugin_is_the_newest_entry() {
+        let v = json!({"version": 2, "plugins": {
+            "quotavore@quotavore": [{"scope": "user", "version": "0.10.9"}, {"scope": "project", "version": "0.10.13"}, {"version": "junk"}],
+            "other@x": [{"version": "9.9.9"}]}});
+        assert_eq!(installed_in(&v).as_deref(), Some("0.10.13"));
+        assert_eq!(installed_in(&json!({"plugins": {}})), None);
+    }
+
     #[test]
     fn an_ask_from_the_main_machine_holds_until_its_release_runs() {
         let mut s = json!({});

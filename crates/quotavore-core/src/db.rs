@@ -257,6 +257,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 15;")?;
     }
+    if v < 16 {
+        // the plugin Claude Code has installed there, which its sessions run from their next start
+        let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('machines') WHERE name = 'plugin_installed'")?.exists([])?;
+        if !has {
+            conn.execute_batch("ALTER TABLE machines ADD COLUMN plugin_installed TEXT;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 16;")?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.

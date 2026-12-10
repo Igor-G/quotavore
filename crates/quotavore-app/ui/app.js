@@ -171,7 +171,10 @@ function machineUpdateBtn(s, m) {
 // a machine that's behind: what's out, and what to do there
 function behindLines(s, m) {
   const tok = m.behind.some((l) => l.startsWith("Quotavore")), plug = m.behind.some((l) => l.startsWith("the Claude Code plugin"));
-  if (!tok && !plug) return "";
+  // installed and current: the sessions running now started before it
+  const restart = m.plugin_next && !plug
+    ? `<span class="meta wrap">Plugin ${esc(m.plugin_next)} is installed${m.this ? "" : " there"}: Claude Code uses it from its next start</span>` : "";
+  if (!tok && !plug) return restart;
   const latest = s.updates.latest, target = tok ? latest : m.version;
   const out = [tok ? `Quotavore ${latest}` : "", plug ? `plugin ${target}` : ""].filter(Boolean).join(" and ");
   const how = [];
@@ -931,6 +934,13 @@ function renderSends(s) {
 }
 
 const OS = { macos: "macOS", linux: "Linux", windows: "Windows", freebsd: "FreeBSD" };
+// how long a machine may be silent and still count as there: through the relay, one with nothing
+// new reports once an hour
+function quietFor(m) {
+  const v = state.relay && state.relay.machines && state.relay.machines[m.name];
+  return v && v.relay ? 75 * 60 : 900;
+}
+
 function viaTag(m) {
   const v = state.relay && state.relay.machines && state.relay.machines[m.name];
   if (!v || m.this) return "";
@@ -957,7 +967,7 @@ function renderMachines(s) {
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
   const behindN = s.machines.filter((m) => m.this ? newRelease(s) : quotavoreBehind(m) && m.asks && !(m.update && !m.update.why)).length;
   const all = behindN > 1 ? `<span class="aside"><button class="btn primary" data-updateall ${state.updating ? "disabled" : ""}>Update all (${behindN})</button></span>` : "";
-  h += `<h3>Machines${all}</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
+  h += `<h3>Machines${all}</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < quietFor(m) ? "busy" : ""}"></span>
       ${state.renaming === m.name && !m.this
         ? `<span class="title rename"><input id="rename-input" value="${esc(state.renameTo)}" maxlength="40" spellcheck="false" autocomplete="off" aria-label="New name for ${esc(m.name)}">
            <button class="btn primary" data-renamesave>Save</button><button class="btn" data-renamecancel>Cancel</button></span>`

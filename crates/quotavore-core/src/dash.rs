@@ -110,6 +110,9 @@ pub struct Machine {
     /// its Claude Code plugin, and when that last said so (None: not seen, or from before 0.8)
     pub plugin: Option<String>,
     pub plugin_at: Option<i64>,
+    /// a newer plugin Claude Code has installed there, which sessions run from their next start
+    /// (None: nothing newer than `plugin`, or not known)
+    pub plugin_next: Option<String>,
     /// the Claude Code version of its latest request
     pub claude_code: Option<String>,
     /// what's out of date there, one line each (`update::behind`)
@@ -591,9 +594,9 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     let mut machines = vec![Machine {
         name: this_machine.to_owned(), os: Some(std::env::consts::OS.into()), last_seen: Some(now), this: true,
         version: Some(crate::update::current().into()), plugin: here.as_ref().map(|p| p.0.clone()), plugin_at: here.map(|p| p.1),
-        claude_code: None, behind: Vec::new(), storage: crate::storage::summary(), update: None, asks: true,
+        plugin_next: crate::update::plugin_installed(), claude_code: None, behind: Vec::new(), storage: crate::storage::summary(), update: None, asks: true,
     }];
-    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at, storage, update_to, update_at, update_error FROM machines ORDER BY last_seen DESC")?;
+    let mut mq = conn.prepare("SELECT name, os, last_seen, version, plugin_version, plugin_at, storage, update_to, update_at, update_error, plugin_installed FROM machines ORDER BY last_seen DESC")?;
     for r in mq.query_map([], |r| {
         let version: Option<String> = r.get(3)?;
         let (to, at, error): (Option<String>, Option<i64>, Option<String>) = (r.get(7)?, r.get(8)?, r.get(9)?);
@@ -612,7 +615,7 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
             && version.as_deref().is_some_and(|v| !crate::update::newer(crate::update::ASKS_FROM, v) && crate::update::parse(v).is_some());
         Ok(Machine {
             name: r.get(0)?, os, last_seen: r.get(2)?, this: false, version, plugin: r.get(4)?,
-            plugin_at: r.get(5)?, claude_code: None, behind: Vec::new(),
+            plugin_at: r.get(5)?, plugin_next: r.get(10)?, claude_code: None, behind: Vec::new(),
             storage: r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()), update, asks,
         })
     })? {
@@ -622,7 +625,10 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     let mut cc = conn.prepare("SELECT cc_version FROM requests WHERE machine = ?1 AND cc_version IS NOT NULL ORDER BY ts DESC LIMIT 1")?;
     for m in &mut machines {
         m.claude_code = cc.query_row([&m.name], |r| r.get(0)).optional()?;
-        m.behind = crate::update::behind(m.version.as_deref(), m.plugin.as_deref(), latest.as_deref());
+        // installed counts: what's left is a restart, not an update
+        m.plugin_next = m.plugin_next.take().filter(|i| m.plugin.as_deref().is_none_or(|p| crate::update::newer(i, p)));
+        let plugin = m.plugin_next.as_deref().or(m.plugin.as_deref());
+        m.behind = crate::update::behind(m.version.as_deref(), plugin, latest.as_deref());
         // a machine sends only ids and sizes: the names are this database's
         if let Some(list) = m.storage.as_mut().and_then(|v| v.get_mut("sessions")).and_then(|v| v.as_array_mut()) {
             for x in list.iter_mut() {

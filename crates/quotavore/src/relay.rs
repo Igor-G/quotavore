@@ -182,6 +182,7 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
     let mut next_answer = Instant::now();
     let shared = quotavore_core::connect::invite(&crate::config());
     let mut collected: Option<i64> = None;
+    let mut col = Collector::default();
     let mut waits = Waits(0);
     // the settings machines last heard of, and the last update asked for: when either changes,
     // every machine gets a new receipt
@@ -195,7 +196,7 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
             let v = quotavore_core::sync::version(&quotavore_core::sync::refresh());
             let a = crate::hub::last_ask(&conn);
             if v > pushed || a > asked {
-                match push_settings(&conn, &owner) {
+                match push_settings(&conn, &owner, &mut col) {
                     Ok(n) => {
                         if n > 0 {
                             let what = if v > pushed { "settings changed" } else { "an update was asked for" };
@@ -324,9 +325,25 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
             },
             None => std::thread::sleep(TICK),
         }
+        // a confirmation nothing new came to carry: it goes on its own
+        if col.due() {
+            match col.settle(&conn, &owner) {
+                Ok(()) => {}
+                Err(e) if relay::gone(&e) => return box_gone(collected),
+                Err(e) => {
+                    if !waits.note(&e, ws.is_some(), collected) {
+                        eprintln!("quotavore relay: confirming: {e:#}");
+                    }
+                    // the next collection or settings push takes it, or this again in a while
+                    if let Some(o) = col.owed.as_mut() {
+                        o.by = retry_at(&e, Duration::from_secs(60));
+                    }
+                }
+            }
+        }
         if Instant::now() >= next_collect {
             next_collect = Instant::now() + if ws.is_some() { POLL_LIVE } else { POLL };
-            match collect(&mut conn, &owner) {
+            match collect(&mut conn, &owner, &mut col) {
                 Ok((n, more, took)) => {
                     // the gap counts from a collect that took something: after one that found
                     // nothing (at start, or a timed check), what arrives next is collected at once
@@ -386,28 +403,30 @@ fn receipt(key: &[u8; 32], mid: &str, v: Value) -> Vec<u8> {
 const SETTINGS_CHECK: Duration = Duration::from_secs(30);
 
 /// A fresh receipt for every machine paired through the relay, carrying this machine's settings
-/// (`hub::ack`) and the marks it already has. Nothing is confirmed or deleted with it: a receipt
-/// only ever says how far the hub has everything, so replacing one loses nothing. Returns how
-/// many machines it was for.
-fn push_settings(conn: &Connection, owner: &Owner) -> Result<usize> {
+/// (`hub::ack`) and the marks it already has. A confirmation still owed goes with it, its batches
+/// named in their machines' receipts (a receipt replaces the one before, so a separate one would
+/// be lost); otherwise nothing is confirmed or deleted: a receipt only ever says how far the hub
+/// has everything, so replacing one loses nothing. Returns how many machines it was for.
+fn push_settings(conn: &Connection, owner: &Owner, col: &mut Collector) -> Result<usize> {
     let machines: Vec<(String, String)> = conn
         .prepare("SELECT machine_id, key_hex FROM machines WHERE relay_box = ?1")?
         .query_map([&owner.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut receipts = Vec::new();
+    let owed = col.owed.take();
+    let mut got = owed.as_ref().map(|o| o.got.clone()).unwrap_or_default();
     for (mid, key_hex) in machines {
         let Some(key) = key_from_hex(&key_hex) else { continue };
-        let mut v = json!({ "ok": true, "batches": [] });
-        if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
-            v["marks"] = Value::Object(m);
+        got.entry(mid).or_insert((key, Vec::new()));
+    }
+    let n = got.len();
+    if n > 0 {
+        let sent = receipts_for(conn, &got).and_then(|r| owner.done(owed.as_ref().map_or(0, |o| o.upto), &r));
+        if let Err(e) = sent {
+            col.owed = owed;
+            return Err(e);
         }
-        crate::hub::ask_for(conn, &mid, &mut v);
-        receipts.push((mid.clone(), receipt(&key, &mid, v)));
     }
-    if !receipts.is_empty() {
-        owner.done(0, &receipts)?;
-    }
-    Ok(receipts.len())
+    Ok(n)
 }
 
 /// Every paired machine may send into the box: its send key's hash, once per box.
@@ -428,31 +447,124 @@ fn register_machines(conn: &Connection, owner: &Owner) -> Result<()> {
 /// older one can only be a copy someone kept.
 const MAX_AGE_S: i64 = relay::EXPIRY_S + 86_400;
 
+/// A confirmation held back: the relay may delete up to `upto`, and each machine gets a receipt
+/// naming its batches. Through a relay that takes `POST /collect` it goes with the next collection
+/// (one call instead of two), with a settings push, or on its own after [`owed_for`].
+pub struct Owed {
+    upto: i64,
+    /// machine -> (its key, the batches its receipt names)
+    got: BTreeMap<String, ([u8; 32], Vec<i64>)>,
+    /// when it goes on its own if nothing else has taken it
+    by: Instant,
+}
+
+/// How long a confirmation waits for the next collection. A machine sending every 10 minutes
+/// finds it there with each send; one that went quiet hears within the quarter hour, or with its
+/// hourly check. `QUOTAVORE_RELAY_OWED_S` changes it, for tests.
+fn owed_for() -> Duration {
+    Duration::from_secs(std::env::var("QUOTAVORE_RELAY_OWED_S").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60))
+}
+
+/// How this hub collects from its box: whether the relay takes `POST /collect` (learnt from its
+/// first page), and what it hasn't confirmed yet.
+#[derive(Default)]
+pub struct Collector {
+    combined: Option<bool>,
+    owed: Option<Owed>,
+}
+
+impl Collector {
+    /// A confirmation waited long enough: it goes now, on its own.
+    fn due(&self) -> bool {
+        self.owed.as_ref().is_some_and(|o| Instant::now() >= o.by)
+    }
+
+    /// Confirm what's owed. On failure it stays owed.
+    fn settle(&mut self, conn: &Connection, owner: &Owner) -> Result<()> {
+        let Some(o) = self.owed.take() else { return Ok(()) };
+        let receipts = match receipts_for(conn, &o.got) {
+            Ok(r) => r,
+            Err(e) => {
+                self.owed = Some(o);
+                return Err(e);
+            }
+        };
+        if let Err(e) = owner.done(o.upto, &receipts) {
+            self.owed = Some(o);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Each machine's sealed receipt: the batches it names, the marks the hub has, and what every
+/// reply carries. Sealed when sent, so the marks are the newest.
+fn receipts_for(conn: &Connection, got: &BTreeMap<String, ([u8; 32], Vec<i64>)>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for (mid, (key, batches)) in got {
+        let mut v = json!({ "ok": true, "batches": batches });
+        if let Some(m) = crate::hub::stored_marks(conn, mid)? {
+            v["marks"] = Value::Object(m);
+        }
+        crate::hub::ask_for(conn, mid, &mut v);
+        out.push((mid.clone(), receipt(key, mid, v)));
+    }
+    Ok(out)
+}
+
 /// Collect what's waiting (up to MAX_PAGES pages, each cut by size or by number of items), import
-/// it, confirm it. Returns rows imported, whether more is waiting, and whether any batch was taken.
-pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool, bool)> {
+/// it, confirm it: through a relay that takes `POST /collect`, each page with the call that fetches
+/// the next, and the last one with the next collection (`Collector::owed`). Returns rows imported,
+/// whether more is waiting, and whether any batch was taken.
+pub fn collect(conn: &mut Connection, owner: &Owner, col: &mut Collector) -> Result<(usize, bool, bool)> {
     let (mut total, mut after) = (0, 0);
     for _ in 0..MAX_PAGES {
-        let (items, more) = owner.fetch(after)?;
+        let fetched = if col.combined == Some(true) {
+            let owed = col.owed.take();
+            let (upto, receipts) = match &owed {
+                Some(o) => match receipts_for(conn, &o.got) {
+                    Ok(r) => (o.upto, r),
+                    Err(e) => {
+                        col.owed = owed;
+                        return Err(e);
+                    }
+                },
+                None => (0, Vec::new()),
+            };
+            match owner.collect(after, upto, &receipts) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    // the relay went back to one without the call: as before it
+                    col.combined = Some(false);
+                    col.owed = owed;
+                    col.settle(conn, owner)?;
+                    owner.fetch(after)?
+                }
+                Err(e) => {
+                    col.owed = owed;
+                    return Err(e);
+                }
+            }
+        } else {
+            let f = owner.fetch(after)?;
+            col.combined = Some(f.combined);
+            f
+        };
+        let more = fetched.more;
         // the relay isn't trusted to count: anything at or before what was asked for is ignored,
         // so a relay that repeats itself can't keep this loop busy
-        let items: Vec<_> = items.into_iter().filter(|(seq, _, _)| *seq > after).collect();
+        let items: Vec<_> = fetched.items.into_iter().filter(|(seq, _, _)| *seq > after).collect();
         if items.is_empty() {
             return Ok((total, false, after > 0));
         }
         let page = take_page(conn, items, after, &mut |c, mid, name, body| crate::hub::import_batch(c, mid, name, body, None))?;
         total += page.total;
-        let mut receipts: Vec<(String, Vec<u8>)> = Vec::new();
-        for (mid, (key, batches)) in page.got {
-            let mut v = json!({ "ok": true, "batches": batches });
-            if let Some(m) = crate::hub::stored_marks(conn, &mid)? {
-                v["marks"] = Value::Object(m);
-            }
-            crate::hub::ask_for(conn, &mid, &mut v);
-            receipts.push((mid.clone(), receipt(&key, &mid, v)));
-        }
         if page.upto > after {
-            owner.done(page.upto, &receipts)?;
+            if col.combined == Some(true) {
+                col.owed = Some(Owed { upto: page.upto, got: page.got, by: Instant::now() + owed_for() });
+            } else {
+                owner.done(page.upto, &receipts_for(conn, &page.got)?)?;
+            }
         }
         if let Some(e) = page.stopped {
             return Err(e);

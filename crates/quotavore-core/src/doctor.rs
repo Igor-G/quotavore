@@ -153,19 +153,20 @@ fn hub_checks(cfg: &Value, port: u16, checks: &mut Vec<Check>, addrs: &[net::Add
 fn paired_machines(checks: &mut Vec<Check>) {
     if let Ok(conn) = db::open(&paths::db_path()) {
         let now = chrono::Utc::now().timestamp();
-        let rows: Vec<(String, Option<i64>, Option<String>)> = conn
-            .prepare("SELECT name, last_seen, last_ip FROM machines ORDER BY last_seen DESC")
-            .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        let rows: Vec<(String, Option<i64>, Option<String>, bool)> = conn
+            .prepare("SELECT name, last_seen, last_ip, relay_box IS NOT NULL AND relay_batch > 0 FROM machines ORDER BY last_seen DESC")
+            .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
             .unwrap_or_default();
         if rows.is_empty() {
             checks.push(check(Level::Info, "no machines paired yet")
                 .detail("same network: quotavore hub pair --name <machine>\nanywhere: quotavore relay enable, then quotavore hub pair"));
         }
-        for (name, seen, ip) in rows {
+        for (name, seen, ip, relayed) in rows {
             let age = seen.map(|s| now - s);
             let via = ip.map(|i| format!(" from {i}")).unwrap_or_default();
             match age {
-                Some(a) if a < 900 => checks.push(check(Level::Ok, format!("{name}: last report {}{via}", ago(a)))),
+                // through the relay, a machine with nothing new reports once an hour
+                Some(a) if a < if relayed { QUIET_RELAYED } else { 900 } => checks.push(check(Level::Ok, format!("{name}: last report {}{via}", ago(a)))),
                 Some(a) => checks.push(check(Level::Warn, format!("{name}: silent since {}{via}", ago(a)))
                     .detail("asleep or off is fine: it buffers and catches up. If it's on, run `quotavore doctor` there.")),
                 None => checks.push(check(Level::Warn, format!("{name}: paired but never reported"))),
@@ -173,6 +174,10 @@ fn paired_machines(checks: &mut Vec<Check>) {
         }
     }
 }
+
+/// How long a machine paired through the relay may be silent and still count as there: with
+/// nothing new it sends once an hour (`ship::settings_every` in the CLI).
+pub const QUIET_RELAYED: i64 = 75 * 60;
 
 /// A main machine that collects through the relay: is it connected, and how much of the box's day
 /// is used.

@@ -1005,6 +1005,34 @@ relay from the transport list above.
   once; Windows machines get no button. Asking isn't a new kind of trust: the main machine could
   already turn `update.auto` on for every machine, and what's installed is the same
   release from GitHub, checked against its checksums, never anything the main machine supplies.
+- **Fewer relay calls (0.10.14).** Measured against the relay's own code, a round (a machine's
+  batch, collected and confirmed) cost a box about 3.4 calls and 6.4 rows written, and an idle
+  machine with a Claude Code session open kept paying it: its status line writes a reading a minute,
+  all alike, and each counted as something new. Three changes:
+  - *Readings that only repeat aren't news.* A meter reading the same as the one before it in its
+    session (`ship::repeats`, everything but the time) doesn't make a batch due; it goes with the
+    next batch due for something else.
+  - *An hourly batch instead of an hourly receipt read.* With nothing new, a machine sends one batch
+    an hour (as seldom as `relay::pace` says once the box's day fills), whatever repeats waited
+    included: the main machine hears it's there, and the relay's answer brings the receipts, as
+    reading them alone did. A machine that has sent through the relay counts as there for 75
+    minutes after its last report (the Machines page, `quotavore doctor`), not 15.
+  - *Confirming with the next collection.* The relay's `POST /collect` confirms the last collection
+    and returns what waits after it, so a hub holds each confirmation (`relay::Collector`) until
+    its next collection, a settings push (which names the held batches in the same receipts, as a
+    receipt replaces the one before), or 15 minutes. A round is then about 2.4 calls and 5.4 rows.
+    A relay says it takes the call in its pages (`c`); without that, or on a 404 from it (a relay
+    rolled back), the hub confirms and collects separately, as before. A confirmation lost with a
+    restart costs nothing: the batches come again and are confirmed as copies.
+  The relay's counters row is still written after every call it takes: kept only in memory, an
+  unloaded box (every few seconds while its hub's WebSocket hibernates) would forget calls and could
+  be used past its allowance. Fewer calls write it less often.
+- **The installed plugin counts, not only the running one.** A plugin's version is what its last
+  session said at start, so after an update every session already running still reports the old one
+  and the Machines page kept offering Update. Each machine now also reads which Quotavore plugin
+  Claude Code has installed (`plugins/installed_plugins.json`, the newest entry) and sends it with
+  its batches (`about.plugin_installed`, `machines.plugin_installed`, DB v16). Installed and current
+  means nothing to update: the page says Claude Code uses it from its next start instead.
 - **Which machine a recommendation comes from.** With more than one machine in the window, each
   recommendation lists the machines whose own sessions show it, most first, with their weekly spend
   on it ("mostly on …" in its row; `on:` in `quotavore advise`). The amounts come from the per-machine
@@ -1129,7 +1157,7 @@ Goal: a setting is changed once, on any machine, and every paired machine follow
 - **Clocks per setting:** `sync.at` holds when each setting last changed (ms), `sync.seen` what this machine saw last. A machine notices its own changes by comparing the two, whoever wrote config.json (CLI, app, plugin). The first look stamps nothing: what was set before counts as old.
 - **Up:** each batch carries the settings this machine changed (`settings`: key → [value, at]); a changed setting alone is reason to send one (no rows). The main machine takes a setting only if its time is later than its own. Times more than a minute ahead of the main machine's clock count as a minute ahead, so a fast clock can't win for long.
 - **Down:** every reply and receipt from the main machine (`hub::ack`) carries all its settings. A machine takes those at least as new as its own, so at pairing (both at 0) the main machine's values win: a new machine takes on the main machine's settings. When the values already match it takes the main machine's time, so a time capped on the way agrees again.
-- **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, when its agent starts, and every hour with nothing to send (every 6 hours before 0.10.12). A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
+- **The relay needed no change.** Receipts already go back to each machine, sealed with its key. When the main machine's settings change it leaves a fresh receipt for every machine paired through the relay (`done` with `upto` 0: nothing confirmed or deleted; marks as stored, no batches named). A machine reads receipts whenever it sends, and with nothing to send it sends a batch every hour from 0.10.14 (before that it read its receipt every hour, and every 6 hours before 0.10.12). A receipt that names no batches still clears the sent batches its marks cover (`settle_marks`).
 - **Before reading anything from another machine, a machine notes its own changes,** so one made a moment ago isn't lost to an older value arriving.
 - **Routing is a setting now.** `route.by_task` defaults to off and is the opt-in: the plugin routes wherever it's on, with no hook needed. Applying the "Subagent lookups and research" recommendation turns it on, and may be done on the main machine for spend from other machines; undoing it turns it off. The first look on a machine where the routing hook was installed before 0.7 turns it on.
 - **Checked end to end** with two Quotavore homes on one Mac: over localhost (a change up in 2 s, down within the 30 s check-in) and through a local copy of the relay (`wrangler dev`): up in 4 s, the main machine's push within 20 s, taken when the machine's agent restarted and on its next send. At pairing the new machine took the main machine's settings; `collect_prompts` stayed its own.

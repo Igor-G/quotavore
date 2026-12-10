@@ -425,17 +425,20 @@ impl Owner {
 
     /// Waiting batches after `after`, oldest first: ([(seq, machine_id, sealed)], more waiting).
     /// A page ends at a size or at a number of items, whichever comes first.
-    pub fn fetch(&self, after: i64) -> Result<(Vec<(i64, String, Vec<u8>)>, bool)> {
-        let v = self.req("GET", &format!("/in?after={after}"), None)?.ok_box("collecting")?;
-        let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut out = Vec::new();
-        for it in items {
-            let seq = it.get("seq").and_then(Value::as_i64).context("item without seq")?;
-            let mid = it.get("machine").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let data = it.get("data").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
-            out.push((seq, mid, data));
+    pub fn fetch(&self, after: i64) -> Result<Fetched> {
+        fetched(&self.req("GET", &format!("/in?after={after}"), None)?.ok_box("collecting")?)
+    }
+
+    /// Confirm the last collection (`upto` and the receipts; none is fine) and collect what waits
+    /// after `after`, in one call. `None`: the relay doesn't know the call (one from before it,
+    /// answering 404 for a path it doesn't have): confirm and collect separately.
+    pub fn collect(&self, after: i64, upto: i64, receipts: &[(String, Vec<u8>)]) -> Result<Option<Fetched>> {
+        let r: serde_json::Map<String, Value> = receipts.iter().map(|(m, d)| (m.clone(), Value::String(b64(d)))).collect();
+        let res = self.req("POST", "/collect", Some(&json!({ "after": after, "upto": upto, "receipts": r })))?;
+        if res.status == 404 {
+            return Ok(None);
         }
-        Ok((out, v.get("more").and_then(Value::as_bool).unwrap_or(false)))
+        fetched(&res.ok("collecting")?).map(Some)
     }
 
     /// Is the box still there? (A page after the last possible item: empty, and cheap.)
@@ -514,6 +517,30 @@ pub fn pace(used: Option<i64>) -> (std::time::Duration, std::time::Duration) {
         Some(_) => (4 * 3600, 4 * 3600),
     };
     (std::time::Duration::from_secs(new), std::time::Duration::from_secs(other))
+}
+
+/// A page of what waits in a box, oldest first.
+pub struct Fetched {
+    /// (seq, machine, sealed batch)
+    pub items: Vec<(i64, String, Vec<u8>)>,
+    pub more: bool,
+    /// the relay takes `POST /collect` ([`Owner::collect`])
+    pub combined: bool,
+}
+
+fn fetched(v: &Value) -> Result<Fetched> {
+    let mut items = Vec::new();
+    for it in v.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        let seq = it.get("seq").and_then(Value::as_i64).context("item without seq")?;
+        let mid = it.get("machine").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let data = it.get("data").and_then(Value::as_str).and_then(unb64).unwrap_or_default();
+        items.push((seq, mid, data));
+    }
+    Ok(Fetched {
+        items,
+        more: v.get("more").and_then(Value::as_bool).unwrap_or(false),
+        combined: v.get("c").and_then(Value::as_i64) == Some(1),
+    })
 }
 
 /// A machine's handle on its hub's box.

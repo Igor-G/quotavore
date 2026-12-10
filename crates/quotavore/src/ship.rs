@@ -26,7 +26,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use quotavore_core::rusqlite::Connection;
@@ -87,9 +87,13 @@ fn due(rows: usize, live: &BTreeMap<String, (String, bool)>, sent: Option<&BTree
     let after = |gap: Duration| since.is_none_or(|s| s >= gap);
     if backlog || after(steady) || ((new || settings) && after(quick)) { Due::Send } else { Due::Wait }
 }
-/// How often a machine that sends through the relay but has nothing to send reads its receipt
-/// anyway, for the main machine's settings and an update asked for there: one call an hour.
-const SETTINGS_EVERY: Duration = Duration::from_secs(3600);
+/// How often a machine that sends through the relay sends when nothing is new (or only readings
+/// that repeat): the main machine hears it's there, and the answer brings the receipts, for the
+/// main machine's settings and an update asked for there. One call an hour, or as seldom as the
+/// box's day asks (`relay::pace`). `QUOTAVORE_RELAY_CHECK_S` changes it, for tests.
+fn settings_every() -> Duration {
+    Duration::from_secs(std::env::var("QUOTAVORE_RELAY_CHECK_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600))
+}
 /// The batch counter lives with the watermarks.
 const COUNTER: &str = "#relay-batch";
 
@@ -145,13 +149,12 @@ pub struct Shipper {
     relay_live: Option<BTreeMap<String, (String, bool)>>,
     since: Option<i64>,
     next_relay: Instant,
-    last_receipts: Instant,
     relay_error: Option<String>,
     /// batches go directly until then: the relay refused or asked us to wait
     direct_until: Option<Instant>,
     /// when something last reached the main machine (or the relay for it)
     sent_at: Option<i64>,
-    /// when to read the relay's receipt for settings, with nothing else to do
+    /// when a batch goes through the relay with nothing new (`settings_every`)
     next_settings: Instant,
 }
 
@@ -171,7 +174,7 @@ impl Shipper {
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
                relay: Sender::from_config(&cfg), relay_sent: None, relay_backlog: false, relay_used: None, relay_live: None,
                since, next_relay: Instant::now(),
-               last_receipts: Instant::now() - RELAY_RETRY, relay_error: None, direct_until: None,
+               relay_error: None, direct_until: None,
                sent_at: quotavore_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64),
                next_settings: Instant::now() }
     }
@@ -304,20 +307,17 @@ impl Shipper {
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (body, marks, total) = self.export(conn, machine, &from, limit)?;
-            match self::due(total, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) {
+            // readings that only repeat the one before them aren't news
+            let news = total.saturating_sub(repeats(conn, &body, &from)?);
+            match self::due(news, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) {
                 Due::Send => {}
                 Due::Wait => return Ok(Relayed::Idle),
-                Due::Nothing => {
-                    let check = Instant::now() >= self.next_settings;
-                    if check || (pending.is_some() && self.last_receipts.elapsed() >= RELAY_RETRY) {
-                        self.last_receipts = Instant::now();
-                        self.next_settings = Instant::now() + SETTINGS_EVERY;
-                        let (r, used) = self.relay.as_ref().unwrap().receipts()?;
-                        self.relay_used = used.or(self.relay_used);
-                        self.settle(conn, r)?;
-                    }
-                    return Ok(Relayed::Idle);
-                }
+                // nothing new: once an hour (less often as the box's day fills) a batch goes
+                // anyway, with whatever repeats waited. The main machine hears this one is
+                // there, and the answer brings its receipts (settings, an update asked for):
+                // one call, where reading the receipts alone was one too
+                Due::Nothing if Instant::now() < self.next_settings => return Ok(Relayed::Idle),
+                Due::Nothing => {}
             }
             let batch = db::ship_watermark(conn, COUNTER)? + 1;
             let mut body = body;
@@ -345,6 +345,7 @@ impl Shipper {
             }
         };
         self.relay_sent = Some(Instant::now());
+        self.next_settings = Instant::now() + settings_every().max(pace(self.relay_used).1);
         self.relay_backlog = total >= limit;
         self.relay_live = Some(live);
         conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
@@ -552,6 +553,39 @@ fn export(conn: &Connection, machine: &str, from: &[(&str, i64)], limit: usize, 
     Ok((json!({ "tables": tables, "live": live, "version": env!("CARGO_PKG_VERSION"), "from": starts, "to": marks.clone() }), marks, total))
 }
 
+/// What a meter reading says, without when: two readings alike in these are the same news.
+const METER_SAYS: [&str; 13] = ["model", "effort", "five_pct", "five_reset", "week_pct", "week_reset", "spend_used",
+    "spend_limit", "session_cost", "ctx_pct", "cache_warm", "cache_misses", "cc_version"];
+
+/// The meter readings in a batch that only repeat the reading before them in their session: the
+/// status line of a session left open writes one a minute, all alike. They go with the next batch
+/// due for something else (or the hourly one), not on their own. The reading before a batch's
+/// first is looked for among the 2,000 before it.
+fn repeats(conn: &Connection, body: &Value, from: &[(&str, i64)]) -> Result<usize> {
+    let Some(rows) = body.pointer("/tables/meter").and_then(Value::as_array) else { return Ok(0) };
+    let after = from.iter().find(|(t, _)| *t == "meter").map_or(0, |(_, v)| *v);
+    let says = |r: &Map<String, Value>| METER_SAYS.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>();
+    let mut last: HashMap<Option<String>, Vec<Value>> = HashMap::new();
+    let mut n = 0;
+    for r in rows.iter().filter_map(Value::as_object) {
+        let sid = r.get("session_id").and_then(Value::as_str).map(str::to_owned);
+        let now = says(r);
+        let before = match last.get(&sid) {
+            Some(b) => Some(b.clone()),
+            None => {
+                let which = sid.as_deref().map_or("IS NULL".to_owned(), |s| format!("= '{}'", s.replace('\'', "''")));
+                let (earlier, _) = db::export_rows(conn, "meter", (after - 2000).max(0), 2000, &format!("AND rowid <= {after} AND session_id {which}"))?;
+                earlier.last().map(says)
+            }
+        };
+        if before.as_ref() == Some(&now) {
+            n += 1;
+        }
+        last.insert(sid, now);
+    }
+    Ok(n)
+}
+
 /// A 0.6 hub's receipt: it has everything from this machine up to `hub` (per table), and it dealt
 /// with every batch numbered up to `top`. A batch it dealt with that those marks don't cover was
 /// refused (something before it never arrived): everything waiting is sent again from the hub's
@@ -696,6 +730,31 @@ mod tests {
         conn.execute("INSERT INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
                      quotavore_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()]).unwrap();
         body
+    }
+
+    #[test]
+    fn readings_that_only_repeat_are_not_news() {
+        let conn = temp_db("repeats");
+        let read = |ts: i64, sid: &str, five: f64| {
+            conn.execute("INSERT INTO meter(ts_ms, machine, session_id, model, five_pct, week_pct) VALUES (?1, 'laptop', ?2, 'm', ?3, 20)",
+                         quotavore_core::rusqlite::params![ts, sid, five]).unwrap();
+        };
+        // sent already: one reading of session a
+        read(1, "a", 5.0);
+        let sent: i64 = conn.query_row("SELECT MAX(rowid) FROM meter", [], |r| r.get(0)).unwrap();
+        // since: a repeats twice, then moves; b is new, then repeats
+        read(2, "a", 5.0);
+        read(3, "a", 5.0);
+        read(4, "a", 6.0);
+        read(5, "b", 1.0);
+        read(6, "b", 1.0);
+        let from = vec![("meter", sent)];
+        let (body, _, total) = export(&conn, "laptop", &from, 100, None).unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(repeats(&conn, &body, &from).unwrap(), 3, "a twice at 5%, b once");
+        // nothing but repeats: no batch is due for them
+        let (body, _, total) = export(&conn, "laptop", &[("meter", sent)], 2, None).unwrap();
+        assert_eq!(total - repeats(&conn, &body, &[("meter", sent)]).unwrap(), 0);
     }
 
     /// The hub's side of one relayed batch, as `relay::collect` does it: the receipt's marks.

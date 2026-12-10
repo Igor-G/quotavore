@@ -425,6 +425,10 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
             tx.execute("UPDATE machines SET plugin_version = ?1, plugin_at = ?2 WHERE machine_id = ?3 AND COALESCE(plugin_at, 0) <= ?2",
                        params![v, at, mid])?;
         }
+        // the plugin installed there (from 0.10.14), which its next session runs
+        if let Some(i) = about.and_then(|a| a.get("plugin_installed")).and_then(Value::as_str).filter(|v| quotavore_core::update::parse(v).is_some()) {
+            tx.execute("UPDATE machines SET plugin_installed = ?1 WHERE machine_id = ?2", params![i, mid])?;
+        }
         // its disk use (from 0.9): only the sizes are kept, whatever else the block holds
         if let Some(s) = about.and_then(|a| a.get("storage")).and_then(quotavore_core::storage::plausible_summary) {
             tx.execute("UPDATE machines SET storage = ?1 WHERE machine_id = ?2", params![s.to_string(), mid])?;

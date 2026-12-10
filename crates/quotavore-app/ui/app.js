@@ -18,7 +18,7 @@ const ORIGINS = [
 ];
 
 // tab: now | limit | fixes, or a page under Settings: settings | machines | storage | advanced
-const state = { tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
+const state = { renaming: null, renameTo: "", tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
   relay: null, relayBusy: false, relayConfirm: null, lastJoin: null,
   pair: { name: "", host: "", custom: false, customHost: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null } };
@@ -187,6 +187,15 @@ const KINDS = {
   scheduled: ["Scheduled", "Started by a scheduled task"],
   background: ["Background", "A background session"],
 };
+// Which machine a session runs on, when more than one reports here: a pill in the machine's own
+// colour (this Mac's is plain), so a glance down the list tells them apart.
+const MACHINE_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 13.5h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+function machineTag(s, name, show = s.machines.length > 1) {
+  if (!name || !show) return "";
+  const me = s.machines.some((m) => m.this && m.name === name);
+  return `<span class="mtag ${me ? "me" : ""}" style="--h:${hue("machine:" + name)}" title="On ${esc(me ? "this Mac" : name)}">${MACHINE_ICON}${esc(me ? "This Mac" : name)}</span>`;
+}
+
 function kindBadge(i) {
   const [name, tip] = KINDS[i && i.kind] || KINDS.terminal;
   return `<span class="kind k-${esc(i && i.kind || "terminal")}" title="${esc(tip)}">${name}</span>`;
@@ -244,10 +253,11 @@ const initial = (name) => (String(name || "?").match(/[\p{L}\p{N}]/u) || ["?"])[
 function liveItem(l, s) {
   const i = l.info || {};
   const elsewhere = s.machines.length > 1 || !s.machines.some((m) => m.this && m.name === l.machine);
+  const mtag = machineTag(s, l.machine, elsewhere);
   const busy = l.status === "busy";
   const doing = busy && i.recent && i.recent.length ? i.recent[0] + (i.subagents ? ` · ${i.subagents} subagent${i.subagents > 1 ? "s" : ""}` : "")
     : busy ? "working" : ago(l.last_activity_s);
-  const meta = [doing, model(l.model), elsewhere ? l.machine : ""].filter(Boolean).join(" · ");
+  const meta = [doing, model(l.model)].filter(Boolean).join(" · ");
   const badge = i.kind && i.kind !== "terminal" ? kindBadge(i) : "";
   const right = l.burn_usd_h >= 0.01 ? `${money(l.burn_usd_h)}<small>/h</small>` : l.usd_5h > 0 ? (l.pts_5h != null ? pts(l.pts_5h) + "%" : money(l.usd_5h)) : "";
   const key = "live:" + l.session_id;
@@ -266,7 +276,7 @@ function liveItem(l, s) {
   const spent = l.usd_5h > 0 ? `<div class="facts">${l.pts_5h != null ? pts(l.pts_5h) + "% of the 5-hour limit · " : ""}${money(l.usd_5h)} this window</div>` : "";
   return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
     <div class="row"><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
-      <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${badge}${esc(meta)}</div>${tipLine}</div>
+      <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${mtag}${badge}${esc(meta)}</div>${tipLine}</div>
       <div class="right">${right}</div></div>
     ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent + forkBlock, l.label)}</div>`;
 }
@@ -376,7 +386,7 @@ function renderLimit(s) {
     const i = r.info || {};
     const where = [money(r.usd) + " at list price", r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
     return `<div class="use ${open}" data-sid="${esc(r.session_id)}">
-      <div class="head"><span class="title">${esc(r.label)}</span><span class="pts">${unit(r)}</span></div>
+      <div class="head"><span class="title">${esc(r.label)}</span>${machineTag(s, r.machine)}<span class="pts">${unit(r)}</span></div>
       <div class="stack" style="width:${Math.max(width, 2)}%">${segs}</div>
       ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<div class="facts">${esc(where)}</div>${parts.length > 1 ? `<table>${detail}</table>` : ""}`, r.label)}</div>`;
   }).join("");
@@ -922,7 +932,10 @@ function renderMachines(s) {
   h += `<h3>On this network</h3><div class="list"><div class="toggle"><div class="txt">Accept other machines<small>${!isHub ? "Off: only this Mac is tracked" : d && d.hub_bind === "127.0.0.1" ? `Port ${s.hub_port}, this Mac only until a machine pairs (a join code opens it)` : `Listening on port ${s.hub_port}`}</small></div>
     <button class="switch" role="switch" aria-checked="${isHub}" data-hub aria-label="Accept other machines"></button></div></div>`;
   h += `<h3>Machines</h3><div class="list">` + s.machines.map((m) => `<div class="item"><span class="dot ${m.this || (s.now - (m.last_seen || 0)) < 900 ? "busy" : ""}"></span>
-      <span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}</span><span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : ""}</span>
+      ${state.renaming === m.name && !m.this
+        ? `<span class="title rename"><input id="rename-input" value="${esc(state.renameTo)}" maxlength="40" spellcheck="false" autocomplete="off" aria-label="New name for ${esc(m.name)}">
+           <button class="btn primary" data-renamesave>Save</button><button class="btn" data-renamecancel>Cancel</button></span>`
+        : `<span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}${m.this ? "" : ` <button class="link" data-rename="${esc(m.name)}">Rename</button>`}</span>`}<span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : ""}</span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
       <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
       ${m.storage ? `<span class="meta">${esc(storageOf(m))}</span>` : ""}
@@ -1205,6 +1218,26 @@ async function onClick(e) {
       await load(true);
     });
   }
+  if (d.rename) {
+    state.renaming = d.rename; state.renameTo = d.rename; render();
+    const el = $("#rename-input");
+    if (el) { el.focus(); el.select(); }
+    return;
+  }
+  if ("renamecancel" in d) { state.renaming = null; render(); return; }
+  if ("renamesave" in d) {
+    const from = state.renaming, to = (state.renameTo || "").trim();
+    if (!from) return;
+    if (!to || to === from) { state.renaming = null; render(); return; }
+    try {
+      const name = await invoke("rename_machine", { name: from, newName: to });
+      state.renaming = null;
+      toast(`'${from}' is called '${name}' now, its usage so far included.`);
+    } catch (e) { toast(String(e)); return; }
+    document.activeElement && document.activeElement.blur();
+    await load(true);
+    return;
+  }
   if ("joincode" in d) {
     const P = state.pair;
     if (!/^\s*(\d{1,4}[\s-]+)?([0-9a-z][\s-]*){8}$/i.test(P.joinCode)) { toast("A code has 8 letters and digits, like K7QM-4TZP, sometimes with a number in front"); return; }
@@ -1309,6 +1342,7 @@ document.addEventListener("input", (e) => {
   if (id === "pair-name") P.name = e.target.value;
   if (id === "pair-custom") P.customHost = e.target.value;
   if (id === "join-code") P.joinCode = e.target.value;
+  if (id === "rename-input") state.renameTo = e.target.value;
 });
 document.addEventListener("change", (e) => {
   const d = e.target.dataset;
@@ -1335,6 +1369,12 @@ $("#settings").addEventListener("click", () => {
   state.direct = false; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs(); loadRelay();
 });
 document.addEventListener("keydown", (e) => {
+  if (e.target.id === "rename-input" && (e.key === "Enter" || e.key === "Escape")) {
+    e.preventDefault();
+    const b = $(e.key === "Enter" ? "[data-renamesave]" : "[data-renamecancel]");
+    if (b) b.click();
+    return;
+  }
   if (e.key === "Escape") invoke("hide");
   else if ((e.key === "Enter" || e.key === " ") && e.target.matches("div[role=button]")) { e.preventDefault(); e.target.click(); }
 });

@@ -178,7 +178,7 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   but not yet run on real machines (needs CI runners).
 - Single instance per machine via an OS file lock; a second agent exits 0 so launchd/systemd don't respawn it.
 - `quotavore hub enable [--port 47800] [--bind ADDR]`, `quotavore hub pair [--name] [--host] [--ttl]`,
-  `quotavore hub machines`, `quotavore join '<line>'`.
+  `quotavore hub machines`, `quotavore hub rename <name> <new-name>`, `quotavore join '<line>'`.
 - **Wire protocol `quotavore-v1`: no TLS.** TLS needs certificates bound to an address, and a laptop's IP
   changes with every network, so pinned certs would keep breaking. Instead (magic-wormhole model):
   one-time 128-bit secret in the pasted join line → derived pairing key → sealed hello → hub returns a
@@ -977,6 +977,15 @@ relay from the transport list above.
   only collects through the relay now says so (it used to say "standalone"), with the connection
   and the day's use; on a machine paired through the relay it shows the last send, and a main
   machine out of reach directly is no longer a warning there.
+- **Which machine a session runs on is a coloured tag, and a machine can be renamed (0.10.11).**
+  With more than one machine, each session on the Now tab and in the window's list carries a tag
+  with the machine's name in a colour of its own (this Mac's is plain and says "This Mac"); it used
+  to be the last words of the grey line under the title. A machine is named once, when it pairs,
+  and a server's own hostname is often a string of digits, so the hub can rename it
+  (`quotavore hub rename`, or Rename on the Machines page). Rows carry the machine's name, not its
+  id, so the rename rewrites every table with a `machine` column in one transaction; batches are
+  taken under the name the hub keeps for the machine's id, so what arrives later follows. A name
+  is at most 40 characters, without control characters, and can't be this machine's or another's.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every

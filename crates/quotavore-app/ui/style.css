@@ -252,6 +252,18 @@ details.more[open] > summary::after { content: " ⌄"; }
 html.vibrant .av .dot { box-shadow: none; }
 .kind { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; line-height: 16px; font-weight: 600;
   vertical-align: 1px; background: var(--fill); color: var(--text-2); }
+/* the machine a session runs on: its own colour; this Mac's plain */
+.mtag { display: inline-flex; align-items: center; gap: 4px; max-width: 150px; margin-right: 6px; padding: 0 7px 0 5px;
+  border-radius: 999px; font-size: 10.5px; line-height: 16px; font-weight: 650; vertical-align: 1px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; background: hsl(var(--h) 70% 55% / 0.18); color: hsl(var(--h) 65% var(--av-l)); }
+.mtag svg { width: 11px; height: 11px; flex: none; }
+.mtag.me { background: var(--fill); color: var(--text-2); }
+.use .head .mtag { margin: 0 6px 0 4px; flex: none; align-self: center; }
+.item .title.rename { display: flex; gap: 6px; align-items: center; overflow: visible; }
+.item .title.rename input { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--text); background: var(--fill); border: 0;
+  border-radius: 10px; padding: 5px 10px; outline: none; user-select: text; }
+.item .title.rename input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+.item .title .link { font-weight: 500; font-size: 12px; margin-left: 4px; }
 /* sessions you type into stay quiet; the ones running on their own stand out */
 .kind.k-headless, .kind.k-scheduled, .kind.k-background { background: var(--kind-bg); color: var(--kind-ink); }
 

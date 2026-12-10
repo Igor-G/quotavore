@@ -441,6 +441,15 @@ async fn open_invite_guide() -> Result<(), String> {
     Ok(())
 }
 
+/// Rename a paired machine here, its usage so far included. Returns the new name.
+#[tauri::command]
+async fn rename_machine(name: String, new_name: String) -> Result<String, String> {
+    blocking(move || {
+        let mut conn = db::open(&paths::db_path())?;
+        connect::rename_machine(&mut conn, &name, &new_name)
+    }).await
+}
+
 /// This Mac stops sending to its main machine and won't join by itself again.
 #[tauri::command]
 async fn leave_hub() -> Result<Value, String> {
@@ -652,7 +661,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
+        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, rename_machine, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon

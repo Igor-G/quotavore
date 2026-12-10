@@ -337,7 +337,8 @@ the upload is the one step Quotavore can't do.
   never read. Keep the skill to yourself all the same: anyone with it could add a machine (at most
   5 a day, and you get a notification).
 - `quotavore hub invite` shows who joined lately; `--new` replaces the invite, `--off` ends it.
-  `quotavore hub forget <name>` removes a machine; `quotavore leave` on a machine stops it sending.
+  `quotavore hub forget <name>` removes a machine, `quotavore hub rename <name> <new-name>` renames
+  one (also on the app's Machines page); `quotavore leave` on a machine stops it sending.
 - Not signed in to claude.ai there? `quotavore hub invite --text` prints the invite, and
   `quotavore join '<invite>'` uses it.
 

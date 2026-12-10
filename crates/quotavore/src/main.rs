@@ -335,6 +335,13 @@ enum HubAction {
     Machines,
     /// Remove a paired machine: it can't send here any more (what it sent stays).
     Forget { name: String },
+    /// Rename a paired machine here: its sessions and usage, past and to come, show under the new name.
+    Rename {
+        /// Its name now (see `quotavore hub machines`).
+        name: String,
+        /// The name to show from now on.
+        new_name: String,
+    },
     /// Let machines on your Claude account join by themselves: the invite, as a skill to add on
     /// claude.ai once (`relay enable` makes it). No options: show it (and who used it lately).
     Invite {
@@ -1079,6 +1086,7 @@ fn main() {
             HubAction::Pair { name, host, ttl } => hub::pair(name, host, ttl),
             HubAction::Machines => hub::machines(),
             HubAction::Forget { name } => invite::forget(&name),
+            HubAction::Rename { name, new_name } => hub::rename(&name, &new_name),
             HubAction::Invite { new, off, out, text } =>
                 invite::command(invite::InviteOpts { new, off, out, text }),
         },

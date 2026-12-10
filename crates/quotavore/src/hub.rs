@@ -674,6 +674,15 @@ fn print_code(code: &str, ttl_min: i64) {
 }
 
 
+/// `quotavore hub rename OLD NEW`.
+pub fn rename(name: &str, new_name: &str) -> Result<()> {
+    let mut conn = db::open(&paths::db_path())?;
+    let new = quotavore_core::connect::rename_machine(&mut conn, name, new_name)?;
+    println!("'{}' is called '{}' now, its usage so far included.",
+             quotavore_core::transcript::printable_line(name), quotavore_core::transcript::printable_line(&new));
+    Ok(())
+}
+
 pub fn machines() -> Result<()> {
     let conn = db::open(&paths::db_path())?;
     let mut q = conn.prepare("SELECT name, os, version, last_seen, last_ip FROM machines ORDER BY last_seen DESC")?;

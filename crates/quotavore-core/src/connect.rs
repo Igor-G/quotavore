@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::enroll::{self, HubInvite, Invite};
 use crate::relay::{self, Owner};
 use crate::{config, db, paths, service};
+use rusqlite::OptionalExtension;
 
 /// What the agent's relay thread last saw (the main machine).
 pub fn hub_status_path() -> PathBuf {
@@ -202,6 +203,43 @@ pub fn allow_auto_join() -> Result<()> {
     Ok(())
 }
 
+/// A name for a machine: printable, at most 40 characters, not this machine's or another's.
+pub fn check_machine_name(conn: &rusqlite::Connection, name: &str, except_id: Option<&str>) -> Result<String> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "give the machine a name");
+    anyhow::ensure!(name.chars().count() <= 40, "a machine name is at most 40 characters");
+    anyhow::ensure!(!name.chars().any(char::is_control), "a machine name is one line of text");
+    anyhow::ensure!(name != config::machine_name(), "that's this machine's name");
+    let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM machines WHERE name = ?1 AND machine_id IS NOT ?2)",
+                                     rusqlite::params![name, except_id], |r| r.get(0))?;
+    anyhow::ensure!(!taken, "another machine is already called '{name}'");
+    Ok(name.to_owned())
+}
+
+/// Rename a paired machine here: its usage so far, its sessions, and what it sends from now on
+/// show under the new name. The machine itself isn't told (it doesn't need its name). Returns
+/// the new name.
+pub fn rename_machine(conn: &mut rusqlite::Connection, old: &str, new: &str) -> Result<String> {
+    let mid: String = conn.query_row("SELECT machine_id FROM machines WHERE name = ?1", [old], |r| r.get(0))
+        .optional()?
+        .with_context(|| format!("no paired machine called '{old}' (see quotavore hub machines)"))?;
+    let new = check_machine_name(conn, new, Some(&mid))?;
+    if new == old {
+        return Ok(new);
+    }
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE machines SET name = ?1 WHERE machine_id = ?2", rusqlite::params![new, mid])?;
+    // every table that keeps the machine's name with its rows
+    let tables: Vec<String> = tx.prepare(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND p.name = 'machine'")?
+        .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for t in tables {
+        tx.execute(&format!("UPDATE \"{}\" SET machine = ?1 WHERE machine = ?2", t.replace('"', "\"\"")), [&new, old])?;
+    }
+    tx.commit()?;
+    Ok(new)
+}
+
 /// Everything the Machines page and `quotavore relay` show about connecting.
 pub fn status() -> Value {
     let cfg = config::load();
@@ -254,4 +292,36 @@ pub fn status() -> Value {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A renamed machine's past usage, sessions and readings move with it; other machines'
+    /// don't; a name that's taken, empty or too long is refused.
+    #[test]
+    fn renaming_a_machine_moves_everything_it_sent() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(db::SCHEMA).unwrap();
+        db::migrate(&c).unwrap();
+        c.execute("INSERT INTO machines(machine_id, name, key_hex) VALUES ('m1', 'host-48213', 'k'), ('m2', 'laptop', 'k')", []).unwrap();
+        c.execute("INSERT INTO requests(req_id, msg_id, machine, session_id) VALUES ('r1', 'a', 'host-48213', 's1'), ('r2', 'b', 'laptop', 's2')", []).unwrap();
+        c.execute("INSERT INTO live(machine, pid, session_id, status) VALUES ('host-48213', 7, 's1', 'busy')", []).unwrap();
+        assert_eq!(rename_machine(&mut c, "host-48213", "  server  ").unwrap(), "server");
+        let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM machines WHERE name = 'server' AND machine_id = 'm1'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM requests WHERE machine = 'server'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM live WHERE machine = 'server'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM requests WHERE machine = 'laptop'"), 1, "the other machine's rows stay");
+        assert_eq!(count("SELECT COUNT(*) FROM requests WHERE machine = 'host-48213'"), 0);
+        // refused
+        assert!(rename_machine(&mut c, "server", "laptop").unwrap_err().to_string().contains("already called"));
+        assert!(rename_machine(&mut c, "server", "  ").is_err());
+        assert!(rename_machine(&mut c, "server", &"x".repeat(41)).is_err());
+        assert!(rename_machine(&mut c, "server", "two\nlines").is_err());
+        assert!(rename_machine(&mut c, "nobody", "x").unwrap_err().to_string().contains("no paired machine"));
+        // the same name again changes nothing
+        assert_eq!(rename_machine(&mut c, "server", "server").unwrap(), "server");
+    }
 }

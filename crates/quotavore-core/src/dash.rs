@@ -765,6 +765,15 @@ pub struct Rec {
     pub preview: Vec<String>,
     /// on a hub: the machines it has to be applied on, when that isn't this one
     pub elsewhere: Option<Vec<String>>,
+    /// the machines whose own sessions show it, most first, with their weekly spend on it
+    /// (empty when no request names a machine)
+    pub by_machine: Vec<MachineShare>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct MachineShare {
+    pub machine: String,
+    pub usd_week: f64,
 }
 
 #[derive(Serialize, Debug)]
@@ -814,6 +823,10 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
             // a fix that belongs to another machine isn't previewed here: its paths are that
             // machine's, and nothing on this one should be read for it
             let elsewhere = actions::elsewhere(&f, run.scope.as_ref(), &me);
+            let mut by_machine: Vec<MachineShare> = run.by_machine.as_ref().and_then(|b| b.get(&f.id)).into_iter().flatten()
+                .map(|(m, u)| MachineShare { machine: m.clone(), usd_week: *u })
+                .collect();
+            by_machine.sort_by(|a, b| b.usd_week.total_cmp(&a.usd_week));
             let mut preview = Vec::new();
             for c in f.changes.iter().filter(|_| elsewhere.is_none()) {
                 let _ = actions::apply_change(c, true, &mut preview);
@@ -825,6 +838,7 @@ pub fn recs(conn: &Connection, days: i64) -> Result<Recs> {
                 saving_pts: f.saving_usd_week.zip(run.usd_per_pt).map(|(s, p)| s / p),
                 preview,
                 elsewhere,
+                by_machine,
                 finding: f,
             }
         })

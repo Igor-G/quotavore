@@ -46,6 +46,8 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
     if together > 0.0 {
         println!("together: up to ≈{}/wk{}, alternatives counted once", money(together), pts(together, r.usd_per_pt));
     }
+    // more than one machine in the window: each finding says which it comes from
+    let many = r.scope.as_ref().is_some_and(|s| s.values().flatten().collect::<std::collections::HashSet<_>>().len() > 1);
     for (i, f) in r.findings.iter().enumerate() {
         let tier = match f.tier { Tier::Auto => "auto", Tier::Review => "review", Tier::Advice => "advice" };
         let basis = match f.basis { Basis::Measured => "measured", Basis::Modelled => "estimated" };
@@ -54,6 +56,13 @@ pub fn advise(days: i64, json: bool) -> Result<()> {
         println!("\n{:>2}. [{tier}] {}{saves}", i + 1, printable_line(&f.title));
         for e in &f.evidence {
             println!("      · {}", printable_line(e));
+        }
+        // with more than one machine: where it comes from, most first
+        let mut on: Vec<(String, f64)> = r.by_machine.as_ref().and_then(|b| b.get(&f.id)).cloned().unwrap_or_default();
+        if many && !on.is_empty() {
+            on.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let list: Vec<String> = on.iter().map(|(m, u)| format!("{} ≈{}/wk", printable_line(m), money(*u))).collect();
+            println!("      on: {}", list.join(", "));
         }
         println!("      fix: {}", printable(&f.fix));
         if !f.changes.is_empty() {

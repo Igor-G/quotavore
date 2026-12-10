@@ -1005,6 +1005,13 @@ relay from the transport list above.
   once; Windows machines get no button. Asking isn't a new kind of trust: the main machine could
   already turn `update.auto` on for every machine, and what's installed is the same
   release from GitHub, checked against its checksums, never anything the main machine supplies.
+- **Which machine a recommendation comes from.** With more than one machine in the window, each
+  recommendation lists the machines whose own sessions show it, most first, with their weekly spend
+  on it ("mostly on …" in its row; `on:` in `quotavore advise`). The amounts come from the per-machine
+  reruns that already decide where a fix belongs (`actions::scope_amounts`): each is the finding's
+  `impact_usd_week` on that machine's rows alone, so a machine below the finding's threshold isn't
+  listed and the parts need not add up to the whole. A fix applied here changes this machine's files
+  only, so when it also shows on others the row says to apply it there too.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every

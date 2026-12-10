@@ -467,6 +467,17 @@ function recRow(r) {
        r.saving_pts != null ? `up to ${pts(r.saving_pts)}% of your weekly limit` : ""].filter(Boolean).join(", ") + "."
     : !habit ? "No saving estimated: how much it gives back depends on how you work, so it's measured after you apply it."
     : "No saving estimated: it depends on how you work.";
+  // which machine it comes from, when more than one reports here: the largest first
+  const snap = state.snap;
+  const many = !!(snap && snap.machines.length > 1 && r.by_machine && r.by_machine.length);
+  const top = many ? r.by_machine[0] : null;
+  const label = (m) => snap.machines.some((x) => x.this && x.name === m) ? "this Mac" : m;
+  const where = !many ? "" : r.by_machine.length === 1 ? `only on ${label(top.machine)}` : `mostly on ${label(top.machine)}`;
+  const whereList = many ? `<div class="label">Where it comes from</div><ul class="where">${r.by_machine.map((b) =>
+    `<li>${machineTag(snap, b.machine, true)}<span>${money(b.usd_week)}/wk</span></li>`).join("")}</ul>` : "";
+  // a fix applied here changes this Mac only: say which other machines it shows on too
+  const others = many ? r.by_machine.filter((b) => label(b.machine) !== "this Mac").map((b) => b.machine) : [];
+  const alsoThere = others.length ? `<p class="note">Applying changes this Mac only. It also shows on ${others.map(esc).join(", ")}: apply it there too.</p>` : "";
   const hide = `<button class="link quiet" data-hide="${esc(r.id)}" title="Don't show this again (Settings › Advanced brings it back)">Hide</button>`;
   let acts;
   if (r.applied) {
@@ -478,7 +489,7 @@ function recRow(r) {
     acts = state.confirm === r.id
       ? `<div class="preview">${r.preview.map((p) => `<p>${esc(home(p.replace(/^would (set|create|edit) /, "$1 ")))}</p>`).join("")}<p class="note">A backup is made first. Undo restores it exactly.</p></div>
         <div class="acts"><button class="btn primary" data-apply="${esc(r.id)}">Apply</button><button class="btn" data-cancel>Cancel</button></div>`
-      : `<div class="acts"><button class="btn primary" data-confirm="${esc(r.id)}">Apply…</button>${hide}</div>`;
+      : `<div class="acts"><button class="btn primary" data-confirm="${esc(r.id)}">Apply…</button>${hide}</div>${alsoThere}`;
   } else if (r.metric && r.metric.kind !== "none") {
     acts = `<div class="acts"><button class="btn" data-track="${esc(r.id)}" title="Measure it day by day while you change how you work">Track it</button>${hide}</div>`;
   } else {
@@ -486,8 +497,8 @@ function recRow(r) {
   }
   return `<div class="use rec ${state.open.has(key) ? "open" : ""}${state.focus === r.id ? " focus" : ""}" data-sid="${esc(key)}" id="fix-${esc(r.id)}">
     <div class="head"><span class="title">${esc(plainTitle(r.title))}</span><span class="pts">${big}</span></div>
-    <div class="meta">${meta}</div>
-    <div class="detail"><p class="note">${esc(basis)}</p>${acts}
+    <div class="meta">${meta}${where ? ` · ${esc(where)}` : ""}</div>
+    <div class="detail"><p class="note">${esc(basis)}</p>${acts}${whereList}
       <div class="label">What to do</div><p class="fix">${esc(home(r.fix))}</p>
       <div class="label">What it's based on</div><ul>${r.evidence.map((e) => `<li>${esc(home(e))}</li>`).join("")}</ul></div></div>`;
 }

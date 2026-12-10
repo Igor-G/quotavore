@@ -87,28 +87,43 @@ fn only_machine(conn: &Connection, machine: Option<&str>) -> Result<()> {
 /// one machine in the window, everything comes from it: on a hub that may be another machine
 /// (the hub itself idle), whose project paths must not decide where this one writes. None only
 /// when no request in the window names a machine.
+#[cfg(test)]
 fn scope(conn: &Connection, ctx: &advise::Context, w: &advise::Window, findings: &[Finding]) -> Result<Option<HashMap<String, Vec<String>>>> {
+    Ok(scope_amounts(conn, ctx, w, findings)?.map(names_only))
+}
+
+/// [`scope`] with what each machine's own sessions spend on it, per week (the finding's
+/// `impact_usd_week` on that machine's rows alone). A machine whose share is under the
+/// finding's threshold isn't listed.
+fn scope_amounts(conn: &Connection, ctx: &advise::Context, w: &advise::Window, findings: &[Finding]) -> Result<Option<ByMachine>> {
     let machines: Vec<String> = conn
         .prepare("SELECT DISTINCT machine FROM requests WHERE ts >= ?1 AND ts < ?2 AND machine IS NOT NULL ORDER BY 1")?
         .query_map([w.from, w.to], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     match machines.as_slice() {
         [] => return Ok(None),
-        [one] => return Ok(Some(findings.iter().map(|f| (f.id.clone(), vec![one.clone()])).collect())),
+        [one] => return Ok(Some(findings.iter().map(|f| (f.id.clone(), vec![(one.clone(), f.impact_usd_week)])).collect())),
         _ => {}
     }
-    let mut on: HashMap<String, Vec<String>> = findings.iter().map(|f| (f.id.clone(), Vec::new())).collect();
+    let mut on: ByMachine = findings.iter().map(|f| (f.id.clone(), Vec::new())).collect();
     for m in &machines {
         only_machine(conn, Some(m))?;
         let r = advise::run(conn, ctx, w);
         only_machine(conn, None)?;
         for f in r? {
             if let Some(v) = on.get_mut(&f.id) {
-                v.push(m.clone());
+                v.push((m.clone(), f.impact_usd_week));
             }
         }
     }
     Ok(Some(on))
+}
+
+/// Per recommendation: the machines whose own sessions show it, with their weekly spend on it.
+pub type ByMachine = HashMap<String, Vec<(String, f64)>>;
+
+fn names_only(by: ByMachine) -> HashMap<String, Vec<String>> {
+    by.into_iter().map(|(id, v)| (id, v.into_iter().map(|(m, _)| m).collect())).collect()
 }
 
 /// Where a recommendation has to be applied, if not on this machine: the machines whose
@@ -379,6 +394,8 @@ pub struct Run {
     pub days: i64,
     /// On a hub: the machines whose own sessions show each recommendation (see [`elsewhere`]).
     pub scope: Option<HashMap<String, Vec<String>>>,
+    /// The same with each machine's weekly spend on it, for "which machine is it worst on".
+    pub by_machine: Option<ByMachine>,
 }
 
 pub fn compute_with(conn: &Connection, days: i64) -> Result<Run> {
@@ -388,12 +405,13 @@ pub fn compute_with(conn: &Connection, days: i64) -> Result<Run> {
     let w = advise::Window { from: &from, to: &to, days: days as f64 };
     let ctx = advise::Context::load();
     let findings = advise::run(conn, &ctx, &w)?;
-    let scope = scope(conn, &ctx, &w, &findings)?;
+    let by_machine = scope_amounts(conn, &ctx, &w, &findings)?;
+    let scope = by_machine.clone().map(names_only);
     let total: f64 = conn.query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [&from], |r| r.get(0))?;
     // the advice cache lets `apply 3` mean exactly what the user just saw
     let _ = std::fs::write(advice_path(), serde_json::to_vec_pretty(&findings)?);
     let _ = std::fs::write(scope_path(), serde_json::to_vec(&scope)?);
-    Ok(Run { findings, total, usd_per_pt: calib::week_usd_per_pct(conn, now.timestamp()), days, scope })
+    Ok(Run { findings, total, usd_per_pt: calib::week_usd_per_pct(conn, now.timestamp()), days, scope, by_machine })
 }
 
 pub fn compute(days: i64) -> Result<Run> {
@@ -721,6 +739,10 @@ mod tests {
         let f = findings.iter().find(|f| f.id == "mcp:docs@/srv/proj").expect("the project finding");
         let sc = scope(&conn, &ctx, &w, &findings).unwrap();
         assert_eq!(sc.as_ref().unwrap()[&f.id], ["b"]);
+        // with what b spends on it: all of it, as only b's sessions show it
+        let am = scope_amounts(&conn, &ctx, &w, &findings).unwrap().unwrap();
+        assert_eq!(am[&f.id].len(), 1);
+        assert!((am[&f.id][0].1 - f.impact_usd_week).abs() < 1e-9, "{:?} vs {}", am[&f.id], f.impact_usd_week);
         assert_eq!(elsewhere(f, sc.as_ref(), "a"), Some(vec!["b".to_owned()]));
         assert_eq!(elsewhere(f, sc.as_ref(), "b"), None);
         assert_eq!(elsewhere(f, None, "a"), None, "no machine named: apply here");

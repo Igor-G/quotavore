@@ -264,6 +264,10 @@ html.vibrant .av .dot { box-shadow: none; }
   border-radius: 10px; padding: 5px 10px; outline: none; user-select: text; }
 .item .title.rename input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
 .item .title .link { font-weight: 500; font-size: 12px; margin-left: 4px; }
+/* a recommendation's machines, largest first */
+.rec ul.where { list-style: none; padding: 0; margin: 2px 0 8px; display: grid; gap: 4px; }
+.rec ul.where li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+.rec ul.where li::before { content: none; }
 /* sessions you type into stay quiet; the ones running on their own stand out */
 .kind.k-headless, .kind.k-scheduled, .kind.k-background { background: var(--kind-bg); color: var(--kind-ink); }
 

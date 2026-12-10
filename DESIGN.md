@@ -1042,7 +1042,11 @@ relay from the transport list above.
   - *The box's counters travel with the sockets.* A message doesn't write the counters row; the
     day's counters go into the sockets' attachments (kept through hibernation, gone with the
     socket), the box takes the furthest along when it wakes, and stores them every 200 messages and
-    when a socket closes.
+    when a socket closes. The box's age goes with them, so a message the box wakes for reads no
+    rows either: loading its meta and machines read about 20 rows a round, which made rows read
+    the limit (about 740 machines). Measured, a machine in use 8 hours a day costs about 34 calls
+    and 22 rows written, so the relay's requests cover about 2,300 machines (some 1,700 users),
+    against about 200 users the stored way.
   - Older apps and relays, and a machine that can't open its socket, use the stored way: a hub from
     before 0.10.15 gets `old` (machines store for it), and a machine's `GET live` on an older relay
     is a 404, tried again every 6 hours.

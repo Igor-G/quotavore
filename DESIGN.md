@@ -1019,6 +1019,33 @@ relay from the transport list above.
   300 every half hour, none refused, and older users are never refused in a wave of new ones. The
   relay also says the box's own share (`o`): the app and `quotavore doctor` show that as the box's
   use, and say when the relay is busy.
+- **Live: batches pass through the relay without being stored (0.10.15).** Every stored round
+  writes rows (the batch, its deletion, the receipt, the box's counters), and rows written are the
+  free plan's scarcest allowance; Cloudflare's other storage doesn't help (KV allows 1,000 writes a
+  day, the Cache API is per data center). WebSocket messages are different: outgoing ones are free,
+  incoming ones count a twentieth of a request, and a hibernating socket costs nothing while idle.
+  So each machine keeps a socket of its own to the box (`ship::Live`, the relay's `GET live`), and
+  the hub opens its socket with `?live=1`. While the hub's socket is there, a batch goes over the
+  machine's socket, the box passes it to the hub, and the hub's receipt comes back the same way:
+  about a tenth of a call per round and no rows, so machines send every 2 minutes and a new session
+  within 15 seconds (`relay::pace_live`). The box tells the hub which machines have a socket open,
+  which keeps them marked seen without the hourly batch. The machine still keeps each batch
+  (`relay_out`) until its receipt comes; one with no receipt within 90 seconds starts again from
+  where the hub has everything, and the hub takes rows it already has without counting them twice.
+  - *While the main machine is away, machines keep their batches*: nothing is
+    stored for a hub that isn't there to collect it. The box takes a hub socket that hasn't pinged
+    in 150 seconds for gone (asleep), and says so to a machine that sends. A machine with something
+    new tries again every 5 minutes, since a hub that wakes on the same connection isn't announced
+    again (a hub that notices it slept, by a jump in the clock, reconnects, which is). After 3 hours
+    away a machine stores one batch at most every 3 hours, so its data still arrives if the two are
+    never on together.
+  - *The box's counters travel with the sockets.* A message doesn't write the counters row; the
+    day's counters go into the sockets' attachments (kept through hibernation, gone with the
+    socket), the box takes the furthest along when it wakes, and stores them every 200 messages and
+    when a socket closes.
+  - Older apps and relays, and a machine that can't open its socket, use the stored way: a hub from
+    before 0.10.15 gets `old` (machines store for it), and a machine's `GET live` on an older relay
+    is a 404, tried again every 6 hours.
 - **Fewer relay calls (0.10.14).** Measured against the relay's own code, a round (a machine's
   batch, collected and confirmed) cost a box about 3.4 calls and 6.4 rows written, and an idle
   machine with a Claude Code session open kept paying it: its status line writes a reading a minute,

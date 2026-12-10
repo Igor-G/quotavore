@@ -497,6 +497,13 @@ impl Owner {
         let url = self.at("/ws").replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
         (url, format!("Bearer {}", self.read_key))
     }
+
+    /// The WebSocket that also brings machines' batches as they're sent (`live`), with a relay
+    /// that passes them on; an older relay takes it as `ws`.
+    pub fn ws_live(&self) -> (String, String) {
+        let (url, auth) = self.ws();
+        (format!("{url}?live=1"), auth)
+    }
 }
 
 /// How soon what's new goes through the box, by how much of its day is used (`u`, percent; `None`:
@@ -515,6 +522,20 @@ pub fn pace(used: Option<i64>) -> (std::time::Duration, std::time::Duration) {
         Some(u) if u < 70 => (300, 1800),
         Some(u) if u < 85 => (1800, 3600),
         Some(_) => (4 * 3600, 4 * 3600),
+    };
+    (std::time::Duration::from_secs(new), std::time::Duration::from_secs(other))
+}
+
+/// [`pace`] for a machine whose batches go over its WebSocket while the main machine is there
+/// (`ship::Live`): a round costs the box two messages, a tenth of a call, and no rows, so the
+/// rest goes every 2 minutes and a new session within 15 seconds while the day has room.
+pub fn pace_live(used: Option<i64>) -> (std::time::Duration, std::time::Duration) {
+    let (new, other) = match used {
+        None => (15, 120),
+        Some(u) if u < 50 => (15, 120),
+        Some(u) if u < 70 => (60, 600),
+        Some(u) if u < 85 => (300, 1800),
+        Some(_) => (1800, 3600),
     };
     (std::time::Duration::from_secs(new), std::time::Duration::from_secs(other))
 }
@@ -581,6 +602,12 @@ impl Sender {
 
     fn req(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Resp> {
         call(method, &format!("{}/v1/box/{}{path}", self.url, self.box_id), Some(&self.send_key), &[("X-Machine", self.machine_id.as_str())], body)
+    }
+
+    /// This machine's WebSocket (`GET live`): its address and headers.
+    pub fn live(&self) -> (String, Vec<(&'static str, String)>) {
+        let url = format!("{}/v1/box/{}/live", self.url, self.box_id).replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+        (url, vec![("Authorization", format!("Bearer {}", self.send_key)), ("X-Machine", self.machine_id.clone())])
     }
 
     pub fn send(&self, sealed: &[u8]) -> Result<Sent> {

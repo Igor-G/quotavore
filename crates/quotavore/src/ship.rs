@@ -52,6 +52,15 @@ fn pace(used: Option<i64>) -> (Duration, Duration) {
     }
 }
 
+/// [`pace`] while batches go over this machine's socket (`relay::pace_live`).
+/// `QUOTAVORE_RELAY_LIVE_S` fixes both, for tests.
+fn pace_live(used: Option<i64>) -> (Duration, Duration) {
+    match std::env::var("QUOTAVORE_RELAY_LIVE_S").ok().and_then(|v| v.parse().ok()) {
+        Some(s) => (Duration::from_secs(s), Duration::from_secs(s)),
+        None => relay::pace_live(used),
+    }
+}
+
 /// The Claude Code sessions running on this machine as its `live` rows have them: id -> status.
 fn live_now(conn: &Connection, machine: &str) -> Result<BTreeMap<String, (String, bool)>> {
     let mut q = conn.prepare(
@@ -75,8 +84,17 @@ enum Due {
 /// `rows`: rows waiting; `live`/`sent`: the sessions now and as the main machine last got them
 /// (`None`: not known since this agent started); `settings`: changed settings waiting; `backlog`:
 /// the last batch left more behind it; `since`: how long ago the last batch went.
+#[cfg(test)]
 fn due(rows: usize, live: &BTreeMap<String, (String, bool)>, sent: Option<&BTreeMap<String, (String, bool)>>,
        settings: bool, backlog: bool, since: Option<Duration>, used: Option<i64>) -> Due {
+    due_by(pace, rows, live, sent, settings, backlog, since, used)
+}
+
+/// [`due`], paced by `pace` ([`pace_live`] while batches go over the machine's socket).
+#[allow(clippy::too_many_arguments)]
+fn due_by(pace: fn(Option<i64>) -> (Duration, Duration), rows: usize, live: &BTreeMap<String, (String, bool)>,
+          sent: Option<&BTreeMap<String, (String, bool)>>, settings: bool, backlog: bool, since: Option<Duration>,
+          used: Option<i64>) -> Due {
     let changed = sent != Some(live);
     if rows == 0 && !changed && !settings {
         return Due::Nothing;
@@ -133,6 +151,102 @@ impl Hub {
     }
 }
 
+/// How a relay round sends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum How {
+    /// stored in the box, for the main machine to collect
+    Stored,
+    /// stored, while the main machine has been away a while: only what's new, and no sooner than
+    /// [`HOLD`] after the last
+    Held,
+    /// over this machine's socket, passed straight to the main machine
+    Live,
+}
+
+/// What the box says of the main machine, on this machine's socket.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HubIs {
+    /// its socket takes batches: send over ours
+    Live,
+    /// an older app, which collects stored batches: store them
+    Old,
+    /// asleep or offline: keep them here
+    Away,
+}
+
+/// While the main machine is away, batches wait here; after this long, one is stored in the box
+/// (all that's new, and at most one per this long), so what this machine did still reaches the
+/// main machine if the two are never on at the same time.
+const HOLD: Duration = Duration::from_secs(3 * 3600);
+/// A batch sent over the socket with no receipt this long after was lost (the main machine went
+/// to sleep with it, or the connection dropped): it goes again.
+const RECEIPT_WAIT: Duration = Duration::from_secs(90);
+/// While the main machine is away, a machine with something new tries its socket again this often:
+/// a main machine that woke from sleep on the same connection isn't announced again. The box passes
+/// the batch on, or says it's still away.
+const PROBE: Duration = Duration::from_secs(300);
+/// A relay without machine sockets (older than 0.10.15): asked again after this long.
+const LIVE_RETRY: Duration = Duration::from_secs(6 * 3600);
+/// Receipts are at most 16 KiB, in base64.
+const LIVE_MAX: usize = 64 * 1024;
+const LIVE_PING: Duration = Duration::from_secs(50);
+
+/// This machine's own WebSocket to the box. While the main machine's is there too, batches go
+/// over it and the box passes them on without storing them (a tenth of a call per batch and its
+/// receipt, instead of about two and five rows); while the main machine is away, nothing is sent.
+struct Live {
+    ws: Option<crate::relay::Socket>,
+    next_dial: Instant,
+    wait: Duration,
+    hub: Option<HubIs>,
+    away_since: Option<Instant>,
+    /// when the box last said the main machine is away
+    away_said: Option<Instant>,
+    /// the batch sent over the socket, waiting for its receipt: (number, when, the settings
+    /// version it carried if they were due, whether it carried an update report)
+    awaiting: Option<(i64, Instant, Option<i64>, bool)>,
+    last_ping: Instant,
+    /// the socket can't be had: the relay is older, or opening it failed (batches are stored
+    /// meanwhile); not while one that dropped is being reopened
+    failing: bool,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self { ws: None, next_dial: Instant::now(), wait: Duration::from_secs(5), hub: None, away_since: None, away_said: None, awaiting: None, last_ping: Instant::now(), failing: false }
+    }
+
+    /// How the next batch goes: `None` while it waits here.
+    fn how(&self) -> Option<How> {
+        if self.ws.is_none() && !self.failing {
+            return None; // reopening it
+        }
+        route(self.ws.is_some(), self.hub, self.away_since.map(|t| t.elapsed()), self.away_said.map(|t| t.elapsed()))
+    }
+
+    fn drop_socket(&mut self, after: Duration) {
+        self.ws = None;
+        self.hub = None;
+        self.next_dial = Instant::now() + after;
+    }
+}
+
+/// How the next batch goes, by whether this machine's socket is open, what the box last said of
+/// the main machine, how long it has been away and since the box last said so: `None` while
+/// batches wait here.
+fn route(connected: bool, hub: Option<HubIs>, away_for: Option<Duration>, said: Option<Duration>) -> Option<How> {
+    match (connected, hub) {
+        (true, Some(HubIs::Live)) => Some(How::Live),
+        // just connected: the box's first word comes at once
+        (true, None) => None,
+        (true, Some(HubIs::Away)) if said.is_none_or(|t| t >= PROBE) => Some(How::Live),
+        (true, Some(HubIs::Away)) if away_for.is_some_and(|t| t >= HOLD) => Some(How::Held),
+        (true, Some(HubIs::Away)) => None,
+        // an older main machine, or no socket (an older relay, or it can't connect): as before
+        _ => Some(How::Stored),
+    }
+}
+
 pub struct Shipper {
     hub: Hub,
     next_try: Instant,
@@ -156,6 +270,7 @@ pub struct Shipper {
     sent_at: Option<i64>,
     /// when a batch goes through the relay with nothing new (`settings_every`)
     next_settings: Instant,
+    live: Live,
 }
 
 enum Relayed {
@@ -176,7 +291,7 @@ impl Shipper {
                since, next_relay: Instant::now(),
                relay_error: None, direct_until: None,
                sent_at: quotavore_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64),
-               next_settings: Instant::now() }
+               next_settings: Instant::now(), live: Live::new() }
     }
 
     /// What the app shows: how this machine sends, when it last did, and what's wrong if anything.
@@ -194,10 +309,19 @@ impl Shipper {
         // tried again
         let direct = self.direct_until.is_some_and(|t| Instant::now() < t);
         if self.relay.is_some() && !(direct && Instant::now() < self.next_relay) {
+            self.pump(conn);
             if Instant::now() < self.next_relay {
                 return;
             }
-            match self.ship_relay(conn, machine) {
+            let how = match self.live.how() {
+                Some(How::Held) if self.relay_sent.is_some_and(|t| t.elapsed() < HOLD) => None,
+                h => h,
+            };
+            let Some(how) = how else {
+                self.next_relay = Instant::now() + Duration::from_secs(5);
+                return;
+            };
+            match self.ship_relay(conn, machine, how) {
                 Ok(Relayed::Sent(n, more, settings)) => {
                     self.direct_until = None;
                     if self.relay_error.take().is_some() {
@@ -208,7 +332,10 @@ impl Shipper {
                     } else if settings {
                         eprintln!("quotavore agent: sent changed settings through the relay");
                     }
-                    self.report("relay", true, None);
+                    // (over the socket, it counts as sent when its receipt comes)
+                    if how != How::Live {
+                        self.report("relay", true, None);
+                    }
                     // what's new is looked for every few seconds; `due` says when it goes
                     self.next_relay = Instant::now() + Duration::from_secs(if more { 1 } else { 5 });
                     return;
@@ -279,8 +406,139 @@ impl Shipper {
         self.direct_until = Some(self.next_relay);
     }
 
+    /// This machine's socket: (re)connect when due, take what the box said, ping now and then,
+    /// and give up on a batch whose receipt didn't come.
+    fn pump(&mut self, conn: &Connection) {
+        let Some(sender) = self.relay.as_ref() else { return };
+        if self.live.ws.is_none() && Instant::now() >= self.live.next_dial {
+            let (url, headers) = sender.live();
+            match crate::relay::Socket::open(&sender.url, &url, &headers, LIVE_MAX, Duration::from_millis(5)) {
+                Ok(s) => {
+                    self.live.ws = Some(s);
+                    self.live.failing = false;
+                    self.live.wait = Duration::from_secs(5);
+                    self.live.last_ping = Instant::now();
+                }
+                // a relay from before machine sockets (or the box is gone, which sending finds out)
+                Err(e) if relay::gone(&e) => (self.live.next_dial, self.live.failing) = (Instant::now() + LIVE_RETRY, true),
+                Err(e) => {
+                    self.live.failing = true;
+                    let until = relay::waiting(&e).map(|b| Duration::from_millis(b.until_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64));
+                    self.live.next_dial = Instant::now() + until.unwrap_or(self.live.wait);
+                    self.live.wait = (self.live.wait * 2).min(Duration::from_secs(900));
+                }
+            }
+        }
+        let mut said = Vec::new();
+        if let Some(s) = self.live.ws.as_mut() {
+            let mut dead = false;
+            loop {
+                match s.next() {
+                    Ok(Some(v)) => said.push(v),
+                    Ok(None) => break,
+                    Err(_) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            if !dead && self.live.last_ping.elapsed() >= LIVE_PING {
+                self.live.last_ping = Instant::now();
+                dead = s.ping().is_err();
+            }
+            if dead {
+                self.live.drop_socket(Duration::from_secs(5));
+            }
+        }
+        for v in said {
+            if let Err(e) = self.heard(conn, &v) {
+                eprintln!("quotavore agent: relay: {e:#}");
+            }
+        }
+        if self.live.awaiting.is_some_and(|(_, at, ..)| at.elapsed() >= RECEIPT_WAIT) {
+            let _ = self.lost(conn);
+            // most likely the connection is gone without saying so
+            self.live.drop_socket(Duration::from_secs(5));
+        }
+    }
+
+    /// What the box said on this machine's socket.
+    fn heard(&mut self, conn: &Connection, v: &Value) -> Result<()> {
+        if let Some(u) = v.get("u").and_then(Value::as_i64) {
+            self.relay_used = Some(u.clamp(0, 100));
+        }
+        match v.get("t").and_then(Value::as_str) {
+            Some("hub") => {
+                let is = match v.get("s").and_then(Value::as_str) {
+                    Some("live") => HubIs::Live,
+                    Some("away") => HubIs::Away,
+                    _ => HubIs::Old,
+                };
+                if is == HubIs::Away {
+                    // a batch on its way came back: it wasn't passed on
+                    self.lost(conn)?;
+                    self.live.away_said = Some(Instant::now());
+                    if self.live.away_since.is_none() {
+                        eprintln!("quotavore agent: the main machine is away; keeping batches here until it's back");
+                        self.live.away_since = Some(Instant::now());
+                    }
+                } else {
+                    if self.live.away_since.take().is_some() {
+                        eprintln!("quotavore agent: the main machine is back");
+                    }
+                    // what waited goes now
+                    self.next_relay = Instant::now();
+                }
+                self.live.hub = Some(is);
+            }
+            Some("receipt") => {
+                let data = v.get("data").and_then(Value::as_str).and_then(relay::unb64).context("a receipt without data")?;
+                // a batch sent to try whether the main machine is back: it is
+                if self.live.hub == Some(HubIs::Away) && self.live.awaiting.is_some() {
+                    eprintln!("quotavore agent: the main machine is back");
+                    (self.live.hub, self.live.away_since) = (Some(HubIs::Live), None);
+                }
+                if let Some((_, _, version, report)) = self.live.awaiting.take() {
+                    if let Some(version) = version {
+                        quotavore_core::sync::sent(version);
+                    }
+                    if report {
+                        quotavore_core::update::REPORT.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.report("relay", true, None);
+                    self.last_live = Some(Instant::now());
+                }
+                self.settle(conn, vec![(0, data)])?;
+                // more may be waiting behind it
+                self.next_relay = Instant::now();
+            }
+            Some("busy") => {
+                self.lost(conn)?;
+                let until = v.get("until").and_then(Value::as_i64).unwrap_or(0);
+                let wait = Duration::from_millis(until.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64);
+                self.relay_down("the relay is busy".into(), Some(wait));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The batch sent over the socket won't get a receipt: the next one starts where it did (the
+    /// main machine takes rows it already has without counting them twice).
+    fn lost(&mut self, conn: &Connection) -> Result<()> {
+        if let Some((batch, ..)) = self.live.awaiting.take() {
+            conn.execute("DELETE FROM relay_out WHERE batch = ?1", [batch])?;
+            self.relay_sent = None;
+        }
+        Ok(())
+    }
+
     /// One relay round: settle receipts, then send the next batch if there's something new.
-    fn ship_relay(&mut self, conn: &Connection, machine: &str) -> Result<Relayed> {
+    fn ship_relay(&mut self, conn: &Connection, machine: &str, how: How) -> Result<Relayed> {
+        if how == How::Live && self.live.awaiting.is_some() {
+            return Ok(Relayed::Idle);
+        }
+        let pace = if how == How::Live { pace_live } else { self::pace };
         // the relay drops what waited a week: start again from what the hub confirmed (later
         // batches still waiting would follow on from the dropped one, so they go again too)
         let stale: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM relay_out WHERE sent_at < ?1)", [now() - relay::EXPIRY_S], |r| r.get(0))?;
@@ -301,7 +559,8 @@ impl Shipper {
         let live = live_now(conn, machine)?;
         let since = self.relay_sent.map(|t| t.elapsed());
         // nothing may go yet, whatever is waiting: no need to read it (this runs every few seconds)
-        if self::due(1, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) == Due::Wait {
+        // (held: whatever is new goes, the wait was HOLD)
+        if how != How::Held && due_by(pace, 1, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) == Due::Wait {
             return Ok(Relayed::Idle);
         }
         let mut limit = BATCH;
@@ -309,9 +568,13 @@ impl Shipper {
             let (body, marks, total) = self.export(conn, machine, &from, limit)?;
             // readings that only repeat the one before them aren't news
             let news = total.saturating_sub(repeats(conn, &body, &from)?);
-            match self::due(news, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) {
+            match due_by(pace, news, &live, self.relay_live.as_ref(), due || report, self.relay_backlog, since, self.relay_used) {
                 Due::Send => {}
+                Due::Wait if how == How::Held => {}
                 Due::Wait => return Ok(Relayed::Idle),
+                // over the socket or held, nothing new is nothing to send: the main machine
+                // sees this one's socket, and receipts come over it
+                Due::Nothing if how != How::Stored => return Ok(Relayed::Idle),
                 // nothing new: once an hour (less often as the box's day fills) a batch goes
                 // anyway, with whatever repeats waited. The main machine hears this one is
                 // there, and the answer brings its receipts (settings, an update asked for):
@@ -337,6 +600,21 @@ impl Shipper {
         // counted before it leaves: a batch number is never reused, even after a crash
         let batch = db::ship_watermark(conn, COUNTER)? + 1;
         db::set_ship_watermark(conn, COUNTER, batch)?;
+        if how == How::Live {
+            let sent = self.live.ws.as_mut().context("no socket")?.send(&json!({ "t": "batch", "data": relay::b64(&sealed) }));
+            if let Err(e) = sent {
+                self.live.drop_socket(Duration::from_secs(5));
+                return Err(e);
+            }
+            // done with when its receipt comes (`heard`)
+            self.live.awaiting = Some((batch, Instant::now(), due.then_some(version), report));
+            self.relay_sent = Some(Instant::now());
+            self.relay_backlog = total >= limit;
+            self.relay_live = Some(live);
+            conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
+                         quotavore_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()])?;
+            return Ok(Relayed::Sent(total, total >= limit, due));
+        }
         let receipts = match self.relay.as_ref().unwrap().send(&sealed)? {
             Sent::Full => return Ok(Relayed::Refused("the relay is full until the main machine collects".into())),
             Sent::Stored(r, used) => {
@@ -345,7 +623,7 @@ impl Shipper {
             }
         };
         self.relay_sent = Some(Instant::now());
-        self.next_settings = Instant::now() + settings_every().max(pace(self.relay_used).1);
+        self.next_settings = Instant::now() + settings_every().max(self::pace(self.relay_used).1);
         self.relay_backlog = total >= limit;
         self.relay_live = Some(live);
         conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
@@ -896,5 +1174,33 @@ mod tests {
         // changed settings: as soon as a new session would
         assert_eq!(due(0, &a, Some(&a), true, false, m(1), Some(10)), Due::Send);
         assert_eq!(due(0, &a, Some(&a), true, false, Some(Duration::from_secs(5)), Some(10)), Due::Wait);
+    }
+
+    #[test]
+    fn batches_wait_here_while_the_main_machine_is_away() {
+        let mut l = Live::new();
+        assert_eq!(l.how(), None, "not tried yet");
+        l.failing = true;
+        assert_eq!(l.how(), Some(How::Stored), "no socket to be had: as before");
+        let mins = |m: u64| Some(Duration::from_secs(m * 60));
+        assert_eq!(route(true, Some(HubIs::Live), None, None), Some(How::Live));
+        assert_eq!(route(true, None, None, None), None, "waits for the box's first word");
+        assert_eq!(route(true, Some(HubIs::Away), mins(1), mins(1)), None);
+        assert_eq!(route(true, Some(HubIs::Away), mins(179), mins(4)), None);
+        // the box may not know it woke: something new tries again now and then
+        assert_eq!(route(true, Some(HubIs::Away), mins(179), mins(5)), Some(How::Live));
+        // away for hours: stored, in case the two are never on together
+        assert_eq!(route(true, Some(HubIs::Away), mins(180), mins(1)), Some(How::Held));
+        assert_eq!(route(true, Some(HubIs::Away), mins(180), mins(5)), Some(How::Live));
+        assert_eq!(route(true, Some(HubIs::Old), None, None), Some(How::Stored));
+        assert_eq!(route(false, Some(HubIs::Live), None, None), Some(How::Stored));
+    }
+
+    #[test]
+    fn live_pacing_is_quicker_while_the_day_has_room() {
+        let (q, s) = relay::pace_live(Some(10));
+        assert!(q < relay::pace(Some(10)).0 && s < relay::pace(Some(10)).1);
+        // and slows down as the day fills, like the stored kind
+        assert!(relay::pace_live(Some(90)).1 >= relay::pace_live(Some(60)).1);
     }
 }

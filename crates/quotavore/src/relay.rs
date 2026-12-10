@@ -39,8 +39,8 @@ fn gather() -> Duration {
 }
 /// Pages one collection reads at most: the relay isn't trusted to stop.
 const MAX_PAGES: usize = 8;
-/// The relay's notices are a few bytes; nothing bigger is read.
-const WS_MAX: usize = 64 * 1024;
+/// The hub's socket brings whole batches (up to `relay::MAX_ITEM`, in base64).
+const WS_MAX: usize = 2 * 1024 * 1024;
 const PING: Duration = Duration::from_secs(50);
 /// A connection that held this long was fine: after it drops, reconnect almost at once.
 const STEADY: Duration = Duration::from_secs(60);
@@ -204,14 +204,25 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
     let mut pushed = quotavore_core::sync::version(&quotavore_core::sync::refresh());
     let mut asked = crate::hub::last_ask(&conn);
     let mut next_push = Instant::now() + SETTINGS_CHECK;
+    // machines with their own socket open to the box: batches and receipts go over the sockets
+    let mut present: HashSet<String> = HashSet::new();
+    let mut next_seen = Instant::now();
+    let mut turned = now();
     report(false, None, None);
     loop {
+        // back from sleep: the box may have taken this machine for gone, and told machines to keep
+        // their batches. A new connection tells them it's back (the old one may look fine)
+        if now() - std::mem::replace(&mut turned, now()) > 120 && ws.take().is_some() {
+            eprintln!("quotavore relay: back from sleep; reconnecting");
+            present.clear();
+            next_ws = Instant::now();
+        }
         if Instant::now() >= next_push {
             next_push = Instant::now() + SETTINGS_CHECK;
             let v = quotavore_core::sync::version(&quotavore_core::sync::refresh());
             let a = crate::hub::last_ask(&conn);
             if v > pushed || a > asked {
-                match push_settings(&conn, &owner, &mut col) {
+                match push_settings(&conn, &owner, &mut col, ws.as_mut().map(|s| (s, &present))) {
                     Ok(n) => {
                         if n > 0 {
                             let what = if v > pushed { "settings changed" } else { "an update was asked for" };
@@ -307,7 +318,27 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
         }
         match ws.as_mut() {
             Some(s) => match s.next() {
-                Ok(Some((n, e, u, own))) => {
+                Ok(Some(v)) if v.get("t").is_some() => {
+                    match live_message(&mut conn, s, &v, &mut present) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            collected = Some(now());
+                            report(true, None, collected);
+                            eprintln!("quotavore relay: imported {n} rows");
+                        }
+                        Err(e) => eprintln!("quotavore relay: a batch sent live: {e:#}"),
+                    }
+                    if v.get("t").and_then(Value::as_str) == Some("on") {
+                        next_seen = Instant::now();
+                    }
+                }
+                Ok(Some(v)) => {
+                    let (n, e, u, own) = notice(&v);
+                    // (only a socket that takes batches hears which machines are there)
+                    if let Some(m) = v.get("m").and_then(Value::as_array) {
+                        present = m.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                        next_seen = Instant::now();
+                    }
                     if u.is_some_and(|u| note_used(u, own)) {
                         report(true, None, collected);
                     }
@@ -325,12 +356,14 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
                         last_ping = Instant::now();
                         if s.ping().is_err() {
                             ws = None;
+                            present.clear();
                             let (after, wait) = redial(connected_at.elapsed(), ws_wait);
                             (next_ws, ws_wait) = (Instant::now() + after, wait);
                         }
                     }
                 }
                 Err(e) => {
+                    present.clear();
                     let (after, wait) = redial(connected_at.elapsed(), ws_wait);
                     eprintln!("quotavore relay: connection closed ({e:#}); reconnecting in {}s", after.as_secs());
                     report(false, None, collected);
@@ -339,6 +372,13 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
                 }
             },
             None => std::thread::sleep(TICK),
+        }
+        // a machine with its socket open is there, whether or not it has sent anything
+        if Instant::now() >= next_seen {
+            next_seen = Instant::now() + SEEN_EVERY;
+            if let Err(e) = seen(&conn, &present) {
+                eprintln!("quotavore relay: {e:#}");
+            }
         }
         // a confirmation nothing new came to carry: it goes on its own
         if col.due() {
@@ -422,7 +462,7 @@ const SETTINGS_CHECK: Duration = Duration::from_secs(30);
 /// named in their machines' receipts (a receipt replaces the one before, so a separate one would
 /// be lost); otherwise nothing is confirmed or deleted: a receipt only ever says how far the hub
 /// has everything, so replacing one loses nothing. Returns how many machines it was for.
-fn push_settings(conn: &Connection, owner: &Owner, col: &mut Collector) -> Result<usize> {
+fn push_settings(conn: &Connection, owner: &Owner, col: &mut Collector, live: Option<(&mut Socket, &HashSet<String>)>) -> Result<usize> {
     let machines: Vec<(String, String)> = conn
         .prepare("SELECT machine_id, key_hex FROM machines WHERE relay_box = ?1")?
         .query_map([&owner.box_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -434,7 +474,18 @@ fn push_settings(conn: &Connection, owner: &Owner, col: &mut Collector) -> Resul
         got.entry(mid).or_insert((key, Vec::new()));
     }
     let n = got.len();
-    if n > 0 {
+    // a machine with its socket open gets its receipt over it: no rows stored
+    if let Some((s, present)) = live {
+        let here: Vec<String> = got.keys().filter(|m| present.contains(*m)).cloned().collect();
+        let mut sent = BTreeMap::new();
+        for m in here {
+            sent.insert(m.clone(), got.remove(&m).expect("listed"));
+        }
+        for (mid, r) in receipts_for(conn, &sent)? {
+            s.send(&json!({ "t": "receipt", "m": mid, "data": b64(&r) }))?;
+        }
+    }
+    if !got.is_empty() || owed.is_some() {
         let sent = receipts_for(conn, &got).and_then(|r| owner.done(owed.as_ref().map_or(0, |o| o.upto), &r));
         if let Err(e) = sent {
             col.owed = owed;
@@ -442,6 +493,48 @@ fn push_settings(conn: &Connection, owner: &Owner, col: &mut Collector) -> Resul
         }
     }
     Ok(n)
+}
+
+/// How often the machines with a socket open are marked seen.
+const SEEN_EVERY: Duration = Duration::from_secs(5 * 60);
+
+fn seen(conn: &Connection, present: &HashSet<String>) -> Result<()> {
+    for m in present {
+        conn.execute("UPDATE machines SET last_seen = ?1 WHERE machine_id = ?2", params![now(), m])?;
+    }
+    Ok(())
+}
+
+/// A message on the hub's socket from a relay that passes machines' batches on (`t`): a batch
+/// (imported like a collected one, and its receipt sent straight back), or a machine whose socket
+/// opened (`on`) or closed (`off`). Returns the rows imported.
+fn live_message(conn: &mut Connection, s: &mut Socket, v: &Value, present: &mut HashSet<String>) -> Result<usize> {
+    let mid = v.get("m").and_then(Value::as_str).unwrap_or_default().to_owned();
+    match v.get("t").and_then(Value::as_str) {
+        Some("on") => {
+            seen(conn, &HashSet::from([mid.clone()]))?;
+            present.insert(mid);
+            Ok(0)
+        }
+        Some("off") => {
+            present.remove(&mid);
+            Ok(0)
+        }
+        Some("batch") => {
+            let data = v.get("data").and_then(Value::as_str).and_then(unb64).context("a batch without data")?;
+            // (the sequence number only matters to collecting: one batch, page of one)
+            let page = take_page(conn, vec![(1, mid, data)], 0, &mut |c, mid, name, body| crate::hub::import_batch(c, mid, name, body, None))?;
+            // one not named (dropped, or the database was busy) has no receipt: the machine sends it again
+            for (mid, r) in receipts_for(conn, &page.got)? {
+                s.send(&json!({ "t": "receipt", "m": mid, "data": b64(&r) }))?;
+            }
+            if let Some(e) = page.stopped {
+                return Err(e);
+            }
+            Ok(page.total)
+        }
+        _ => Ok(0),
+    }
 }
 
 /// Every paired machine may send into the box: its send key's hash, once per box.
@@ -910,15 +1003,21 @@ impl Write for Stream {
     }
 }
 
-struct Socket(tungstenite::WebSocket<Stream>);
+pub(crate) struct Socket(tungstenite::WebSocket<Stream>);
 
 impl Socket {
+    /// The hub's: it says when something waits, and brings batches machines send while it's open.
     fn connect(owner: &Owner) -> Result<Self> {
+        let (url, auth) = owner.ws_live();
+        Self::open(&owner.url, &url, &[("Authorization", auth)], WS_MAX, TICK)
+    }
+
+    /// A WebSocket to `url` on the relay at `relay`, reading at most `wait` at a time.
+    pub(crate) fn open(relay: &str, url: &str, headers: &[(&'static str, String)], max: usize, wait: Duration) -> Result<Self> {
         use tungstenite::client::IntoClientRequest;
-        if let Some(b) = relay::blocked(&owner.url) {
+        if let Some(b) = relay::blocked(relay) {
             return Err(b.into()); // asked to wait: not even a request until then
         }
-        let (url, auth) = owner.ws();
         let (tls, rest) = match url.split_once("://") {
             Some(("wss", r)) => (true, r),
             Some(("ws", r)) => (false, r),
@@ -949,38 +1048,32 @@ impl Socket {
         } else {
             Stream::Plain(tcp)
         };
-        let mut req = url.as_str().into_client_request()?;
-        req.headers_mut().insert("Authorization", auth.parse()?);
+        let mut req = url.into_client_request()?;
+        for (k, v) in headers {
+            req.headers_mut().insert(*k, v.parse()?);
+        }
         // like every other call, so the relay's edge can tell Quotavore from everything else
         req.headers_mut().insert("User-Agent", concat!("quotavore/", env!("CARGO_PKG_VERSION")).parse()?);
-        let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(WS_MAX)).max_frame_size(Some(WS_MAX));
+        let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
         let (ws, _) = tungstenite::client::client_with_config(req, stream, Some(limits)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 404 => relay::Gone.into(),
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status().as_u16() == 429 => {
                 let body: Value = r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
                 let after = r.headers().get("retry-after").and_then(|v| v.to_str().ok());
                 let b = relay::busy_from(&body, after, chrono::Utc::now().timestamp_millis());
-                relay::note_busy(&owner.url, &b);
+                relay::note_busy(relay, &b);
                 b.into()
             }
             e => anyhow::anyhow!("{e}"),
         })?;
-        ws.get_ref().tcp().set_read_timeout(Some(TICK))?;
+        ws.get_ref().tcp().set_read_timeout(Some(wait))?;
         Ok(Self(ws))
     }
 
-    /// The next notice: Some((batches waiting, join requests waiting)), or None when nothing came
-    /// within a tick.
-    /// The relay's next message: items waiting, invite requests waiting, what to pace by (`u`), and
-    /// the box's own use of today's allowance (`o`), in percent (older relays leave them out).
-    fn next(&mut self) -> Result<Option<(i64, i64, Option<i64>, Option<i64>)>> {
+    /// The relay's next message (a JSON object), or None when nothing came within the wait.
+    pub(crate) fn next(&mut self) -> Result<Option<Value>> {
         match self.0.read() {
-            Ok(tungstenite::Message::Text(t)) => {
-                let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
-                let get = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
-                let pct = |k: &str| v.get(k).and_then(Value::as_i64).filter(|u| (0..=100).contains(u));
-                Ok(v.is_object().then(|| (get("n"), get("e"), pct("u"), pct("o"))))
-            }
+            Ok(tungstenite::Message::Text(t)) => Ok(serde_json::from_str::<Value>(t.as_str()).ok().filter(Value::is_object)),
             Ok(tungstenite::Message::Close(_)) => anyhow::bail!("closed by the relay"),
             Ok(_) => Ok(None),
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
@@ -988,11 +1081,24 @@ impl Socket {
         }
     }
 
+    pub(crate) fn send(&mut self, v: &Value) -> Result<()> {
+        self.0.send(tungstenite::Message::text(v.to_string()))?;
+        Ok(())
+    }
+
     /// Keeps the connection open through proxies; the relay answers without waking up.
-    fn ping(&mut self) -> Result<()> {
+    pub(crate) fn ping(&mut self) -> Result<()> {
         self.0.send(tungstenite::Message::text("ping"))?;
         Ok(())
     }
+}
+
+/// What the relay's notice says: items waiting, invite requests waiting, what to pace by (`u`),
+/// and the box's own use of today's allowance (`o`), in percent (older relays leave them out).
+fn notice(v: &Value) -> (i64, i64, Option<i64>, Option<i64>) {
+    let get = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let pct = |k: &str| v.get(k).and_then(Value::as_i64).filter(|u| (0..=100).contains(u));
+    (get("n"), get("e"), pct("u"), pct("o"))
 }
 
 // ---- commands ----------------------------------------------------------------------------------

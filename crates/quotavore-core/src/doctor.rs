@@ -145,7 +145,12 @@ fn hub_checks(cfg: &Value, port: u16, checks: &mut Vec<Check>, addrs: &[net::Add
         }
     }
 
-    // paired machines
+    paired_machines(checks);
+    removed_tunnels(cfg, checks);
+}
+
+/// The machines paired with this one, and when each last reported.
+fn paired_machines(checks: &mut Vec<Check>) {
     if let Ok(conn) = db::open(&paths::db_path()) {
         let now = chrono::Utc::now().timestamp();
         let rows: Vec<(String, Option<i64>, Option<String>)> = conn
@@ -167,8 +172,42 @@ fn hub_checks(cfg: &Value, port: u16, checks: &mut Vec<Check>, addrs: &[net::Add
             }
         }
     }
+}
 
-    removed_tunnels(cfg, checks);
+/// A main machine that collects through the relay: is it connected, and how much of the box's day
+/// is used.
+fn relay_hub_checks(o: &crate::relay::Owner, checks: &mut Vec<Check>) {
+    let st = crate::connect::read_hub_status();
+    let host = o.url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+    if st.get("live").and_then(Value::as_bool) == Some(true) {
+        checks.push(check(Level::Ok, format!("connected to the relay ({host})"))
+            .detail("what machines on other networks send shows here within a minute or two"));
+    } else if let Some(e) = st.get("error").and_then(Value::as_str) {
+        checks.push(check(Level::Warn, format!("the relay ({host}): {e}"))
+            .detail("machines on other networks keep their data and send it once the relay takes it again"));
+    } else {
+        checks.push(check(Level::Info, format!("not connected to the relay ({host}) right now"))
+            .detail("it checks every 15 minutes meanwhile and reconnects by itself"));
+    }
+    if let Some(u) = st.get("used_pct").and_then(Value::as_i64) {
+        checks.push(check(if u >= 85 { Level::Warn } else { Level::Info }, format!("today the relay box has used {u}% of its allowance"))
+            .detail("machines send less often as it fills; it starts over at midnight UTC"));
+    }
+}
+
+/// A machine that sends through the relay: when it last did, and what went wrong if anything.
+fn relay_send_checks(hub_name: &str, checks: &mut Vec<Check>) {
+    let st = crate::connect::read_send_status();
+    let now = chrono::Utc::now().timestamp();
+    let sent = st.get("sent_at").and_then(Value::as_i64);
+    match st.get("error").and_then(Value::as_str) {
+        Some(e) => checks.push(check(Level::Warn, format!("sending to {hub_name}: {e}"))
+            .detail("the data stays here and goes once it can")),
+        None => checks.push(check(Level::Ok, match sent {
+            Some(t) => format!("sends to {hub_name} through the relay (last {})", ago(now - t)),
+            None => format!("sends to {hub_name} through the relay"),
+        })),
+    }
 }
 
 /// SSH and public tunnels were removed in 0.5: say so once, where someone set one up.
@@ -186,13 +225,27 @@ fn member_checks(hub: &Value, checks: &mut Vec<Check>) {
     let https = url.starts_with("https://");
     let target = url.trim_start_matches("http://").trim_start_matches("https://").to_owned();
     let hub_name = hub.get("hub_name").and_then(Value::as_str).unwrap_or("the hub");
-    let p = if https { net::probe_url(&url, Duration::from_secs(8)) } else { net::probe(&target, Duration::from_secs(5)) };
-    if !p.ok {
+    let relayed = crate::relay::from_value(hub.get("relay")).is_some();
+    if relayed {
+        relay_send_checks(hub_name, checks);
+    }
+    let p = if url.is_empty() {
+        None
+    } else if https {
+        Some(net::probe_url(&url, Duration::from_secs(8)))
+    } else {
+        Some(net::probe(&target, Duration::from_secs(5)))
+    };
+    if relayed && p.as_ref().is_some_and(|p| !p.ok) {
+        // through the relay, the main machine being out of reach directly is normal
+        checks.push(check(Level::Info, format!("{hub_name} isn't reachable directly from here ({target})"))
+            .detail("that's fine: everything goes through the relay"));
+    } else if let Some(p) = p.as_ref().filter(|p| !p.ok) {
         let f = p.fail.clone().unwrap_or(net::Fail::Timeout);
         checks.push(check(if f == net::Fail::Refused || f == net::Fail::Timeout { Level::Warn } else { Level::Fail },
                           format!("{hub_name} at {target} isn't reachable right now"))
             .detail(f.explain()));
-    } else {
+    } else if let Some(p) = p {
         checks.push(check(Level::Ok, format!("{hub_name} answers at {target} ({} ms)", p.ms.unwrap_or(0))));
         // authenticated: is our machine key still accepted?
         let mid = hub.get("machine_id").and_then(Value::as_str).unwrap_or_default();
@@ -222,7 +275,11 @@ fn member_checks(hub: &Value, checks: &mut Vec<Check>) {
         checks.push(if pending == 0 {
             check(Level::Ok, "everything collected here has reached the hub")
         } else {
-            check(Level::Info, format!("{pending} rows waiting to be sent (sent automatically once the hub is reachable)"))
+            check(Level::Info, if relayed {
+                format!("{pending} rows waiting to be sent (they go with the next send)")
+            } else {
+                format!("{pending} rows waiting to be sent (sent automatically once the hub is reachable)")
+            })
         });
     }
 }
@@ -237,8 +294,17 @@ pub fn run() -> Report {
         check(Level::Fail, "agent isn't running: nothing is collected or shared").fix("quotavore agent install")
     });
     let port = net::hub_port(&cfg);
+    let relay = crate::relay::Owner::from_config(&cfg);
     let role = if let Some(port) = port {
         hub_checks(&cfg, port, &mut checks, &addresses);
+        if let Some(o) = &relay {
+            relay_hub_checks(o, &mut checks);
+        }
+        "hub"
+    } else if let Some(o) = &relay {
+        // a main machine that only collects through the relay: no port of its own
+        relay_hub_checks(o, &mut checks);
+        paired_machines(&mut checks);
         "hub"
     } else if let Some(h) = cfg.get("hub") {
         member_checks(h, &mut checks);

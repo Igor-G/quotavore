@@ -39,6 +39,10 @@ pub fn read_send_status() -> Value {
     read_status(&send_status_path())
 }
 
+pub fn read_hub_status() -> Value {
+    read_status(&hub_status_path())
+}
+
 /// Restart the agent so it picks up a change. False if it isn't installed as a service.
 pub fn restart_agent() -> Result<bool> {
     if service::installed() {

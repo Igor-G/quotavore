@@ -9,8 +9,8 @@
 //! kept in config as `hub.urls`. When the address in use stops answering, the others
 //! are tried and the first that works becomes the address in use.
 //!
-//! With a relay (`hub.relay`), batches go there first, at most every 30 minutes, compressed and
-//! sealed. Each batch says where it starts and ends (`from`/`to`, per table). The hub collects
+//! With a relay (`hub.relay`), batches go there first, compressed and sealed: a new Claude Code
+//! session within a minute, the rest every 10 minutes, less often as the box's day fills (`pace`). Each batch says where it starts and ends (`from`/`to`, per table). The hub collects
 //! them when it's awake and leaves a sealed receipt saying how far it has everything from this
 //! machine (`marks`); only then do the watermarks move, to exactly there. A batch the hub didn't
 //! take (one before it never arrived, say, because the relay dropped it after a week) is sent
@@ -26,6 +26,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use quotavore_core::rusqlite::Connection;
@@ -37,13 +38,54 @@ use quotavore_core::db;
 const BATCH: usize = 2000;
 /// A batch's JSON, before sealing, stays under this: the hub opens nothing larger.
 const MAX_PLAIN: usize = quotavore_core::wire::MAX_PLAIN as usize / 2;
-/// How often a machine sends through the relay while it has something new (each send uses
-/// part of the relay's shared daily allowance, which every Quotavore user shares), checks for
-/// receipts while it waits for some, and, after the relay refused or failed, sends directly
-/// before trying it again. 30 minutes; `QUOTAVORE_RELAY_EVERY_S` changes it for tests.
-fn relay_every() -> Duration {
-    let s = std::env::var("QUOTAVORE_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
-    Duration::from_secs(s)
+/// How often a machine that sends through the relay checks for receipts while it waits for some,
+/// and, after the relay refused or failed, sends directly before trying it again.
+const RELAY_RETRY: Duration = Duration::from_secs(1800);
+
+/// How soon a machine sends through the relay after its last send (`relay::pace`, by how much of
+/// the box's day the relay last said is used). The first change after a quiet spell longer than
+/// that goes at once. `QUOTAVORE_RELAY_EVERY_S` fixes both, for tests.
+fn pace(used: Option<i64>) -> (Duration, Duration) {
+    match std::env::var("QUOTAVORE_RELAY_EVERY_S").ok().and_then(|v| v.parse().ok()) {
+        Some(s) => (Duration::from_secs(s), Duration::from_secs(s)),
+        None => relay::pace(used),
+    }
+}
+
+/// The Claude Code sessions running on this machine as its `live` rows have them: id -> status.
+fn live_now(conn: &Connection, machine: &str) -> Result<BTreeMap<String, (String, bool)>> {
+    let mut q = conn.prepare(
+        "SELECT session_id, COALESCE(status, ''), COALESCE(kind, 'interactive') = 'interactive' FROM live
+         WHERE machine = ?1 AND session_id IS NOT NULL")?;
+    let rows = q.query_map([machine], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, bool>(2)?))))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// What a relay round should do, given what's waiting and when the last batch went.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// send now
+    Send,
+    /// something is waiting, but not yet: look again soon
+    Wait,
+    /// nothing to send
+    Nothing,
+}
+
+/// `rows`: rows waiting; `live`/`sent`: the sessions now and as the main machine last got them
+/// (`None`: not known since this agent started); `settings`: changed settings waiting; `backlog`:
+/// the last batch left more behind it; `since`: how long ago the last batch went.
+fn due(rows: usize, live: &BTreeMap<String, (String, bool)>, sent: Option<&BTreeMap<String, (String, bool)>>,
+       settings: bool, backlog: bool, since: Option<Duration>, used: Option<i64>) -> Due {
+    let changed = sent != Some(live);
+    if rows == 0 && !changed && !settings {
+        return Due::Nothing;
+    }
+    // a session started that the main machine hasn't seen (a `claude -p` run doesn't count)
+    let new = live.iter().any(|(id, (_, interactive))| *interactive && !sent.is_some_and(|s| s.contains_key(id)));
+    let (quick, steady) = pace(used);
+    let after = |gap: Duration| since.is_none_or(|s| s >= gap);
+    if backlog || after(steady) || ((new || settings) && after(quick)) { Due::Send } else { Due::Wait }
 }
 /// How often a machine that sends through the relay but has nothing to send reads its receipt
 /// anyway, for the main machine's settings.
@@ -94,6 +136,13 @@ pub struct Shipper {
     last_live: Option<Instant>,
     last_error: Option<String>,
     relay: Option<Sender>,
+    /// when the last batch went through the relay, and whether it left more behind it
+    relay_sent: Option<Instant>,
+    relay_backlog: bool,
+    /// how much of the box's day is used, as the relay last said
+    relay_used: Option<i64>,
+    /// the sessions as the last batch through the relay carried them
+    relay_live: Option<BTreeMap<String, (String, bool)>>,
     since: Option<i64>,
     next_relay: Instant,
     last_receipts: Instant,
@@ -107,8 +156,8 @@ pub struct Shipper {
 }
 
 enum Relayed {
-    /// sent this many rows; more are waiting
-    Sent(usize, bool),
+    /// sent this many rows; more are waiting; it carried changed settings
+    Sent(usize, bool, bool),
     /// nothing new
     Idle,
     /// the relay is full or refused: send directly meanwhile
@@ -120,8 +169,9 @@ impl Shipper {
         let cfg = crate::config();
         let since = cfg.get("hub").and_then(|h| h.get("since")).and_then(Value::as_i64);
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
-               relay: Sender::from_config(&cfg), since, next_relay: Instant::now(),
-               last_receipts: Instant::now() - relay_every(), relay_error: None, direct_until: None,
+               relay: Sender::from_config(&cfg), relay_sent: None, relay_backlog: false, relay_used: None, relay_live: None,
+               since, next_relay: Instant::now(),
+               last_receipts: Instant::now() - RELAY_RETRY, relay_error: None, direct_until: None,
                sent_at: quotavore_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64),
                next_settings: Instant::now() }
     }
@@ -145,18 +195,19 @@ impl Shipper {
                 return;
             }
             match self.ship_relay(conn, machine) {
-                Ok(Relayed::Sent(n, more)) => {
+                Ok(Relayed::Sent(n, more, settings)) => {
                     self.direct_until = None;
                     if self.relay_error.take().is_some() {
                         eprintln!("quotavore agent: the relay takes batches again");
                     }
                     if n > 0 {
                         eprintln!("quotavore agent: sent {n} rows through the relay");
-                    } else {
+                    } else if settings {
                         eprintln!("quotavore agent: sent changed settings through the relay");
                     }
                     self.report("relay", true, None);
-                    self.next_relay = Instant::now() + if more { Duration::from_secs(1) } else { relay_every() };
+                    // what's new is looked for every few seconds; `due` says when it goes
+                    self.next_relay = Instant::now() + Duration::from_secs(if more { 1 } else { 5 });
                     return;
                 }
                 Ok(Relayed::Idle) => {
@@ -164,7 +215,7 @@ impl Shipper {
                         self.report("relay", false, None);
                     }
                     // checking for something new is free; sending isn't
-                    self.next_relay = Instant::now() + Duration::from_secs(10);
+                    self.next_relay = Instant::now() + Duration::from_secs(5);
                     return;
                 }
                 Ok(Relayed::Refused(why)) => self.relay_down(why, None),
@@ -221,7 +272,7 @@ impl Shipper {
             self.report("relay", false, Some(&why));
             self.relay_error = Some(why);
         }
-        self.next_relay = Instant::now() + wait.map_or(relay_every(), |w| w.min(Duration::from_millis(relay::MAX_WAIT_MS as u64)));
+        self.next_relay = Instant::now() + wait.map_or(RELAY_RETRY, |w| w.min(Duration::from_millis(relay::MAX_WAIT_MS as u64)));
         self.direct_until = Some(self.next_relay);
     }
 
@@ -242,18 +293,29 @@ impl Shipper {
             from.push((t, confirmed.max(sent.get(*t).and_then(Value::as_i64).unwrap_or(0))));
         }
         let (settings, version, due) = settings();
+        let live = live_now(conn, machine)?;
+        let since = self.relay_sent.map(|t| t.elapsed());
+        // nothing may go yet, whatever is waiting: no need to read it (this runs every few seconds)
+        if self::due(1, &live, self.relay_live.as_ref(), due, self.relay_backlog, since, self.relay_used) == Due::Wait {
+            return Ok(Relayed::Idle);
+        }
         let mut limit = BATCH;
         let (sealed, marks, total) = loop {
             let (body, marks, total) = self.export(conn, machine, &from, limit)?;
-            if total == 0 && !due {
-                let check = Instant::now() >= self.next_settings;
-                if check || (pending.is_some() && self.last_receipts.elapsed() >= relay_every()) {
-                    self.last_receipts = Instant::now();
-                    self.next_settings = Instant::now() + SETTINGS_EVERY;
-                    let r = self.relay.as_ref().unwrap().receipts()?;
-                    self.settle(conn, r)?;
+            match self::due(total, &live, self.relay_live.as_ref(), due, self.relay_backlog, since, self.relay_used) {
+                Due::Send => {}
+                Due::Wait => return Ok(Relayed::Idle),
+                Due::Nothing => {
+                    let check = Instant::now() >= self.next_settings;
+                    if check || (pending.is_some() && self.last_receipts.elapsed() >= RELAY_RETRY) {
+                        self.last_receipts = Instant::now();
+                        self.next_settings = Instant::now() + SETTINGS_EVERY;
+                        let (r, used) = self.relay.as_ref().unwrap().receipts()?;
+                        self.relay_used = used.or(self.relay_used);
+                        self.settle(conn, r)?;
+                    }
+                    return Ok(Relayed::Idle);
                 }
-                return Ok(Relayed::Idle);
             }
             let batch = db::ship_watermark(conn, COUNTER)? + 1;
             let mut body = body;
@@ -275,8 +337,14 @@ impl Shipper {
         db::set_ship_watermark(conn, COUNTER, batch)?;
         let receipts = match self.relay.as_ref().unwrap().send(&sealed)? {
             Sent::Full => return Ok(Relayed::Refused("the relay is full until the main machine collects".into())),
-            Sent::Stored(r) => r,
+            Sent::Stored(r, used) => {
+                self.relay_used = used.or(self.relay_used);
+                r
+            }
         };
+        self.relay_sent = Some(Instant::now());
+        self.relay_backlog = total >= limit;
+        self.relay_live = Some(live);
         conn.execute("INSERT OR REPLACE INTO relay_out(batch, marks, sent_at) VALUES (?1, ?2, ?3)",
                      quotavore_core::rusqlite::params![batch, Value::Object(marks).to_string(), now()])?;
         if due {
@@ -284,7 +352,7 @@ impl Shipper {
         }
         self.last_live = Some(Instant::now());
         self.settle(conn, receipts)?;
-        Ok(Relayed::Sent(total, total >= limit))
+        Ok(Relayed::Sent(total, total >= limit, due))
     }
 
     /// Rows after `from`, at most `limit`: (body, the watermarks it reaches, rows). The body says
@@ -715,5 +783,48 @@ mod tests {
         assert!(crate::hub::follows(Some(&m), &crate::hub::span(&_b2).unwrap().0));
         assert!(crate::hub::follows(None, &json!({ "limit_hits": 99 }).as_object().unwrap().clone()));
         assert!(!crate::hub::follows(Some(&Map::new()), &json!({ "limit_hits": 1 }).as_object().unwrap().clone()));
+    }
+
+    fn sessions(list: &[(&str, &str, bool)]) -> BTreeMap<String, (String, bool)> {
+        list.iter().map(|(id, st, i)| ((*id).to_owned(), ((*st).to_owned(), *i))).collect()
+    }
+
+    /// A machine paired through the relay shows a new session on the main machine within a
+    /// minute, sends the rest on a steady beat, and slows down as the box's day fills.
+    #[test]
+    fn a_new_session_goes_soon_and_the_rest_on_a_beat_that_slows_as_the_day_fills() {
+        let m = |s: u64| Some(Duration::from_secs(s * 60));
+        let a = sessions(&[("a", "busy", true)]);
+        let ab = sessions(&[("a", "busy", true), ("b", "idle", true)]);
+        let a_idle = sessions(&[("a", "idle", true)]);
+        // nothing new: nothing to send, however long ago the last batch went
+        assert_eq!(due(0, &a, Some(&a), false, false, m(600), Some(0)), Due::Nothing);
+        // just started: whatever there is goes at once
+        assert_eq!(due(0, &a, None, false, false, None, None), Due::Send);
+        // a session started: a minute after the last batch while the day has room
+        assert_eq!(due(0, &ab, Some(&a), false, false, Some(Duration::from_secs(30)), Some(10)), Due::Wait);
+        assert_eq!(due(0, &ab, Some(&a), false, false, m(1), Some(10)), Due::Send);
+        // later in the day, later
+        assert_eq!(due(0, &ab, Some(&a), false, false, m(1), Some(49)), Due::Send);
+        assert_eq!(due(0, &ab, Some(&a), false, false, m(4), Some(60)), Due::Wait);
+        assert_eq!(due(0, &ab, Some(&a), false, false, m(5), Some(60)), Due::Send);
+        assert_eq!(due(0, &ab, Some(&a), false, false, m(200), Some(90)), Due::Wait);
+        // a `claude -p` run doesn't hurry anything
+        let headless = sessions(&[("a", "busy", true), ("p", "busy", false)]);
+        assert_eq!(due(0, &headless, Some(&a), false, false, m(1), Some(10)), Due::Wait);
+        // new rows, or a session going idle: every 10 minutes, then 30, an hour, four
+        for (used, every) in [(Some(0), 10), (Some(49), 10), (None, 10), (Some(50), 30), (Some(70), 60), (Some(85), 240), (Some(100), 240)] {
+            assert_eq!(due(5, &a, Some(&a), false, false, m(every - 1), used), Due::Wait, "{used:?}");
+            assert_eq!(due(5, &a, Some(&a), false, false, m(every), used), Due::Send, "{used:?}");
+            assert_eq!(due(0, &a_idle, Some(&a), false, false, m(every - 1), used), Due::Wait, "{used:?}");
+            assert_eq!(due(0, &a_idle, Some(&a), false, false, m(every), used), Due::Send, "{used:?}");
+        }
+        // the first change after a quiet spell goes at once
+        assert_eq!(due(3, &a, Some(&a), false, false, m(15), Some(40)), Due::Send);
+        // a long history goes batch after batch
+        assert_eq!(due(2000, &a, Some(&a), false, true, Some(Duration::from_secs(1)), Some(60)), Due::Send);
+        // changed settings: as soon as a new session would
+        assert_eq!(due(0, &a, Some(&a), true, false, m(1), Some(10)), Due::Send);
+        assert_eq!(due(0, &a, Some(&a), true, false, Some(Duration::from_secs(5)), Some(10)), Due::Wait);
     }
 }

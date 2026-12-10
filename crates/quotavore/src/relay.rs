@@ -4,8 +4,8 @@
 //! - holds the relay's WebSocket open; the relay says when something arrives, and the socket
 //!   costs nothing while it waits. Without the socket it checks every 15 minutes, with it every
 //!   6 hours in case a notice was missed;
-//! - collects waiting batches at most every 30 minutes (each call uses part of the relay's shared
-//!   daily allowance), imports them like direct ones, and leaves each machine one sealed receipt
+//! - collects waiting batches soon after they arrive, less often as the box's day fills (each
+//!   call uses part of its daily allowance), imports them like direct ones, and leaves each machine one sealed receipt
 //!   saying how far the hub has everything from it (the machine moves its watermarks only then);
 //! - registers each paired machine's send key in the box (a hash of it, derived from the
 //!   machine's own key);
@@ -28,10 +28,14 @@ use quotavore_core::{code, db, paths};
 /// Checking on a timer: without the WebSocket, and with it (in case a notice was missed).
 const POLL: Duration = Duration::from_secs(15 * 60);
 const POLL_LIVE: Duration = Duration::from_secs(6 * 3600);
-/// Collecting at most this often: batches that arrive meanwhile are collected together.
-/// `QUOTAVORE_RELAY_GATHER_S` changes it for tests.
+/// Collecting at most this often: batches that arrive meanwhile are collected together. As soon as
+/// a machine sends a new session (`relay::pace`): a minute while the box's day has room, longer as
+/// it fills. `QUOTAVORE_RELAY_GATHER_S` fixes it for tests.
 fn gather() -> Duration {
-    Duration::from_secs(std::env::var("QUOTAVORE_RELAY_GATHER_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30 * 60))
+    match std::env::var("QUOTAVORE_RELAY_GATHER_S").ok().and_then(|v| v.parse().ok()) {
+        Some(s) => Duration::from_secs(s),
+        None => relay::pace(used_today()).0,
+    }
 }
 /// Pages one collection reads at most: the relay isn't trusted to stop.
 const MAX_PAGES: usize = 8;
@@ -96,9 +100,14 @@ static USED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1
 /// The UTC day it was said on: the relay's day starts over at midnight UTC.
 static USED_DAY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
-fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
+/// What the relay last said today's use is, if it said today.
+fn used_today() -> Option<i64> {
     let today = USED_DAY.load(std::sync::atomic::Ordering::Relaxed) == now().div_euclid(86_400);
-    let used = Some(USED.load(std::sync::atomic::Ordering::Relaxed)).filter(|u| *u >= 0 && today);
+    Some(USED.load(std::sync::atomic::Ordering::Relaxed)).filter(|u| *u >= 0 && today)
+}
+
+fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
+    let used = used_today();
     quotavore_core::connect::write_status(&quotavore_core::connect::hub_status_path(),
         &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "used_pct": used, "at": now() }));
 }
@@ -283,7 +292,7 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
                         report(true, None, collected);
                     }
                     if n > 0 {
-                        // soon, but not more often than every half hour
+                        // soon, but not more often than `gather`
                         let due = last_collect.map_or(Instant::now(), |t| (t + gather()).max(Instant::now()));
                         next_collect = next_collect.min(due);
                     }
@@ -313,9 +322,13 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
         }
         if Instant::now() >= next_collect {
             next_collect = Instant::now() + if ws.is_some() { POLL_LIVE } else { POLL };
-            last_collect = Some(Instant::now());
             match collect(&mut conn, &owner) {
-                Ok((n, more)) => {
+                Ok((n, more, took)) => {
+                    // the gap counts from a collect that took something: after one that found
+                    // nothing (at start, or a timed check), what arrives next is collected at once
+                    if took {
+                        last_collect = Some(Instant::now());
+                    }
                     if more {
                         next_collect = Instant::now() + Duration::from_secs(60);
                     }
@@ -412,7 +425,8 @@ const MAX_AGE_S: i64 = relay::EXPIRY_S + 86_400;
 
 /// Collect what's waiting (up to MAX_PAGES pages, each cut by size or by number of items), import
 /// it, confirm it. Returns rows imported, and whether more is waiting.
-pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
+/// Collect what waits: (rows imported, more waiting, any batch taken).
+pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool, bool)> {
     let (mut total, mut after) = (0, 0);
     for _ in 0..MAX_PAGES {
         let (items, more) = owner.fetch(after)?;
@@ -420,7 +434,7 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
         // so a relay that repeats itself can't keep this loop busy
         let items: Vec<_> = items.into_iter().filter(|(seq, _, _)| *seq > after).collect();
         if items.is_empty() {
-            return Ok((total, false));
+            return Ok((total, false, after > 0));
         }
         let page = take_page(conn, items, after, &mut |c, mid, name, body| crate::hub::import_batch(c, mid, name, body, None))?;
         total += page.total;
@@ -439,11 +453,11 @@ pub fn collect(conn: &mut Connection, owner: &Owner) -> Result<(usize, bool)> {
             return Err(e);
         }
         if !more || page.upto <= after {
-            return Ok((total, false));
+            return Ok((total, false, page.upto > 0));
         }
         after = page.upto;
     }
-    Ok((total, true))
+    Ok((total, true, true))
 }
 
 /// How a batch is imported (`hub::import_batch`; tests pass their own).
@@ -499,8 +513,8 @@ fn take_page(conn: &mut Connection, items: Vec<(i64, String, Vec<u8>)>, after: i
         let batch = body.get("batch").and_then(Value::as_i64).unwrap_or(0);
         let size = data.len() as u64;
         drop(data);
-        let mut try_import = |conn: &mut Connection| -> Option<Result<usize>> {
-            match import(conn, &mid, &name, &body) {
+        let mut try_import = |conn: &mut Connection, body: &Value| -> Option<Result<usize>> {
+            match import(conn, &mid, &name, body) {
                 Ok(n) => Some(Ok(n)),
                 Err(e) if crate::hub::transient(&e) => Some(Err(e)),
                 Err(e) => {
@@ -513,13 +527,23 @@ fn take_page(conn: &mut Connection, items: Vec<(i64, String, Vec<u8>)>, after: i
             Some((from, to)) => {
                 let stored = crate::hub::stored_marks(conn, &mid)?;
                 if crate::hub::nothing_new(stored.as_ref(), &to) {
-                    // the hub has all of it: confirmed again, nothing imported or counted
+                    // the hub has all its rows: confirmed again, nothing imported or counted. A
+                    // newer one (not a copy) still says which sessions run there now: a session
+                    // that started or went idle sends a batch with no rows
+                    if batch > last {
+                        let mut sessions = body.clone();
+                        sessions["tables"] = json!({});
+                        if let Some(Err(e)) = try_import(conn, &sessions) {
+                            page.stopped = Some(e);
+                            break;
+                        }
+                    }
                 } else if !crate::hub::follows(stored.as_ref(), &from) {
                     eprintln!("quotavore relay: a batch from {name} comes after one that never arrived; asking for it again");
                 } else if crate::hub::over_daily(&mid, size) {
                     eprintln!("quotavore relay: {name} sent its daily limit; the rest waits until tomorrow");
                 } else {
-                    match try_import(conn) {
+                    match try_import(conn, &body) {
                         Some(Ok(n)) => {
                             page.total += n;
                             crate::hub::count_sent(&mid, size);
@@ -544,7 +568,7 @@ fn take_page(conn: &mut Connection, items: Vec<(i64, String, Vec<u8>)>, after: i
                 eprintln!("quotavore relay: {name} sent its daily limit; the rest waits until tomorrow");
                 false
             }
-            None => match try_import(conn) {
+            None => match try_import(conn, &body) {
                 Some(Ok(n)) => {
                     page.total += n;
                     crate::hub::count_sent(&mid, size);
@@ -1095,6 +1119,38 @@ mod tests {
         let (seen, ver): (i64, String) = hub.query_row("SELECT last_seen, version FROM machines WHERE machine_id = ?1", [mid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((seen, ver.as_str()), (1, "v"));
         assert_eq!(crate::hub::stored_marks(&hub, mid).unwrap().unwrap()["limit_hits"], json!(2));
+    }
+
+    /// A session starting or going idle sends a batch with no new rows: the main machine takes
+    /// which sessions run there from it, though it has all the rows. A copy of an older batch
+    /// doesn't bring back sessions that have ended.
+    #[test]
+    fn a_batch_with_only_sessions_shows_them() {
+        let mut hub = temp_db("sessions");
+        let mid = "f6f6f6f6f6f6f6f6";
+        let k = machine(&hub, mid, "server", Some("{}"));
+        let t = now();
+        let with = |n: i64, sessions: Value| {
+            let body = json!({ "batch": n, "from": {}, "to": {}, "tables": {}, "live": sessions });
+            seal_json_z(&k, &aad("ingest", mid), &body, t)
+        };
+        let live = |hub: &Connection| -> Vec<(String, String)> {
+            hub.prepare("SELECT session_id, status FROM live WHERE machine = 'server' ORDER BY session_id").unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let s = |id: &str, st: &str| json!({ "pid": id.len() as i64 * 100 + id.as_bytes()[0] as i64, "session_id": id, "status": st, "kind": "interactive" });
+        let one = with(1, json!([s("a", "busy")]));
+        let page = take_page(&mut hub, vec![(1, mid.to_owned(), one.clone())], 0, &mut real).unwrap();
+        assert!(page.stopped.is_none());
+        assert_eq!(live(&hub), vec![("a".to_owned(), "busy".to_owned())]);
+        // a new session, the first idle
+        let two = with(2, json!([s("a", "idle"), s("b", "busy")]));
+        take_page(&mut hub, vec![(2, mid.to_owned(), two)], 1, &mut real).unwrap();
+        assert_eq!(live(&hub), vec![("a".to_owned(), "idle".to_owned()), ("b".to_owned(), "busy".to_owned())]);
+        // the relay hands over the first again: nothing changes
+        let page = take_page(&mut hub, vec![(3, mid.to_owned(), one)], 2, &mut real).unwrap();
+        assert_eq!(page.upto, 3);
+        assert_eq!(live(&hub).len(), 2);
     }
 
     /// A machine from before 0.6 (no marks) over its daily limit: its batch isn't named as dealt

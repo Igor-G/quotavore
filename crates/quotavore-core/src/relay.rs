@@ -496,6 +496,26 @@ impl Owner {
     }
 }
 
+/// How soon what's new goes through the box, by how much of its day is used (`u`, percent; `None`:
+/// the relay didn't say): (a Claude Code session the main machine hasn't seen, anything else). A
+/// machine waits that long after its last send; the main machine collects at most every first
+/// one. A batch costs the box about four calls and a dozen writes (the send, the collect and its
+/// done), so a new session shows on the main machine within a minute or two and the rest every
+/// 10 minutes while the day has room, and less often as it fills: the rest is left for the main
+/// machine's connection and machines joining. The relay's tests hold the worst day to it (three
+/// machines busy around the clock end a new box's day under 90%).
+pub fn pace(used: Option<i64>) -> (std::time::Duration, std::time::Duration) {
+    let (new, other) = match used {
+        // a relay that doesn't say
+        None => (120, 600),
+        Some(u) if u < 50 => (60, 600),
+        Some(u) if u < 70 => (300, 1800),
+        Some(u) if u < 85 => (1800, 3600),
+        Some(_) => (4 * 3600, 4 * 3600),
+    };
+    (std::time::Duration::from_secs(new), std::time::Duration::from_secs(other))
+}
+
 /// A machine's handle on its hub's box.
 pub struct Sender {
     pub url: String,
@@ -505,10 +525,16 @@ pub struct Sender {
 }
 
 pub enum Sent {
-    /// Stored; carries receipts that were waiting: [(seq, sealed)].
-    Stored(Vec<(i64, Vec<u8>)>),
+    /// Stored; carries receipts that were waiting: [(seq, sealed)], and how much of the box's day
+    /// is used (percent; a relay before 0.10.11 doesn't say).
+    Stored(Vec<(i64, Vec<u8>)>, Option<i64>),
     /// This machine (or the box) is at its cap: keep the data and try later.
     Full,
+}
+
+/// How much of the box's day is used, in percent, from a relay's answer.
+fn used_of(v: &Value) -> Option<i64> {
+    v.get("u").and_then(Value::as_i64).map(|u| u.clamp(0, 100))
 }
 
 fn receipts_of(v: &Value) -> Vec<(i64, Vec<u8>)> {
@@ -535,11 +561,14 @@ impl Sender {
         if r.status == 507 {
             return Ok(Sent::Full);
         }
-        Ok(Sent::Stored(receipts_of(&r.ok("the batch")?)))
+        let v = r.ok("the batch")?;
+        Ok(Sent::Stored(receipts_of(&v), used_of(&v)))
     }
 
-    pub fn receipts(&self) -> Result<Vec<(i64, Vec<u8>)>> {
-        Ok(receipts_of(&self.req("GET", "/receipts", None)?.ok("reading receipts")?))
+    /// The receipts waiting for this machine, and how much of the box's day is used.
+    pub fn receipts(&self) -> Result<(Vec<(i64, Vec<u8>)>, Option<i64>)> {
+        let v = self.req("GET", "/receipts", None)?.ok("reading receipts")?;
+        Ok((receipts_of(&v), used_of(&v)))
     }
 
     pub fn ack(&self, upto: i64) -> Result<()> {

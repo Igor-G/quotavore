@@ -881,15 +881,17 @@ Object per mailbox). Its plan and API are in that repo's PLAN.md. This replaces 
 relay from the transport list above.
 
 - **Relay first, direct as the fallback, then keep it locally.** A machine with `hub.relay` sends
-  there at most every 30 minutes while it has something new. If the relay is full (507) or
+  there on the pace below while it has something new. If the relay is full (507) or
   unreachable, it sends directly for the next 30 minutes, if it can reach the hub. If neither
   works the data stays in its database.
 - **Sized for the free plan.** One relay serves every Quotavore user from Cloudflare's free
-  allowance: 100,000 requests and 100,000 rows written a day, 5 GB stored. Machines send at most
-  every 30 minutes, the hub collects at most every 30 minutes (batches that arrive meanwhile are
-  collected together), and a batch costs the relay three rows written (stored, deleted, the
-  machine's receipt replaced). A user whose machines are busy 8 hours a day costs about 50 of
-  each, so a relay holds 1,000+ users. Boxes are capped (1,500 at 3 MiB each) to stay under 5 GB.
+  allowance: 100,000 requests and 100,000 rows written a day, 5 GB stored. Machines send on a pace
+  set by how much of their box's day is used (0.10.11, below), and the hub collects as often at
+  most (batches that arrive meanwhile are collected together). A batch costs the relay three calls
+  and about six rows written (stored, deleted, the machine's receipt replaced, the box's counters).
+  A user with one other machine busy 8 hours a day costs about 150 calls and 300 rows, so a relay
+  holds several hundred such users; past that the shared pool's limits hold, and machines wait or
+  send directly. Boxes are capped (1,500 at 3 MiB each) to stay under 5 GB.
 - **Watermarks move to the hub's marks, never past them.** Each batch says, per table, where it
   starts and ends (`from`, `to`). The hub keeps, per machine, how far it has everything
   (`machines.ship_marks`); it imports a batch only if it starts within that, then moves the marks
@@ -952,6 +954,29 @@ relay from the transport list above.
   for the answer every 3 s for 30 s, then every 15 s, and after three unanswered tries asks hourly;
   it waits out a relay that said wait. The agent's log lines carry the date and time. Tested with
   the relay's own code under wrangler dev, restarted every 75 s with a hub and a joining machine.
+- **What's new on another machine shows within a minute or two (0.10.11).** Machines used to send
+  through the relay at most every 30 minutes, and the hub to collect at most every 30 minutes, so a
+  session started on a server showed on the main machine up to an hour later. Now the relay's
+  answers to a send and to reading receipts carry `u` too, and both sides pace by it
+  (`relay::pace`): while under half the box's day is used, a Claude Code session the main machine
+  hasn't seen goes within a minute of the last send (a `claude -p` run doesn't hurry anything) and
+  everything else (new rows, a session going busy or idle, one ending) every 10 minutes; the first
+  change after a quiet spell goes at once. From 50% it's 5 and 30 minutes, from 70% 30 and 60, from
+  85% four hours, leaving the rest for the hub's connection and machines joining. The hub collects
+  at most every first one, counted from a collect that took something (one that found nothing, at
+  start or on a timer, doesn't hold up what arrives next). A batch with no new rows still carries the sessions, so the main
+  machine sees one start before its first prompt; the hub used to confirm such a batch without
+  looking inside (it brought no rows past the marks), so through the relay a session's start, or
+  its going idle, only showed once its next usage arrived. Now a batch newer than the last one
+  taken has its sessions taken whatever its rows; a copy of an older one changes nothing. The relay's tests hold the worst day to it: three
+  machines busy around the clock, the WebSocket dropping every 15 minutes, end a new box's day at
+  88%, each machine having sent about 60 times. Tested end to end with the relay's own code under
+  wrangler dev, a hub and a joined machine: a session running when the agent starts shows on the hub
+  after 1 s, one started after a quiet spell after 7 s, one started straight after a send after a
+  minute, and a session turning busy on the 10-minute beat, using 5% of a new box's day. `quotavore doctor` on a main machine that
+  only collects through the relay now says so (it used to say "standalone"), with the connection
+  and the day's use; on a machine paired through the relay it shows the last send, and a main
+  machine out of reach directly is no longer a warning there.
 - **Machines learn about the relay from every confirmation** (`relay` next to `urls`), so
   `quotavore relay enable` reaches existing machines without re-pairing, and `disable` stops them.
 - **Only at relay.quotavore.com.** The Worker has no workers.dev or preview address, so every

@@ -283,8 +283,9 @@ quotavore relay enable     # on the main machine
 ```
 
 This creates a mailbox on [relay.quotavore.com](https://github.com/Igor-G/quotavore-relay), a small
-open-source service on Cloudflare. Paired machines then send there first, at most every 30
-minutes, and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
+open-source service on Cloudflare. Paired machines then send there first: a new Claude Code session
+shows on the main machine within a minute or two, everything else every 10 minutes (less often late
+on a busy day, to stay within the relay's daily allowance), and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
 
 - **What the relay sees:** sealed batches, a mailbox id that says nothing about you, each machine's random id, sizes and
   times. Batches are encrypted with each machine's own key before they leave it, and the relay

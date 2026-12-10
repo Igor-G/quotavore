@@ -95,8 +95,12 @@ pub fn spawn(cfg: &Value, local: String) {
 
 /// What the app shows about the relay: live (WebSocket open) or checking on a timer, the last
 /// error, and when it last collected.
-/// How much of today's allowance the relay last said the box has used, in percent (-1: not known).
+/// How much of today's allowance the relay last said the box has used, in percent (-1: not known),
+/// or how hard the whole relay's day is being spent, whichever is more (`u`): what machines pace by.
 static USED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// The box's own use of today's allowance (`o`, from relays since 0.10.15's; -1: not said), for
+/// showing: `USED` above it means the relay as a whole is busy.
+static OWN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// The UTC day it was said on: the relay's day starts over at midnight UTC.
 static USED_DAY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
@@ -107,25 +111,36 @@ fn used_today() -> Option<i64> {
 }
 
 fn report(live: bool, error: Option<&str>, collected: Option<i64>) {
-    let used = used_today();
+    let pace = used_today();
+    let own = pace.and(Some(OWN.load(std::sync::atomic::Ordering::Relaxed)).filter(|o| *o >= 0)).or(pace);
     quotavore_core::connect::write_status(&quotavore_core::connect::hub_status_path(),
-        &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "used_pct": used, "at": now() }));
+        &serde_json::json!({ "live": live, "error": error, "collected_at": collected, "used_pct": own, "pace_pct": pace, "at": now() }));
 }
 
-/// Notes what the relay said the box has used today; says so in the log when it passes 50% and 80%.
-/// True if it changed.
-fn note_used(u: i64) -> bool {
+/// Notes what the relay said the box has used today (`u`, and `o` when it says), and says so in the
+/// log when the box's own use passes 50% and 80%, or the relay as a whole gets busy. True if it
+/// changed.
+fn note_used(u: i64, own: Option<i64>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     let day = now().div_euclid(86_400);
-    let old = if USED_DAY.swap(day, std::sync::atomic::Ordering::Relaxed) == day { USED.swap(u, std::sync::atomic::Ordering::Relaxed) } else {
-        USED.store(u, std::sync::atomic::Ordering::Relaxed);
-        0
+    let (old, old_own) = if USED_DAY.swap(day, Relaxed) == day {
+        (USED.swap(u, Relaxed), OWN.swap(own.unwrap_or(-1), Relaxed))
+    } else {
+        USED.store(u, Relaxed);
+        OWN.store(own.unwrap_or(-1), Relaxed);
+        (0, 0)
     };
+    // what the box itself has used: `u` itself from a relay that doesn't say
+    let (shown, was) = (own.unwrap_or(u), if own.is_some() { old_own } else { old });
     for mark in [50, 80] {
-        if u >= mark && old < mark && old >= 0 {
-            eprintln!("quotavore relay: {u}% of today's relay allowance used (it starts over at {})", reset_at());
+        if shown >= mark && was < mark && was >= 0 {
+            eprintln!("quotavore relay: {shown}% of today's relay allowance used (it starts over at {})", reset_at());
         }
     }
-    old != u
+    if own.is_some_and(|o| o < 50) && u >= 50 && old < 50 {
+        eprintln!("quotavore relay: the relay is busy today, so machines send less often");
+    }
+    old != u || old_own != own.unwrap_or(-1)
 }
 
 /// When the relay's day starts over (midnight UTC), local time.
@@ -292,8 +307,8 @@ fn run(owner: Owner, invite: Option<quotavore_core::enroll::HubInvite>, local: S
         }
         match ws.as_mut() {
             Some(s) => match s.next() {
-                Ok(Some((n, e, u))) => {
-                    if u.is_some_and(note_used) {
+                Ok(Some((n, e, u, own))) => {
+                    if u.is_some_and(|u| note_used(u, own)) {
                         report(true, None, collected);
                     }
                     if n > 0 {
@@ -956,15 +971,15 @@ impl Socket {
 
     /// The next notice: Some((batches waiting, join requests waiting)), or None when nothing came
     /// within a tick.
-    /// The relay's next message: items waiting, invite requests waiting, and the box's use of
-    /// today's allowance in percent (relays from before it was sent leave it out).
-    fn next(&mut self) -> Result<Option<(i64, i64, Option<i64>)>> {
+    /// The relay's next message: items waiting, invite requests waiting, what to pace by (`u`), and
+    /// the box's own use of today's allowance (`o`), in percent (older relays leave them out).
+    fn next(&mut self) -> Result<Option<(i64, i64, Option<i64>, Option<i64>)>> {
         match self.0.read() {
             Ok(tungstenite::Message::Text(t)) => {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
                 let get = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
-                let used = v.get("u").and_then(Value::as_i64).filter(|u| (0..=100).contains(u));
-                Ok(v.is_object().then(|| (get("n"), get("e"), used)))
+                let pct = |k: &str| v.get(k).and_then(Value::as_i64).filter(|u| (0..=100).contains(u));
+                Ok(v.is_object().then(|| (get("n"), get("e"), pct("u"), pct("o"))))
             }
             Ok(tungstenite::Message::Close(_)) => anyhow::bail!("closed by the relay"),
             Ok(_) => Ok(None),
@@ -1034,6 +1049,9 @@ pub fn status() -> Result<()> {
         if let (Some(u), Some(at)) = (st.get("used_pct").and_then(Value::as_i64), st.get("at").and_then(Value::as_i64)) {
             if today(at) {
                 println!("today it has used {u}% of its relay allowance (starts over at {}).", reset_at());
+                if st.get("pace_pct").and_then(Value::as_i64).is_some_and(|p| p >= 50 && p > u) {
+                    println!("the relay is busy today, so machines send less often.");
+                }
             }
         }
     }

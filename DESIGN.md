@@ -1005,6 +1005,20 @@ relay from the transport list above.
   once; Windows machines get no button. Asking isn't a new kind of trust: the main machine could
   already turn `update.auto` on for every machine, and what's installed is the same
   release from GitHub, checked against its checksums, never anything the main machine supplies.
+- **A busy relay slows everyone a little instead of refusing anyone (relay, 2026-12-10).** The
+  relay's free-plan budget is shared, but machines paced only by their own box's day, so a full
+  relay refused everyone for the rest of the UTC day at once. Simulated over a day (users across
+  time zones, 1 to 3 machines each in use 8 hours, 0.10.14's costs), that came at about 200 users,
+  and at about 100 in a launch week, when boxes younger than 7 days could have only 30% of it.
+  Now the budget tells each box with every grant how hard the day is being spent (the share used
+  against the share of the day gone, `load` in the relay's budget.ts), and the box answers `u` as
+  the larger of that and its own share, so machines from 0.10.11 slow down by themselves: every
+  30 minutes from 80% of the pace that would spend the day exactly, hourly at it. New boxes may
+  have everything older boxes won't need (all but a quarter more than they had the day before), or
+  their 30% if that's more. In the same simulation 200 users get news every 15 minutes or so and
+  300 every half hour, none refused, and older users are never refused in a wave of new ones. The
+  relay also says the box's own share (`o`): the app and `quotavore doctor` show that as the box's
+  use, and say when the relay is busy.
 - **Fewer relay calls (0.10.14).** Measured against the relay's own code, a round (a machine's
   batch, collected and confirmed) cost a box about 3.4 calls and 6.4 rows written, and an idle
   machine with a Claude Code session open kept paying it: its status line writes a reading a minute,

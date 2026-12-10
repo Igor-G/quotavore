@@ -197,6 +197,10 @@ fn relay_hub_checks(o: &crate::relay::Owner, checks: &mut Vec<Check>) {
     if let Some(u) = st.get("used_pct").and_then(Value::as_i64) {
         checks.push(check(if u >= 85 { Level::Warn } else { Level::Info }, format!("today the relay box has used {u}% of its allowance"))
             .detail("machines send less often as it fills; it starts over at midnight UTC"));
+        if st.get("pace_pct").and_then(Value::as_i64).is_some_and(|p| p >= 50 && p > u) {
+            checks.push(check(Level::Info, "the relay is busy today, so machines send less often")
+                .detail("it's shared: when it's used faster than its day can last, every box slows down a little"));
+        }
     }
 }
 

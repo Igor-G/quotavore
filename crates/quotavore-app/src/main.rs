@@ -537,7 +537,9 @@ fn quit(app: AppHandle) {
 
 // ---- tray -----------------------------------------------------------------------------
 
-/// "12% · 57%": 5-hour window, then week. "–" until the status line has reported.
+/// "12% · 57%": 5-hour window, then week. "–" until the status line has reported. A plan
+/// without a 5-hour limit (Ultra) shows the week alone. Returns the title, the share the icon
+/// shows eaten (the 5-hour window, else the week), and the tooltip.
 fn tray_text(conn: &quotavore_core::rusqlite::Connection) -> (String, Option<f64>, String) {
     let now = chrono::Utc::now().timestamp();
     let ws = calib::windows(conn, now);
@@ -549,14 +551,18 @@ fn tray_text(conn: &quotavore_core::rusqlite::Connection) -> (String, Option<f64
             .unwrap_or_default()
     };
     let (five, week) = (get("5h"), get("week"));
+    if five.is_none() && week.is_some() && quotavore_core::limits::no_five(conn) {
+        let tip = format!("Quotavore: week {}{}; no 5-hour limit on your plan", fmt(week), at(week));
+        return (fmt(week), week.map(|w| w.pct), tip);
+    }
     let tip = format!("Quotavore: 5-hour window {}{}, week {}{}", fmt(five), at(five), fmt(week), at(week));
     (format!("{} · {}", fmt(five), fmt(week)), five.map(|w| w.pct), tip)
 }
 
 fn refresh_tray(app: &AppHandle, conn: &quotavore_core::rusqlite::Connection) {
     let Some(tray) = app.tray_by_id("main") else { return };
-    let (title, five, tip) = tray_text(conn);
-    let icon = gauge::icon(five.unwrap_or(0.0));
+    let (title, eaten, tip) = tray_text(conn);
+    let icon = gauge::icon(eaten.unwrap_or(0.0));
     #[cfg(target_os = "macos")]
     let _ = tray.set_icon_templated(Some(icon));
     #[cfg(not(target_os = "macos"))]

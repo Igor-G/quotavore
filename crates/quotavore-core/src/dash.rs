@@ -30,6 +30,10 @@ pub struct Meter {
     pub projected_pct: Option<f64>,
     /// when it would reach 100% at that rate (only if before the reset)
     pub limit_at: Option<i64>,
+    /// when the plan's limits changed inside this window (an upgrade, a reset by Anthropic): it
+    /// counts from then (`starts_at` is the same time)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<i64>,
 }
 
 #[derive(Serialize, Debug, Default, Clone)]
@@ -153,6 +157,9 @@ pub struct Snapshot {
     pub calibration: Option<Calibration>,
     /// windows that already reset, newest first (open one with `window_usage`)
     pub history: BTreeMap<&'static str, Vec<Period>>,
+    /// the plan has no 5-hour limit (Ultra): the latest response a session showed had only the
+    /// weekly one, so a missing 5-hour meter isn't waiting for a reading
+    pub no_five: bool,
     pub today_usd: f64,
     pub week_usd: f64,
     pub machines: Vec<Machine>,
@@ -345,12 +352,14 @@ fn meter(conn: &Connection, w: &calib::Window, rate: Option<&calib::Rate>, now: 
     let recent_usd = spend_between(conn, now - lookback, now + 60);
     let (mut projected, mut limit_at) = (None, None);
     let elapsed = now - w.start();
+    // shorter than its length when the plan's limits changed inside it
+    let len = w.resets_at - w.start();
     if w.tracked_usd > 0.0 && w.pct > 0.0 && elapsed >= 900 {
         let recent_rate = w.pct * (recent_usd / w.tracked_usd) / lookback as f64; // pts per second
         let left = (w.resets_at - now).max(0) as f64;
         // Early on, a burst of 30 minutes said "on pace for 69%" at 7%. Wait for a fifth
         // of the window, and average the recent rate with the window's own so far.
-        if elapsed * 5 >= w.len_s {
+        if elapsed * 5 >= len {
             let rate = (recent_rate + w.pct / elapsed as f64) / 2.0;
             projected = Some(w.pct + rate * left);
         }
@@ -372,6 +381,7 @@ fn meter(conn: &Connection, w: &calib::Window, rate: Option<&calib::Rate>, now: 
         tracked_usd: w.tracked_usd,
         projected_pct: projected,
         limit_at,
+        changed_at: w.changed_at(),
     }
 }
 
@@ -522,7 +532,7 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         let past = calib::history(conn, name, now, if name == "5h" { 36 } else { 12 });
         history.insert(name, past.iter().map(|w| Period {
             start: w.start(),
-            end: w.resets_at,
+            end: w.end(),
             pct: (w.samples > 0).then_some(w.pct),
             usd: w.tracked_usd,
         }).collect());
@@ -658,6 +668,7 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         alert,
         calibration: rate.as_ref().map(Calibration::from),
         history,
+        no_five: crate::limits::no_five(conn),
         today_usd: spend_between(conn, midnight, now + 60),
         week_usd: spend_between(conn, now - 7 * 86400, now + 60),
         machines,
@@ -709,10 +720,11 @@ impl From<&calib::Rate> for Calibration {
     }
 }
 
-/// A plan window that already reset.
+/// A plan window that already reset (or the part of one before the plan's limits changed).
 #[derive(Serialize, Debug, Clone)]
 pub struct Period {
     pub start: i64,
+    /// its reset, or the limit change that cut it short: what `window_usage` takes
     pub end: i64,
     /// highest meter reading; None for weeks from before the first reading
     pub pct: Option<f64>,
@@ -737,7 +749,7 @@ pub struct WindowUsage {
 pub fn window_usage(conn: &Connection, name: &str, end: i64, now: i64) -> Result<WindowUsage> {
     let mut w = calib::history(conn, name, now, if name == "5h" { 400 } else { 60 })
         .into_iter()
-        .find(|w| w.resets_at == end)
+        .find(|w| w.end() == end)
         .ok_or_else(|| anyhow::anyhow!("no {name} window ending at {end}"))?;
     let rate = calib::rate(conn, now);
     calib::price(conn, rate.as_ref(), &mut w, now);

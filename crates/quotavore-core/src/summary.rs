@@ -36,7 +36,7 @@ fn money(x: f64) -> String {
 pub fn week(conn: &Connection, back: usize, now: i64) -> Option<Week> {
     let past = calib::history(conn, "week", now, back.max(1));
     let w = past.get(back.max(1) - 1)?;
-    let u = dash::window_usage(conn, "week", w.resets_at, now).ok()?;
+    let u = dash::window_usage(conn, "week", w.end(), now).ok()?;
     let mut lines = Vec::new();
     lines.push(match u.pct {
         Some(p) => format!("{}% of your weekly limit ({} at list price).", p.round(), money(u.tracked_usd)),
@@ -73,7 +73,7 @@ pub fn week(conn: &Connection, back: usize, now: i64) -> Option<Week> {
         let pct = pt.map(|p| format!(", up to {:.0}% of a week", s / p)).unwrap_or_default();
         lines.push(format!("Biggest saving left: {} (≈{}/wk{pct}).", f.title.split(':').next().unwrap_or(&f.title), money(s)));
     }
-    Some(Week { start: w.start(), end: w.resets_at, pct: u.pct, usd: u.tracked_usd, lines })
+    Some(Week { start: w.start(), end: w.end(), pct: u.pct, usd: u.tracked_usd, lines })
 }
 
 /// Called by the agent: once per week, right after it resets, the summary as a notification.

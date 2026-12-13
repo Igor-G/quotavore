@@ -875,7 +875,9 @@ pub fn tidy_db(conn: &Connection, now: i64, ships: bool, detail_days: i64, settl
         rusqlite::params![(now - RAW_DAYS * DAY) * 1000, upto],
     )?;
     // within a window the meter only climbs, so the last reading of each minute keeps its shape;
-    // the first of each window keeps where it started (calib reads MIN and MAX per window)
+    // the first of each window keeps where it started (calib reads MIN and MAX per window). Where
+    // the plan's limits changed inside a window is kept apart (limit_changes), found long before
+    // readings are this old.
     t.meter_thinned = conn.execute(
         "DELETE FROM meter WHERE ts_ms < ?1 AND rowid <= ?2 AND rowid NOT IN (
              SELECT MAX(rowid) FROM meter WHERE ts_ms < ?1 GROUP BY machine, five_reset, week_reset, ts_ms / 60000

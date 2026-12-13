@@ -39,6 +39,18 @@ CREATE TABLE IF NOT EXISTS meter (
     raw_rate_limits TEXT, raw_prompt_cache TEXT
 );
 CREATE INDEX IF NOT EXISTS meter_ts ON meter(ts_ms);
+-- the plan's limits changing inside a window (an upgrade, a reset by Anthropic): when, what the
+-- window read before, and what it has read since (pct NULL: the window went away). Each machine
+-- finds these in its own readings (limits.rs), so they aren't sent anywhere.
+CREATE TABLE IF NOT EXISTS limit_changes (
+    kind TEXT NOT NULL, resets_at INTEGER NOT NULL, at_ms INTEGER NOT NULL,
+    machine TEXT, session_id TEXT, before_pct REAL NOT NULL, pct REAL,
+    PRIMARY KEY (kind, resets_at, at_ms)
+);
+-- how far limits.rs has read the meter table, and what it remembers (one row)
+CREATE TABLE IF NOT EXISTS limit_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1), rowid_seen INTEGER NOT NULL, clock_ms INTEGER NOT NULL, state TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS limit_hits (
     ts TEXT, session_id TEXT, kind TEXT, status TEXT, resets_at INTEGER, overage TEXT,

@@ -15,7 +15,8 @@ asks GitHub for the latest release number, with nothing about you in it (`quotav
 off` stops it).
 
 - **Plan meter with pace.** Your 5-hour and weekly limits in the menu bar, with a warning when you're
-  on track to hit one before it resets.
+  on track to hit one before it resets. When your plan changes mid-window (say Max to Ultra), the meter
+  follows the new limits from the first response that shows them.
 - **Every session, every machine.** Cost per session, project, model, subagent, skill and MCP server,
   including headless (`claude -p`) and SDK runs. Other machines can send their usage to your main one.
 - **Who used the limit.** Which sessions ate the current window, and which ones ate the windows that

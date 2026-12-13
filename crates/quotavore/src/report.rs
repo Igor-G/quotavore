@@ -43,31 +43,28 @@ pub fn report(days: i64) -> Result<()> {
     // ---- plan meter -------------------------------------------------------------
     // Each session's status line carries the limits from ITS OWN last API response,
     // so idle sessions report stale, lower values. Usage within a window never goes
-    // down, so the true reading is the MAX across samples with the same reset time.
+    // down, so the true reading is the MAX across samples with the same reset time,
+    // counted from the last time the plan's limits changed inside it (limits.rs).
     println!("PLAN METER (from the status line; account-wide, includes claude.ai chat)");
     let iso = |epoch_s: i64| {
         Utc.timestamp_opt(epoch_s, 0).single().unwrap_or_default().to_rfc3339_opts(SecondsFormat::Millis, true)
     };
     let now_s = Utc::now().timestamp();
-    let mut windows: Vec<(&str, i64, f64, i64)> = Vec::new(); // (name, reset, pct, length_s)
-    for (name, pct_col, reset_col, len) in
-        [("5h", "five_pct", "five_reset", 5 * 3600), ("week", "week_pct", "week_reset", 7 * 86400)]
-    {
-        let sql = format!(
-            "SELECT {reset_col}, MAX({pct_col}), MIN({pct_col}), COUNT(*) FROM meter
-             WHERE {pct_col} IS NOT NULL AND {reset_col} > ?1
-             GROUP BY {reset_col} ORDER BY {reset_col} DESC LIMIT 1"
-        );
-        let row = conn.query_row(&sql, [now_s], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?))
-        });
-        match row {
-            Ok((reset, max, min, n)) => {
-                let stale = if min < max { format!("  ({n} samples; idle sessions reported as low as {min:.0}%)") } else { String::new() };
-                println!("  {name:<5}: {max:.0}%  resets {}{stale}", when(reset));
-                windows.push((name, reset, max, len));
+    let current = quotavore_core::calib::windows(&conn, now_s);
+    let mut windows: Vec<(&str, i64, f64)> = Vec::new(); // (name, start, pct)
+    for name in ["5h", "week"] {
+        match current.iter().find(|w| w.name == name) {
+            Some(w) => {
+                let note = match w.changed_at() {
+                    Some(t) => format!("  (the plan's limits changed {}: counted from then)", when(t)),
+                    None if w.min_pct < w.pct => format!("  ({} samples; idle sessions reported as low as {:.0}%)", w.samples, w.min_pct),
+                    None => String::new(),
+                };
+                println!("  {name:<5}: {:.0}%  resets {}{note}", w.pct, when(w.resets_at));
+                windows.push((name, w.start(), w.pct));
             }
-            Err(_) => println!("  {name:<5}: -  (no live sample yet: send any message in Claude Code)"),
+            None if name == "5h" && quotavore_core::limits::no_five(&conn) => println!("  {name:<5}: -  (no 5-hour limit on your plan)"),
+            None => println!("  {name:<5}: -  (no live sample yet: send any message in Claude Code)"),
         }
     }
 
@@ -75,15 +72,14 @@ pub fn report(days: i64) -> Result<()> {
     // (other machines, claude.ai chat) also moves the meter, so this is a LOWER
     // bound on what 1% is worth.
     let mut per_pct: Vec<(&str, i64, f64, f64)> = Vec::new(); // (name, window start, $ per 1%, pct)
-    for (name, reset, pct, len) in &windows {
-        let start = reset - len;
+    for &(name, start, pct) in &windows {
         let spent: f64 = conn.query_row(
             "SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [iso(start)], |r| r.get(0))?;
-        if *pct >= 1.0 && spent > 0.0 {
+        if pct >= 1.0 && spent > 0.0 {
             let v = spent / pct;
             println!("  {name:<5}: {} tracked here this window -> 1% >= ~{}, full window >= ~{} at list price",
                      money(spent), money(v), money(v * 100.0));
-            per_pct.push((name, start, v, *pct));
+            per_pct.push((name, start, v, pct));
         }
     }
 

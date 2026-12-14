@@ -442,13 +442,18 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
         tx.commit()?;
 
         // a remote machine's fresher reading lifts the shared meter every local status line shows
-        if let Some(rows) = batch.get("tables").and_then(|t| t.get("meter")).and_then(Value::as_array) {
+        if let Some(rows) = batch.get("tables").and_then(|t| t.get("meter")).and_then(Value::as_array).filter(|r| !r.is_empty()) {
             let t = now();
             // only plausible readings (the same check as the import): a reading from the future, or
             // a window resetting further ahead than its length, would stick on every status line
             for r in rows.iter().filter_map(Value::as_object).filter_map(|r| db::plausible_meter(r, t)) {
                 let s = meter::MeterSample {
                     ts_ms: r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0),
+                    // which session showed it, and its cost: a session that just got a response can
+                    // say the plan's limits changed (meter::Current)
+                    machine: name.to_owned(),
+                    session_id: r.get("session_id").and_then(Value::as_str).map(str::to_owned),
+                    session_cost: r.get("session_cost").and_then(Value::as_f64),
                     five_pct: r.get("five_pct").and_then(Value::as_f64),
                     five_reset: r.get("five_reset").and_then(Value::as_i64),
                     week_pct: r.get("week_pct").and_then(Value::as_f64),
@@ -456,6 +461,9 @@ pub(crate) fn import_batch(conn: &mut Connection, mid: &str, name: &str, batch: 
                     ..Default::default()
                 };
                 meter::Current::update_file_remote(&paths::current_meter(), &s, now());
+            }
+            if let Err(e) = quotavore_core::limits::refresh(conn) {
+                eprintln!("quotavore hub: limit changes: {e:#}");
             }
         }
         Ok(n)

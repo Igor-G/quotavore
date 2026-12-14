@@ -94,6 +94,10 @@ function renderMeters(s) {
   const stale = s.meter_age_s != null && s.meter_age_s > 1800 ? ` · reading from ${ago(s.meter_age_s)}` : "";
   $("#meters").innerHTML = ["5h", "week"].map((k) => {
     const m = by[k];
+    if (!m && k === "5h" && s.no_five) {
+      return `<div class="meter"><span class="name">${names[k]}</span><span class="pct">–</span>
+        <div class="bar"></div><span class="line">No 5-hour limit</span><span class="sub">Your plan has only the weekly limit</span></div>`;
+    }
     if (!m) {
       return `<div class="meter"><span class="name">${names[k]}</span><span class="pct">–</span>
         <div class="bar"></div><span class="line">No reading yet</span><span class="sub">Send a message in Claude Code</span></div>`;
@@ -105,7 +109,8 @@ function renderMeters(s) {
     if (m.limit_at) line = `<span class="status crit">Runs out ~${clock(m.limit_at)}</span>`;
     else if (p != null && p >= 90) line = `<span class="status warn">On pace for ${Math.round(p)}%</span>`;
     else if (p != null) line = `On pace for ${Math.round(p)}%`;
-    const resets = `resets ${short(m.resets_at, s.now)}`;
+    // the plan's limits changed inside this window (an upgrade): it counts from then
+    const resets = `resets ${short(m.resets_at, s.now)}${m.changed_at ? ` · limits changed ${short(m.changed_at, s.now)}` : ""}`;
     const detail = [`resets in ${dur(m.resets_at - s.now)}`, m.usd_per_pct ? `1% ≈ ${money(m.usd_per_pct)} at list price` : "",
       m.untracked_pct >= 1 ? `≈${Math.round(m.untracked_pct)}% from outside Claude Code` : ""].filter(Boolean).join(" · ");
     const proj = p != null && !m.limit_at ? `<div class="proj" style="left:calc(${Math.min(p, 100)}% - 1px)"></div>` : "";

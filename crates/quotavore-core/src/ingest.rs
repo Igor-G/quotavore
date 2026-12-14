@@ -260,7 +260,14 @@ impl Ingestor {
     /// read once more and deleted when nothing has written to it for a minute (a status line that
     /// opened it just before the move still writes there).
     pub fn ingest_spool(&mut self) -> Result<Stats> {
-        self.ingest_spool_at(&paths::meter_spool(), &paths::meter_spool_old(), SPOOL_ROTATE)
+        let st = self.ingest_spool_at(&paths::meter_spool(), &paths::meter_spool_old(), SPOOL_ROTATE)?;
+        // a reading well below the window may say the plan's limits changed
+        if st.meter_samples > 0 {
+            if let Err(e) = crate::limits::refresh(&self.conn) {
+                eprintln!("quotavore agent: limit changes: {e:#}");
+            }
+        }
+        Ok(st)
     }
 
     fn ingest_spool_at(&mut self, path: &Path, old: &Path, rotate: u64) -> Result<Stats> {

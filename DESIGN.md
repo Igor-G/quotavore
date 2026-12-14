@@ -162,6 +162,26 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   last API response; idle sessions report lower values than active ones for the same window, and
   drop a window entirely once its reset passes. Rule: **true reading = MAX(pct) over samples with the
   same `resets_at`.** Values are integers.
+- **Except when the plan's limits change inside a window.** Going from Max to Ultra mid-week, the busy
+  session's next response said week 0% (it had said 94% two minutes before) under the same `resets_at`,
+  and had no `five_hour` window at all: usage starts again on the new plan, and Ultra has no 5-hour
+  limit. MAX alone kept showing 94% (and 99% of a 5-hour window that no longer existed) for days. A
+  session can't show less than it did unless that happens, and an idle session repeats the same numbers,
+  so the rule is: a reading at least 5 points below where the window stood 10 minutes before, from a
+  session whose cost or limits moved since it last showed (it just got a response), is a **limit
+  change**. Ten minutes is the longest a response takes, and a response carries the numbers from when
+  its request went out: on a busy 5-hour window a slow one trails the others by several points, which
+  isn't a change, and for ten minutes after a change an answer near the old number is ignored. The
+  window counts again from that reading, and from then on only such fresh readings count in it (an idle
+  session would bring the old number back). A fresh response with `seven_day` and no `five_hour` means
+  the plan has no 5-hour limit. A session's first reading isn't fresh: after a plugin update, sessions
+  idle for days start showing up with numbers from then. Over the 9,484 readings of the week it happened
+  in, fresh readings were never more than a point behind the window, and the rule finds exactly the one
+  change. The status line keeps each session's last numbers in `meter.current.json`; the agent runs the
+  stored readings through the same rules (`limits.rs`) and keeps the changes in `limit_changes` (the
+  status line's file takes from them a change it doesn't know, such as one from before this version). A
+  window then counts from its latest change: its reading, its spend and pace, "who used it", and the
+  price of a point, learned only from windows that opened after the change.
 - **Calibration is a lower bound.** Tracked spend ÷ meter % under-estimates what 1% is worth, because
   untracked use (other machines, claude.ai chat) also moves the meter. Per-session "points" are therefore an
   upper bound until other machines are tracked.

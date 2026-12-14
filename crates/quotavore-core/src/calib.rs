@@ -28,11 +28,26 @@ pub struct Window {
     pub tracked_usd: f64,
     /// that spend in meter points, priced per kind of work (`price`); None until priced
     pub tracked_pts: Option<f64>,
+    /// when it opened, or when the plan's limits last changed inside it (`limits`): the
+    /// meter counts from then
+    pub start_at: i64,
+    /// when it closes: its reset, or for the part of a window before a limit change, the change
+    pub end_at: i64,
 }
 
 impl Window {
+    fn new(name: &'static str, resets_at: i64, len_s: i64, pct: f64, min_pct: f64, samples: i64) -> Self {
+        Window { name, resets_at, len_s, pct, min_pct, samples, tracked_usd: 0.0, tracked_pts: None, start_at: resets_at - len_s, end_at: resets_at }
+    }
     pub fn start(&self) -> i64 {
-        self.resets_at - self.len_s
+        self.start_at
+    }
+    pub fn end(&self) -> i64 {
+        self.end_at
+    }
+    /// When the plan's limits changed inside it, if they did: it counts from then.
+    pub fn changed_at(&self) -> Option<i64> {
+        (self.start_at != self.resets_at - self.len_s).then_some(self.start_at)
     }
     /// Lower bound on $ per 1% (None until the meter shows at least 1%).
     pub fn usd_per_pct(&self) -> Option<f64> {
@@ -80,10 +95,18 @@ pub fn windows(conn: &Connection, now_s: i64) -> Vec<Window> {
         let Ok((resets_at, pct, min_pct, samples)) = found else {
             continue;
         };
-        let tracked_usd = conn
-            .query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [iso(resets_at - len_s)], |r| r.get(0))
+        let mut w = Window::new(name, resets_at, len_s, pct, min_pct, samples);
+        // the plan's limits changed inside it: it counts from then, and may have gone away
+        // (no 5-hour limit on the new plan)
+        if let Some(e) = crate::limits::epochs(conn, name, resets_at).pop() {
+            let Some(pct) = e.pct else { continue };
+            w.pct = pct;
+            w.start_at = e.at().max(w.start_at);
+        }
+        w.tracked_usd = conn
+            .query_row("SELECT COALESCE(SUM(cost),0) FROM requests WHERE ts >= ?1", [iso(w.start())], |r| r.get(0))
             .unwrap_or(0.0);
-        out.push(Window { name, resets_at, len_s, pct, min_pct, samples, tracked_usd, tracked_pts: None });
+        out.push(w);
     }
     out
 }
@@ -91,27 +114,59 @@ pub fn windows(conn: &Connection, now_s: i64) -> Vec<Window> {
 /// Windows that have already reset, newest first. 5h windows come from meter readings
 /// only (a window opens with the first message after a reset, so it can't be guessed);
 /// weekly resets keep a fixed schedule, so weeks before the first reading are inferred
-/// back to the first tracked request, with `samples == 0` (no meter reading).
+/// back to the first tracked request, with `samples == 0` (no meter reading). A window the
+/// plan's limits changed in comes as one part per change (each with its own `end`), the
+/// newest first: the parts of the current window that ended at a change too. A part after
+/// which the window went away isn't there.
 pub fn history(conn: &Connection, name: &str, now_s: i64, limit: usize) -> Vec<Window> {
     let (name, pct_col, reset_col, len_s) = match name {
         "5h" => ("5h", "five_pct", "five_reset", 5 * 3600),
         "week" => ("week", "week_pct", "week_reset", 7 * 86400),
         _ => return Vec::new(),
     };
+    // the current window too (the first rows): its part before a limit change has ended
     let sql = format!(
         "SELECT {reset_col}, MAX({pct_col}), MIN({pct_col}), COUNT(*) FROM meter
-         WHERE {pct_col} IS NOT NULL AND {reset_col} <= ?1
-         GROUP BY {reset_col} ORDER BY {reset_col} DESC LIMIT ?2"
+         WHERE {pct_col} IS NOT NULL
+         GROUP BY {reset_col} ORDER BY {reset_col} DESC LIMIT ?1"
     );
-    let mut out: Vec<Window> = conn
+    let read: Vec<Window> = conn
         .prepare(&sql)
         .and_then(|mut q| {
-            q.query_map(rusqlite::params![now_s, limit as i64], |r| {
-                Ok(Window { name, resets_at: r.get(0)?, len_s, pct: r.get(1)?, min_pct: r.get(2)?, samples: r.get(3)?, tracked_usd: 0.0, tracked_pts: None })
-            })?
-            .collect()
+            q.query_map([limit as i64 + 4], |r| Ok(Window::new(name, r.get(0)?, len_s, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
         })
         .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut split: Option<i64> = None;
+    let changes = crate::limits::all(conn, name);
+    for w in read {
+        let current = w.resets_at > now_s;
+        let epochs = crate::limits::in_window(&changes, w.resets_at);
+        if epochs.is_empty() {
+            if !current {
+                out.push(w);
+            }
+            continue;
+        }
+        // the same window under a reset a few seconds off: its parts are in already
+        if split.is_some_and(|r| r.abs_diff(w.resets_at) <= crate::meter::SAME_WINDOW_S as u64) {
+            continue;
+        }
+        split = Some(w.resets_at);
+        let mut parts = Vec::new();
+        let mut start = w.start_at;
+        for e in &epochs {
+            let at = e.at().clamp(start, w.resets_at);
+            parts.push(Window { pct: e.before, start_at: start, end_at: at, ..w });
+            start = at;
+        }
+        if let Some(pct) = epochs.last().and_then(|e| e.pct).filter(|_| !current) {
+            parts.push(Window { pct, start_at: start, ..w });
+        }
+        out.extend(parts.into_iter().filter(|p| p.end_at <= now_s).rev());
+    }
+    out.truncate(limit);
     if name == "week" {
         let first_req: Option<i64> = conn
             .query_row("SELECT MIN(ts) FROM requests", [], |r| r.get::<_, Option<String>>(0))
@@ -123,12 +178,12 @@ pub fn history(conn: &Connection, name: &str, now_s: i64, limit: usize) -> Vec<W
         if let (Some(first), Some(mut reset)) = (first_req, earliest) {
             while out.len() < limit && reset - len_s > first {
                 reset -= len_s;
-                out.push(Window { name, resets_at: reset, len_s, pct: 0.0, min_pct: 0.0, samples: 0, tracked_usd: 0.0, tracked_pts: None });
+                out.push(Window::new(name, reset, len_s, 0.0, 0.0, 0));
             }
         }
     }
     for w in &mut out {
-        w.tracked_usd = tracked_between(conn, w.start(), w.resets_at);
+        w.tracked_usd = tracked_between(conn, w.start(), w.end());
     }
     out
 }
@@ -203,7 +258,7 @@ impl Rate {
 /// or for a past week with no meter reading).
 pub fn price(conn: &Connection, rate: Option<&Rate>, w: &mut Window, now_s: i64) {
     if let Some(r) = rate.filter(|_| w.samples > 0) {
-        w.tracked_pts = r.points(conn, w.name, w.start(), w.resets_at.min(now_s + 60), None);
+        w.tracked_pts = r.points(conn, w.name, w.start(), w.end().min(now_s + 60), None);
     }
 }
 
@@ -219,8 +274,8 @@ const MIN_STRETCHES: usize = 3;
 /// spend says what a point of that work costs. The median of 3+ such stretches, pulled
 /// toward the shared price by two stretches' worth (so a few odd ones can't swing it),
 /// is its price.
-fn segments(conn: &Connection, now_s: i64, shared: f64) -> Vec<Seg> {
-    let since = now_s - 21 * 86400;
+fn segments(conn: &Connection, now_s: i64, shared: f64, changed: i64) -> Vec<Seg> {
+    let since = (now_s - 21 * 86400).max(changed);
     let mut spend: std::collections::BTreeMap<(&'static str, bool), f64> = Default::default();
     if let Ok(mut q) = conn.prepare("SELECT model, entrypoint, SUM(cost) FROM requests WHERE ts >= ?1 GROUP BY 1, 2") {
         for (m, e, usd) in q.query_map([iso(since)], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, f64>(2)?)))
@@ -236,9 +291,10 @@ fn segments(conn: &Connection, now_s: i64, shared: f64) -> Vec<Seg> {
     // stretches: (from, to, points) from the running maximum of each window's readings
     let mut stretches = Vec::new();
     if let Ok(mut q) = conn.prepare(
-        "SELECT five_reset, ts_ms, five_pct FROM meter WHERE five_pct IS NOT NULL AND five_reset > ?1 ORDER BY five_reset, ts_ms")
+        "SELECT five_reset, ts_ms, five_pct FROM meter WHERE five_pct IS NOT NULL AND five_reset > ?1 AND five_reset - 18000 >= ?2
+         ORDER BY five_reset, ts_ms")
     {
-        let rows: Vec<(i64, i64, f64)> = q.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).into_iter().flatten().flatten().collect();
+        let rows: Vec<(i64, i64, f64)> = q.query_map([since, changed], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).into_iter().flatten().flatten().collect();
         let mut cur: Option<(i64, i64, f64, f64)> = None; // (reset, start s, start pct, max pct)
         for (reset, ts_ms, pct) in rows {
             let t = ts_ms / 1000;
@@ -304,13 +360,16 @@ fn tracked_between(conn: &Connection, from: i64, to: i64) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// None until at least 3 windows of the last 3 weeks reached 5%.
+/// None until at least 3 windows of the last 3 weeks reached 5%. Only windows that opened after
+/// the plan's limits last changed count: what a point was worth before says nothing now.
 pub fn rate(conn: &Connection, now_s: i64) -> Option<Rate> {
     const FIVE: i64 = 5 * 3600;
+    let changed = crate::limits::last_change(conn).unwrap_or(0);
     let mut q = conn
-        .prepare("SELECT five_reset, MAX(five_pct) FROM meter WHERE five_pct IS NOT NULL AND five_reset > ?1 GROUP BY five_reset")
+        .prepare("SELECT five_reset, MAX(five_pct) FROM meter WHERE five_pct IS NOT NULL AND five_reset > ?1 AND five_reset - 18000 >= ?2
+                  GROUP BY five_reset")
         .ok()?;
-    let wins: Vec<(i64, f64)> = q.query_map([now_s - 21 * 86400], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    let wins: Vec<(i64, f64)> = q.query_map([now_s - 21 * 86400, changed], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
     let ratios: Vec<f64> = wins
         .iter()
         .filter(|(_, pct)| *pct >= 5.0)
@@ -329,17 +388,18 @@ pub fn rate(conn: &Connection, now_s: i64) -> Option<Rate> {
     let mut q = conn
         .prepare(
             "SELECT MAX(five_pct) - MIN(five_pct), MAX(week_pct) - MIN(week_pct) FROM meter
-             WHERE five_pct IS NOT NULL AND week_pct IS NOT NULL AND five_reset > ?1 GROUP BY five_reset, week_reset",
+             WHERE five_pct IS NOT NULL AND week_pct IS NOT NULL AND five_reset > ?1 AND five_reset - 18000 >= ?2
+             GROUP BY five_reset, week_reset",
         )
         .ok()?;
-    for (a, b) in q.query_map([now_s - 21 * 86400], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))).ok()?.flatten() {
+    for (a, b) in q.query_map([now_s - 21 * 86400, changed], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))).ok()?.flatten() {
         if a >= 3.0 {
             d5 += a;
             dw += b;
         }
     }
     let week = (d5 >= 30.0 && dw >= 3.0).then(|| five * d5 / dw);
-    Some(Rate { five, week, windows: n, segs: segments(conn, now_s, five) })
+    Some(Rate { five, week, windows: n, segs: segments(conn, now_s, five, changed) })
 }
 
 /// The price of a point to use for a window, and how much of its meter isn't tracked.
@@ -392,7 +452,7 @@ mod tests {
     use super::*;
 
     fn w(name: &'static str, pct: f64, usd: f64) -> Window {
-        Window { name, resets_at: 0, len_s: 1, pct, min_pct: 0.0, samples: 1, tracked_usd: usd, tracked_pts: None }
+        Window { tracked_usd: usd, ..Window::new(name, 0, 1, pct, 0.0, 1) }
     }
 
     #[test]
@@ -487,6 +547,67 @@ mod tests {
         assert!((script_pts - 12.0).abs() < (flat_script - 12.0).abs(), "{script_pts}");
         let all = r.points(&c, "5h", from, to, None).unwrap();
         assert!((all - 24.0).abs() < 2.0, "{all}");
+    }
+
+    /// Dec 12 again: the week started over at the change and the 5-hour window went away. The
+    /// current week counts from the change (its reading, its spend), and its part before is
+    /// history already.
+    #[test]
+    fn a_window_counts_from_a_limit_change() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let t0 = 1_797_100_000;
+        let (five, week) = (t0 + 3 * 3600, t0 + 4 * 86_400);
+        let read = |t: i64, five_pct: Option<f64>, week_pct: f64, cost: f64| {
+            c.execute("INSERT INTO meter (ts_ms, machine, session_id, five_pct, five_reset, week_pct, week_reset, session_cost)
+                       VALUES (?1, 'm', 'busy', ?2, ?3, ?4, ?5, ?6)",
+                      rusqlite::params![t * 1000, five_pct, five_pct.map(|_| five), week_pct, week, cost]).unwrap();
+        };
+        let spend = |id: &str, t: i64, cost: f64| {
+            c.execute("INSERT INTO requests (req_id, msg_id, machine, session_id, ts, cost) VALUES (?1, ?1, 'm', 'busy', ?2, ?3)",
+                      rusqlite::params![id, iso(t), cost]).unwrap();
+        };
+        read(t0, Some(98.0), 93.0, 950.0);
+        read(t0 + 900, Some(99.0), 94.0, 953.0);
+        spend("before", t0 + 500, 40.0);
+        let at = t0 + 1005;
+        read(at, None, 0.0, 954.0);
+        read(at + 3000, None, 3.0, 990.0);
+        spend("after", at + 2000, 36.0);
+        crate::limits::refresh(&c).unwrap();
+
+        let now = at + 3600;
+        let ws = windows(&c, now);
+        assert_eq!(ws.iter().map(|w| w.name).collect::<Vec<_>>(), vec!["week"], "no 5-hour window on the new plan");
+        let w = &ws[0];
+        assert_eq!((w.pct, w.start(), w.end(), w.changed_at()), (3.0, at, week, Some(at)));
+        assert_eq!(w.tracked_usd, 36.0, "spend since the change");
+        let h = history(&c, "week", now, 10);
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].pct, h[0].start(), h[0].end(), h[0].tracked_usd, h[0].changed_at()), (94.0, week - 7 * 86_400, at, 40.0, None));
+        // the 5-hour window too, once its reset passed: nothing of it after the change
+        let h = history(&c, "5h", five + 60, 10);
+        assert_eq!(h.iter().map(|w| (w.pct, w.start(), w.end())).collect::<Vec<_>>(), vec![(99.0, five - 5 * 3600, at)]);
+        // and once the week reset, both its parts
+        let h = history(&c, "week", week + 60, 10);
+        let parts: Vec<_> = h.iter().map(|w| (w.pct, w.start(), w.end(), w.changed_at())).collect();
+        assert_eq!(parts[..2], [(3.0, at, week, Some(at)), (94.0, week - 7 * 86_400, at, None)]);
+    }
+
+    /// What a point was worth before the plan's limits changed says nothing now.
+    #[test]
+    fn the_price_of_a_point_is_learned_again_after_a_limit_change() {
+        let (c, now) = mixed_history();
+        let change = |days_ago: i64| {
+            c.execute("DELETE FROM limit_changes", []).unwrap();
+            c.execute("INSERT INTO limit_changes (kind, resets_at, at_ms, before_pct, pct) VALUES ('week', ?1, ?2, 80, 2)",
+                      rusqlite::params![now + 86_400, (now - days_ago * 86_400) * 1000]).unwrap();
+        };
+        change(11);
+        assert!(rate(&c, now).is_some(), "the windows came after it");
+        change(6);
+        assert!(rate(&c, now).is_none(), "no window since");
     }
 
     #[test]

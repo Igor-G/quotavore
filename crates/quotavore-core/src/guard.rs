@@ -38,7 +38,8 @@ pub struct Culprit {
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Alert {
-    /// `<window>:<resets_at>:<level>`: one delivery per window and level
+    /// `<window>:<resets_at>:<level>`: one delivery per window and level (`<resets_at>+<changed_at>`
+    /// once the plan's limits changed inside the window: the new limits get their own warnings)
     pub id: String,
     pub window: &'static str,
     pub level: Level,
@@ -163,8 +164,12 @@ pub fn assess(conn: &Connection, meters: &[Meter], open: &[String], now: i64) ->
         None => body += &format!(" Nothing tracked here ran in {recent}: it's likely claude.ai chat or another machine."),
     }
     let fix = culprits.first().and_then(|c| fix_for(c, open));
+    let window = match m.changed_at {
+        Some(t) => format!("{}+{t}", m.resets_at),
+        None => m.resets_at.to_string(),
+    };
     Some(Alert {
-        id: format!("{}:{}:{:?}", m.name, m.resets_at, lvl),
+        id: format!("{}:{window}:{:?}", m.name, lvl),
         window: m.name,
         level: lvl,
         pct: m.pct,
@@ -340,7 +345,7 @@ mod tests {
 
     fn meter(name: &'static str, pct: f64, limit_at: Option<i64>, projected: Option<f64>) -> Meter {
         Meter {
-            name, pct, resets_at: 10_000, starts_at: 0, usd_per_pct: Some(2.0), calibrated: true, tracked_usd: 0.0,
+            name, pct, resets_at: 10_000, starts_at: 0, usd_per_pct: Some(2.0), calibrated: true, tracked_usd: 0.0, changed_at: None,
             untracked_pct: None, projected_pct: projected, limit_at,
         }
     }
@@ -370,6 +375,17 @@ mod tests {
         let a = assess(&c, &[meter("5h", 45.0, Some(now + 4000), None), meter("week", 91.0, None, None)], &[], now).unwrap();
         assert_eq!((a.window, a.level), ("week", Level::Near));
         assert!(assess(&c, &[meter("5h", 10.0, None, Some(40.0))], &[], now).is_none());
+    }
+
+    /// The plan's limits changed inside the week: warnings about the new limits aren't taken for
+    /// ones already sent about the old.
+    #[test]
+    fn a_limit_change_gets_its_own_warnings() {
+        let c = db();
+        let now = 5_000;
+        let before = assess(&c, &[meter("week", 94.0, None, None)], &[], now).unwrap();
+        let after = assess(&c, &[Meter { changed_at: Some(4_000), ..meter("week", 94.0, None, None) }], &[], now).unwrap();
+        assert_eq!((before.id.as_str(), after.id.as_str()), ("week:10000:Near", "week:10000+4000:Near"));
     }
 
     #[test]

@@ -379,6 +379,19 @@ pub fn config() -> Value {
     quotavore_core::config::load()
 }
 
+/// Look for the plan's limits changing in the readings stored since the last call; the status
+/// line's meter file takes a change it doesn't know (one from before this version, or one it missed).
+fn limit_changes(conn: &quotavore_core::rusqlite::Connection) {
+    match quotavore_core::limits::refresh(conn) {
+        Ok(_) => {
+            if quotavore_core::limits::sync_meter(conn, &paths::current_meter(), chrono::Utc::now().timestamp()) {
+                eprintln!("quotavore agent: the status line's meter took a change of the plan's limits from the stored readings");
+            }
+        }
+        Err(e) => eprintln!("quotavore agent: limit changes: {e:#}"),
+    }
+}
+
 pub fn machine_name() -> String {
     quotavore_core::config::machine_name()
 }
@@ -405,10 +418,11 @@ fn statusline() {
     // session's possibly stale view. Cost and context stay per-session on purpose.
     let mut shown = sample.clone();
     let _ = std::fs::create_dir_all(paths::quotavore_home());
-    meter::Current::update_file(&paths::current_meter(), &sample, now.timestamp()).apply(&mut shown);
+    let cur = meter::Current::update_file(&paths::current_meter(), &sample, now.timestamp());
+    cur.apply(&mut shown);
 
     let color = std::env::var_os("NO_COLOR").is_none();
-    let mut out = meter::render(&shown, now.timestamp(), color);
+    let mut out = meter::render(&shown, now.timestamp(), color, cur.no_five);
     if let Some(chain) = config().get("chain_command").and_then(Value::as_str) {
         if let Some(theirs) = run_chained(chain, &input) {
             out = format!("{out} │ {theirs}");
@@ -471,6 +485,8 @@ fn agent(once: bool) -> Result<()> {
     let mut ing = Ingestor::open(&machine)?;
     let t = Instant::now();
     let st = ing.sweep()?;
+    // the plan's limits changing inside a window; the first run reads every stored reading
+    limit_changes(&ing.conn);
     eprintln!(
         "quotavore agent [{machine}]: swept {} files ({} read, {:.1} MB) -> {} requests, {} meter samples in {:.2}s",
         st.files_seen, st.files_read, st.bytes as f64 / 1e6, st.requests, st.meter_samples, t.elapsed().as_secs_f64()
@@ -588,6 +604,8 @@ fn agent(once: bool) -> Result<()> {
             if let Err(e) = quotavore_core::coldtrim::ingest_log(&ing.conn) {
                 eprintln!("quotavore agent: cold-cache log: {e}");
             }
+            // readings other machines sent through the relay, too (cheap when nothing is new)
+            limit_changes(&ing.conn);
             // the limit guard: notification, the status line's warning, the app's banner
             quotavore_core::guard::tick(&ing.conn, chrono::Utc::now().timestamp());
             // smart trim: one picker call at a time, for the biggest conversation that needs one
@@ -866,7 +884,7 @@ fn dash(recs: bool, back: Option<usize>, window: &str) -> Result<()> {
     let v = if let Some(n) = back {
         let past = quotavore_core::calib::history(&conn, window, now, n.max(1));
         let w = past.get(n.max(1) - 1).ok_or_else(|| anyhow::anyhow!("only {} past {window} windows on record", past.len()))?;
-        serde_json::to_value(quotavore_core::dash::window_usage(&conn, window, w.resets_at, now)?)?
+        serde_json::to_value(quotavore_core::dash::window_usage(&conn, window, w.end(), now)?)?
     } else if recs {
         serde_json::to_value(quotavore_core::dash::recs(&conn, 7)?)?
     } else {

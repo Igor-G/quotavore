@@ -49,6 +49,7 @@ mod tests {
         assert_eq!(k.get(&a, "x", 90, 10, || Some(6)), Some(6), "the clock went back");
         let m = Connection::open_in_memory().unwrap();
         assert_eq!((k.get(&m, "x", 1, 10, || Some(7)), k.get(&m, "x", 1, 10, || Some(8))), (Some(7), Some(8)));
+        drop((a, b)); // Windows deletes no open file
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

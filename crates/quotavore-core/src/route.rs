@@ -342,7 +342,8 @@ fn headless(conn: &Connection, w: &Window, cheap: &str, min: f64, need: f64, out
     let share = read_share(&calls);
     let mut tq = conn.prepare(
         "SELECT COALESCE(t.scheduled_task, CASE WHEN r.entrypoint LIKE 'sdk%' THEN 'claude -p' ELSE 'scheduled' END), SUM(r.cost), COUNT(DISTINCT r.session_id)
-         FROM requests r LEFT JOIN turns t ON t.session_id = r.session_id AND t.scheduled_task IS NOT NULL
+         FROM requests r LEFT JOIN (SELECT session_id, MIN(scheduled_task) AS scheduled_task FROM turns
+             WHERE scheduled_task IS NOT NULL GROUP BY session_id) t ON t.session_id = r.session_id
          WHERE (r.entrypoint LIKE 'sdk%' OR r.turn_origin = 'scheduled') AND r.ts >= ?1 AND r.ts < ?2
          GROUP BY 1 ORDER BY 2 DESC LIMIT 4")?;
     let jobs: Vec<(String, f64, i64)> = tq.query_map([w.from, w.to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;

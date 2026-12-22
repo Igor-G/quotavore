@@ -256,6 +256,9 @@ pub struct Shipper {
     relay: Option<Sender>,
     /// when the last batch went through the relay, and whether it left more behind it
     relay_sent: Option<Instant>,
+    /// when a batch was last stored in the box: while the main machine is away, the next one
+    /// waits HOLD from it (trying the socket in between doesn't count)
+    stored_at: Option<Instant>,
     relay_backlog: bool,
     /// how much of the box's day is used, as the relay last said
     relay_used: Option<i64>,
@@ -287,7 +290,7 @@ impl Shipper {
         let cfg = crate::config();
         let since = cfg.get("hub").and_then(|h| h.get("since")).and_then(Value::as_i64);
         Self { hub, next_try: Instant::now(), backoff: 0, last_live: None, last_error: None,
-               relay: Sender::from_config(&cfg), relay_sent: None, relay_backlog: false, relay_used: None, relay_live: None,
+               relay: Sender::from_config(&cfg), relay_sent: None, stored_at: None, relay_backlog: false, relay_used: None, relay_live: None,
                since, next_relay: Instant::now(),
                relay_error: None, direct_until: None,
                sent_at: quotavore_core::connect::read_send_status().get("sent_at").and_then(Value::as_i64),
@@ -314,7 +317,7 @@ impl Shipper {
                 return;
             }
             let how = match self.live.how() {
-                Some(How::Held) if self.relay_sent.is_some_and(|t| t.elapsed() < HOLD) => None,
+                Some(How::Held) if !held_due(self.stored_at.map(|t| t.elapsed())) => None,
                 h => h,
             };
             let Some(how) = how else {
@@ -623,6 +626,7 @@ impl Shipper {
             }
         };
         self.relay_sent = Some(Instant::now());
+        self.stored_at = self.relay_sent;
         self.next_settings = Instant::now() + settings_every().max(self::pace(self.relay_used).1);
         self.relay_backlog = total >= limit;
         self.relay_live = Some(live);
@@ -981,9 +985,22 @@ pub(crate) fn start_shipping(install_agent: bool) -> Result<()> {
     Ok(())
 }
 
+/// While the main machine is away, whether another batch goes to the box: the first one, then one
+/// every HOLD after the last that was stored there.
+fn held_due(since_stored: Option<Duration>) -> bool {
+    since_stored.is_none_or(|t| t >= HOLD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_batch_is_stored_every_few_hours_while_the_main_machine_is_away() {
+        assert!(held_due(None));
+        assert!(!held_due(Some(Duration::from_secs(300))), "trying the socket since then changes nothing");
+        assert!(held_due(Some(HOLD)));
+    }
 
     fn temp_db(tag: &str) -> Connection {
         let dir = std::env::temp_dir().join(format!("quotavore-shiptest-{tag}-{}", std::process::id()));

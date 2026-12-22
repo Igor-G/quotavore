@@ -49,15 +49,27 @@ fn install(version: &str) -> Result<()> {
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let bin_dir = exe.parent().context("can't tell where this quotavore is")?.to_path_buf();
     let tmp = private_dir()?;
+    let done = run_installer(version, &tmp, &bin_dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+    done
+}
+
+fn run_installer(version: &str, tmp: &std::path::Path, bin_dir: &std::path::Path) -> Result<()> {
     let script = tmp.join("install.sh");
-    let url = format!("https://github.com/{REPO}/releases/download/v{version}/install.sh");
-    let got = Command::new("curl").args(["-fsSL", "--proto", "=https", "-o"]).arg(&script).arg(&url).status()
-        .context("curl is needed to download the update")?;
-    anyhow::ensure!(got.success(), "couldn't download the installer for {version}");
+    // the installer checks everything it downloads; it's checked itself before it runs
+    for name in ["install.sh", "SHA256SUMS"] {
+        let url = format!("https://github.com/{REPO}/releases/download/v{version}/{name}");
+        let got = Command::new("curl").args(["-fsSL", "--proto", "=https", "--max-time", "120", "-o"]).arg(tmp.join(name)).arg(&url).status()
+            .context("curl is needed to download the update")?;
+        anyhow::ensure!(got.success(), "couldn't download the installer for {version}");
+    }
+    let sums = std::fs::read_to_string(tmp.join("SHA256SUMS"))?;
+    anyhow::ensure!(listed_sum(&sums, "install.sh").is_some_and(|s| s == quotavore_core::wire::sha256_hex(&std::fs::read(&script).unwrap_or_default())),
+        "the installer for {version} doesn't match its checksum; nothing was installed");
     let mut sh = Command::new("sh");
-    sh.arg(&script).args(["--version", &format!("v{version}"), "--no-setup"]).env("QUOTAVORE_BIN_DIR", &bin_dir).env("QUOTAVORE_UPDATING", "1")
+    sh.arg(&script).args(["--version", &format!("v{version}"), "--no-setup"]).env("QUOTAVORE_BIN_DIR", bin_dir).env("QUOTAVORE_UPDATING", "1")
         // the agent is restarted once, by `run` or the agent itself, not by the installer too
-        .env("QUOTAVORE_RELOADS", "1").current_dir(&tmp);
+        .env("QUOTAVORE_RELOADS", "1").current_dir(tmp);
     match app_dir() {
         Some(d) => {
             sh.env("QUOTAVORE_APP_DIR", d);
@@ -67,9 +79,13 @@ fn install(version: &str) -> Result<()> {
         }
     }
     let ok = sh.status().context("running the installer")?.success();
-    let _ = std::fs::remove_dir_all(&tmp);
     anyhow::ensure!(ok, "the installer stopped; nothing was replaced unless it said so");
     Ok(())
+}
+
+/// The checksum SHA256SUMS lists for `name`.
+fn listed_sum<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
+    sums.lines().filter_map(|l| l.split_once(char::is_whitespace)).find(|(_, n)| n.trim_start().trim_start_matches('*') == name).map(|(s, _)| s)
 }
 
 /// Run `claude` with `args`, for at most `limit`: (it succeeded, the last line it printed).
@@ -342,6 +358,15 @@ mod tests {
         assert!(has_entry(plugins, "id", "quotavore@synced"));
         assert!(!has_entry("[]", "name", "quotavore"));
         assert!(!has_entry("not json", "name", "quotavore"));
+    }
+
+    #[test]
+    fn finds_a_files_checksum() {
+        let sums = "aa11  quotavore-x86_64.tar.gz\nbb22  install.sh\ncc33 *other.sh\n";
+        assert_eq!(listed_sum(sums, "install.sh"), Some("bb22"));
+        assert_eq!(listed_sum(sums, "other.sh"), Some("cc33"));
+        assert_eq!(listed_sum(sums, "sh"), None);
+        assert_eq!(quotavore_core::wire::sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]

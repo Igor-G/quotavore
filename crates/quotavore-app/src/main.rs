@@ -33,6 +33,14 @@ struct State {
     shown: std::sync::atomic::AtomicU64,
     /// where to open the popover once a fresh one has loaded
     open_at: Mutex<Option<Option<Rect>>>,
+    /// a pairing code is on show until then: the page holding it isn't closed
+    code_until: Mutex<Option<Instant>>,
+}
+
+impl State {
+    fn code_shown(&self) {
+        *self.code_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(15 * 60));
+    }
 }
 
 /// How long a hidden popover is kept before it's closed, which frees its web view (most of the
@@ -332,19 +340,20 @@ async fn hub_set(on: bool) -> Result<Value, String> {
 
 /// One-time join line for a machine that can reach `host` (an address from the doctor).
 #[tauri::command]
-async fn pair_code(name: String, host: String) -> Result<Value, String> {
+async fn pair_code(state: tauri::State<'_, State>, name: String, host: String) -> Result<Value, String> {
     let cfg = config::load();
     let port = net::hub_port(&cfg).ok_or("turn on \"Accept other machines\" first")?;
     let conn = db::open(&paths::db_path()).map_err(err)?;
     let name = name.trim();
     let line = net::create_pairing(&conn, (!name.is_empty()).then_some(name), &net::host_port(host.trim(), port), 15).map_err(err)?;
+    state.code_shown();
     Ok(json!({ "command": format!("quotavore join '{line}' --install-agent"), "since": chrono::Utc::now().timestamp() - 5 }))
 }
 
 /// A short code (K7QM-4TZP) for a machine on this network. Turns on "Accept other machines"
 /// first if it's off: clicking "Create code" is asking for exactly that.
 #[tauri::command]
-async fn pair_short(name: String) -> Result<Value, String> {
+async fn pair_short(state: tauri::State<'_, State>, name: String) -> Result<Value, String> {
     let mut restarted = None;
     if net::hub_port(&config::load()).is_none() {
         restarted = Some(net::enable_hub(wire::DEFAULT_PORT, "0.0.0.0").map_err(err)?);
@@ -352,6 +361,7 @@ async fn pair_short(name: String) -> Result<Value, String> {
     let conn = db::open(&paths::db_path()).map_err(err)?;
     let name = name.trim();
     let code = quotavore_core::code::create(&conn, (!name.is_empty()).then_some(name), 15).map_err(err)?;
+    state.code_shown();
     Ok(json!({ "code": code, "since": chrono::Utc::now().timestamp() - 5, "enabled": restarted }))
 }
 
@@ -520,6 +530,11 @@ fn hide_popover(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(KEEP_HIDDEN);
+        // a pairing code is typed on another machine while this is out of sight
+        let left = app.state::<State>().code_until.lock().unwrap().and_then(|t| t.checked_duration_since(Instant::now()));
+        if let Some(left) = left {
+            std::thread::sleep(left);
+        }
         if app.state::<State>().shown.load(Ordering::SeqCst) == ticket {
             if let Some(w) = app.get_webview_window("main") {
                 if !w.is_visible().unwrap_or(false) {
@@ -560,8 +575,17 @@ fn tray_text(conn: &quotavore_core::rusqlite::Connection) -> (String, Option<f64
 }
 
 fn refresh_tray(app: &AppHandle, conn: &quotavore_core::rusqlite::Connection) {
+    // drawing the icon and handing it to the system is most of the work: only when it changed
+    static SHOWN: std::sync::Mutex<Option<(String, Option<f64>, String)>> = std::sync::Mutex::new(None);
     let Some(tray) = app.tray_by_id("main") else { return };
-    let (title, eaten, tip) = tray_text(conn);
+    let new = tray_text(conn);
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if shown.as_ref() == Some(&new) {
+        return;
+    }
+    *shown = Some(new.clone());
+    drop(shown);
+    let (title, eaten, tip) = new;
     let icon = gauge::icon(eaten.unwrap_or(0.0));
     #[cfg(target_os = "macos")]
     let _ = tray.set_icon_templated(Some(icon));
@@ -612,6 +636,16 @@ fn toggle(app: &AppHandle, rect: Option<Rect>) {
             }
         }
     }
+}
+
+/// Open the popover under its icon if it isn't open (a notification was clicked, or the app was
+/// opened again from Finder or Spotlight).
+#[cfg(target_os = "macos")]
+fn open(app: &AppHandle) {
+    if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+        return;
+    }
+    toggle(app, app.tray_by_id("main").and_then(|t| t.rect().ok().flatten()));
 }
 
 fn show(app: &AppHandle, win: &WebviewWindow, rect: Option<Rect>) {
@@ -732,7 +766,11 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("quotavore-app failed to start")
-        .run(|_, e| {
+        .run(|_app, e| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = e {
+                open(_app);
+            }
             // closing the hidden popover closes the last window: the app stays in the menu bar.
             // Quit (app.exit) carries a code and still ends it.
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = e {

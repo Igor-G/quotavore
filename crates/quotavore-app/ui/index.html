@@ -21,10 +21,10 @@
   <section id="meters" aria-label="Plan limits"></section>
   <div id="banner"></div>
 
-  <nav class="tabs" role="tablist">
-    <button role="tab" data-tab="now" class="on">Now</button>
-    <button role="tab" data-tab="limit">Usage</button>
-    <button role="tab" data-tab="fixes">Savings <span class="badge" id="fix-count"></span></button>
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button role="tab" data-tab="now" class="on" aria-selected="true" aria-controls="panel">Now</button>
+    <button role="tab" data-tab="limit" aria-selected="false" aria-controls="panel">Usage</button>
+    <button role="tab" data-tab="fixes" aria-selected="false" aria-controls="panel">Savings <span class="badge" id="fix-count"></span></button>
   </nav>
 
   <main id="panel" tabindex="-1"></main>

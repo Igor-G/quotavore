@@ -52,7 +52,12 @@ fetch_checked() { # name
 attested() { # name
   case "$base" in https://*) ;; *) return 0 ;; esac
   if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
-    gh attestation verify "$tmp/$1" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" > /dev/null 2>&1 \
+    # built from this release's own tag, so an older release's files can't pass for it (older
+    # versions of the GitHub CLI can't check that)
+    ref=""
+    tag=${base##*/}
+    case "$tag" in v[0-9]*) gh attestation verify --help 2> /dev/null | grep -q -- --source-ref && ref="--source-ref=refs/tags/$tag" ;; esac
+    gh attestation verify "$tmp/$1" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" ${ref:+"$ref"} > /dev/null 2>&1 \
       || die "$1 has no valid build attestation from $REPO's release workflow; nothing was installed"
   elif [ -z "$attest_note" ]; then
     attest_note=1

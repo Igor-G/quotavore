@@ -194,13 +194,14 @@ fn alert_path() -> std::path::PathBuf {
 /// The agent's minute: work out the most urgent alert, leave it where the status line and
 /// the app can read it cheaply (`current`), and notify once per window and level.
 pub fn tick(conn: &Connection, now: i64) -> Option<Alert> {
+    let rate = crate::calib::rate(conn, now);
     let alert = if alerts_on() {
-        assess(conn, &crate::dash::meters(conn, now), &crate::dash::open_fix_ids(), now)
+        assess(conn, &crate::dash::meters(conn, rate.as_ref(), now), &crate::dash::open_fix_ids(), now)
     } else {
         None
     };
     // the 5h point's price rides along, so the status line can speak in plan % for free
-    let five = crate::calib::rate(conn, now).map(|r| r.five);
+    let five = rate.map(|r| r.five);
     let _ = std::fs::write(alert_path(), serde_json::to_vec(&serde_json::json!({ "at": now, "alert": alert, "five_usd_per_pct": five })).unwrap_or_default());
     if let Some(a) = &alert {
         if mark_sent(&a.id) {
@@ -274,19 +275,26 @@ pub fn notify(title: &str, body: &str) -> std::thread::JoinHandle<Sent> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent {
     App,
+    /// the person turned Quotavore's notifications off in System Settings: not sent another way
+    Off,
     Osascript,
     NotifySend,
     Nothing,
 }
 
+/// `quotavore-app --notify` exits with this when its notifications are turned off.
+pub const NOTIFY_OFF: i32 = 3;
+
 #[cfg(target_os = "macos")]
 fn send(title: &str, body: &str) -> Sent {
     if let Some(app) = crate::paths::app_executable() {
-        let ok = std::process::Command::new(app).arg("--notify").arg(title).arg(body)
+        let done = std::process::Command::new(app).arg("--notify").arg(title).arg(body)
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn().ok().and_then(|c| wait_for(c, std::time::Duration::from_secs(45))).is_some_and(|s| s.success());
-        if ok {
-            return Sent::App;
+            .spawn().ok().and_then(|c| wait_for(c, std::time::Duration::from_secs(45))).and_then(|s| s.code());
+        match done {
+            Some(0) => return Sent::App,
+            Some(NOTIFY_OFF) => return Sent::Off,
+            _ => {}
         }
     }
     let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
@@ -326,10 +334,19 @@ fn send(_title: &str, _body: &str) -> Sent {
     Sent::Nothing
 }
 
+fn sent_ids() -> Vec<String> {
+    std::fs::read(crate::paths::quotavore_home().join("guard.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Was `id` delivered already?
+pub fn was_sent(id: &str) -> bool {
+    sent_ids().iter().any(|s| s == id)
+}
+
 /// Records that `id` was delivered; false if it already had been (so: deliver only on true).
 pub fn mark_sent(id: &str) -> bool {
     let path = crate::paths::quotavore_home().join("guard.json");
-    let mut sent: Vec<String> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut sent = sent_ids();
     if sent.iter().any(|s| s == id) {
         return false;
     }

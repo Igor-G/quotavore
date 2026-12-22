@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::actions::{self, Outcome};
 use crate::advise::{Finding, Tier};
 use crate::calib::{self, iso};
+use crate::keep::Keep;
 
 #[derive(Serialize, Debug)]
 pub struct Meter {
@@ -494,13 +495,12 @@ pub fn open_fix_ids() -> Vec<String> {
 }
 
 /// Just the meters (for the menu-bar app's guard check, without the session lists).
-pub fn meters(conn: &Connection, now: i64) -> Vec<Meter> {
+pub fn meters(conn: &Connection, rate: Option<&calib::Rate>, now: i64) -> Vec<Meter> {
     let mut windows = calib::windows(conn, now);
-    let rate = calib::rate(conn, now);
     for w in &mut windows {
-        calib::price(conn, rate.as_ref(), w, now);
+        calib::price(conn, rate, w, now);
     }
-    windows.iter().map(|w| meter(conn, w, rate.as_ref(), now)).collect()
+    windows.iter().map(|w| meter(conn, w, rate, now)).collect()
 }
 
 pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snapshot> {
@@ -510,7 +510,7 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         calib::price(conn, rate.as_ref(), w, now);
     }
     let meters: Vec<Meter> = windows.iter().map(|w| meter(conn, w, rate.as_ref(), now)).collect();
-    let alert = crate::guard::assess(conn, &meters, &open_fix_ids(), now);
+    let alert = if crate::guard::alerts_on() { crate::guard::assess(conn, &meters, &open_fix_ids(), now) } else { None };
     let meter_age_s = conn
         .query_row("SELECT MAX(ts_ms) FROM meter", [], |r| r.get::<_, Option<i64>>(0))
         .optional()?
@@ -529,7 +529,8 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     top_by.insert("week", top(conn, week_from, now + 60, now, &Pricer::new(rate.as_ref(), week, week_from, now + 60), &reg, 12)?);
     let mut history = BTreeMap::new();
     for name in ["5h", "week"] {
-        let past = calib::history(conn, name, now, if name == "5h" { 36 } else { 12 });
+        static PAST: Keep<Vec<calib::Window>> = Keep::new();
+        let past = PAST.get(conn, name, now, 60, || Some(calib::history(conn, name, now, if name == "5h" { 36 } else { 12 }))).unwrap_or_default();
         history.insert(name, past.iter().map(|w| Period {
             start: w.start(),
             end: w.end(),
@@ -541,12 +542,14 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     // Live: registered processes plus anything with traffic in the last 15 minutes
     // (other machines don't ship their registry, only their requests).
     let mut q = conn.prepare(
-        "SELECT session_id, MAX(machine), MAX(ts),
-                SUM(CASE WHEN ts >= ?2 THEN cost ELSE 0 END),
-                SUM(CASE WHEN ts >= ?3 THEN cost ELSE 0 END),
-                MIN(project),
-                (SELECT model FROM requests r3 WHERE r3.session_id = r.session_id AND r3.sidechain = 0 ORDER BY ts DESC LIMIT 1)
-         FROM requests r WHERE session_id = ?1 GROUP BY session_id")?;
+        "SELECT MAX(ts), COALESCE(SUM(cost), 0), COALESCE(SUM(CASE WHEN ts >= ?3 THEN cost ELSE 0 END), 0),
+                (SELECT model FROM requests r3 WHERE r3.session_id = ?1 AND r3.sidechain = 0 ORDER BY ts DESC LIMIT 1)
+         FROM requests WHERE session_id = ?1 AND ts >= ?2")?;
+    // where it runs and its last request: every row of the session, so only now and then
+    let mut whole = conn.prepare("SELECT MAX(machine), MAX(ts), MIN(project) FROM requests WHERE session_id = ?1 GROUP BY session_id")?;
+    type Whole = (String, String, Option<String>);
+    static WHOLE: Keep<Whole> = Keep::new();
+    static TIPS: Keep<Vec<crate::tips::Tip>> = Keep::new();
     let mut active: Vec<String> = conn
         .prepare("SELECT DISTINCT session_id FROM requests WHERE ts >= ?1")?
         .query_map([iso(now - 900)], |r| r.get::<_, String>(0))?
@@ -558,11 +561,15 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     }
     let mut live = Vec::new();
     for sid in active {
-        let row: Option<(String, String, f64, f64, Option<String>, Option<String>)> = q
-            .query_row(rusqlite::params![sid, iso(five_from.min(now - 900)), iso(now - 900)], |r| {
-                Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-            })
-            .optional()?;
+        let of = WHOLE.get(conn, &sid, now, 60, || whole.query_row([&sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok());
+        let row = match of {
+            Some((machine, last, project)) => {
+                let (newest, usd, burn, model): (Option<String>, f64, f64, Option<String>) = q
+                    .query_row(rusqlite::params![sid, iso(five_from.min(now - 900)), iso(now - 900)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                Some((machine, newest.unwrap_or(last), usd, burn, project, model))
+            }
+            None => None,
+        };
         let r = reg.get(&sid);
         let (machine, last, usd_5h, burn, project, model) = match row {
             Some((m, last, a, b, p, model)) => (m, Some(last), a, b * 4.0, p, model),
@@ -572,7 +579,8 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         let last_activity_s = last_req.max(r.and_then(|x| x.updated_s)).map(|t| (now - t).max(0));
         let info = info(conn, &sid, now, r.and_then(|x| x.kind.as_deref()));
         let label = label_for(&info, r.and_then(|x| x.name.as_deref()), project.as_deref().or(r.and_then(|x| x.cwd.as_deref())), &sid);
-        let tips = crate::tips::for_session(Some(conn), &crate::tips::Live::from_db(conn, &sid, now), now);
+        let tips = TIPS.get(conn, &sid, now, 20, || Some(crate::tips::for_session(Some(conn), &crate::tips::Live::from_db(conn, &sid, now), now)))
+            .unwrap_or_default();
         let status = r.map_or("active".to_owned(), |x| x.status.clone());
         let fork = (machine == this_machine && status != "busy" && last_activity_s.is_some_and(|a| (60..2 * 86_400).contains(&a)))
             .then(|| crate::trim::fork_offer(conn, &sid, now, &crate::prefs::Prefs::load()))

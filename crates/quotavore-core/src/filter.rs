@@ -331,8 +331,10 @@ pub fn hook(input: &str, rules: &Rules, home: &std::path::Path) -> Option<String
     Some(json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": Value::Object(new)}}).to_string())
 }
 
-/// Delete kept full outputs older than two days (the agent calls this now and then).
+/// Delete kept full outputs older than two days, and those of trimmed copies that are gone or
+/// weren't used for a month (the agent calls this now and then).
 pub fn prune_kept() {
+    crate::smarttrim::prune_stash(&paths::quotavore_home().join("trimmed"), std::time::SystemTime::now());
     let Ok(rd) = std::fs::read_dir(paths::quotavore_home().join("filtered")) else { return };
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
     for e in rd.flatten() {
@@ -342,17 +344,31 @@ pub fn prune_kept() {
     }
 }
 
-/// Load new lines of filter.jsonl into `filter_events`. Returns how many.
-pub fn ingest_log(conn: &rusqlite::Connection) -> anyhow::Result<usize> {
-    let p = log_path();
-    let Ok(bytes) = std::fs::read(&p) else { return Ok(0) };
+/// The whole lines added to a hook's log since it was last read, with the log's key in `files` and
+/// how far they reach. Only the new part is read: the logs only grow, and this runs every minute.
+pub(crate) fn new_lines(conn: &rusqlite::Connection, p: &std::path::Path) -> Option<(String, Vec<u8>, i64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
     let key = p.display().to_string();
     let offset: i64 = conn.query_row("SELECT offset FROM files WHERE path = ?1", [&key], |r| r.get(0)).unwrap_or(0);
-    let start = if (offset as usize) <= bytes.len() { offset as usize } else { 0 };
-    let chunk = &bytes[start..];
-    let Some(end) = chunk.iter().rposition(|b| *b == b'\n') else { return Ok(0) };
+    let start = u64::try_from(offset).ok().filter(|o| *o <= len).unwrap_or(0);
+    if start == len {
+        return None;
+    }
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut new = Vec::new();
+    f.take(len - start).read_to_end(&mut new).ok()?;
+    let end = new.iter().rposition(|b| *b == b'\n')?;
+    new.truncate(end);
+    Some((key, new, start as i64 + end as i64 + 1))
+}
+
+/// Load new lines of filter.jsonl into `filter_events`. Returns how many.
+pub fn ingest_log(conn: &rusqlite::Connection) -> anyhow::Result<usize> {
+    let Some((key, chunk, next)) = new_lines(conn, &log_path()) else { return Ok(0) };
     let mut n = 0;
-    for line in chunk[..end].split(|b| *b == b'\n') {
+    for line in chunk.split(|b| *b == b'\n') {
         let Ok(e) = serde_json::from_slice::<Event>(line) else { continue };
         n += conn.execute(
             "INSERT OR IGNORE INTO filter_events (tool_use_id, session_id, ts, before, after, removed) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -361,7 +377,7 @@ pub fn ingest_log(conn: &rusqlite::Connection) -> anyhow::Result<usize> {
     }
     conn.execute(
         "INSERT INTO files (path, offset, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, updated_at = excluded.updated_at",
-        rusqlite::params![key, (start + end + 1) as i64, crate::actions::now_iso()],
+        rusqlite::params![key, next, crate::actions::now_iso()],
     )?;
     Ok(n)
 }
@@ -442,5 +458,26 @@ mod tests {
         assert!(home.join("filtered/toolu_1.txt").exists());
         assert!(is_ours("'/Users/a/.cargo/bin/quotavore' filter") && !is_ours("my-filter.sh"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_the_new_whole_lines_of_a_log_are_read() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let p = std::env::temp_dir().join(format!("quotavore-test-lines-{}", std::process::id()));
+        std::fs::write(&p, "one\ntwo\nthr").unwrap();
+        let (key, new, next) = new_lines(&c, &p).unwrap();
+        assert_eq!((new.as_slice(), next), (&b"one\ntwo"[..], 8));
+        let seen = |o: i64| c.execute("INSERT INTO files (path, offset) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET offset = excluded.offset", rusqlite::params![key, o]).unwrap();
+        seen(next);
+        assert!(new_lines(&c, &p).is_none(), "half a line waits for the rest");
+        std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
+        assert_eq!(new_lines(&c, &p).map(|(_, b, n)| (b, n)), Some((b"three".to_vec(), 14)));
+        seen(14);
+        assert!(new_lines(&c, &p).is_none());
+        std::fs::write(&p, "new\n").unwrap();
+        assert_eq!(new_lines(&c, &p).unwrap().1, b"new", "a log started again is read from its start");
+        let _ = std::fs::remove_file(&p);
     }
 }

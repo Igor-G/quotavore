@@ -185,7 +185,7 @@ impl Ingestor {
         let Ok(mut f) = paths::open_no_link(path) else { return Ok(st) };
         let mid_line = resume(&mut f, offset)?;
         f.seek(SeekFrom::Start(offset))?;
-        let mut rd = BufReader::with_capacity(1 << 20, f);
+        let mut rd = BufReader::with_capacity(256 << 10, f);
         let tx = self.conn.transaction()?;
         let mut buf = Vec::with_capacity(64 * 1024);
         let mut consumed = offset;

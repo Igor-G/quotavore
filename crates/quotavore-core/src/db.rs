@@ -277,6 +277,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 16;")?;
     }
+    if v < 17 {
+        // prices corrected (models newer than the table, Haiku's price for long prompts), and what
+        // older versions kept of commands and URLs beyond the program and the host taken out
+        let tx = conn.unchecked_transaction()?;
+        reprice(&tx)?;
+        clean_targets(&tx)?;
+        tx.execute_batch("DELETE FROM daily WHERE day >= date('now', '-30 days'); PRAGMA user_version = 17;")?;
+        tx.commit()?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.
@@ -293,6 +302,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS requests_agent ON requests(session_id, agent_id, ts);
          CREATE INDEX IF NOT EXISTS tool_calls_agent ON tool_calls(session_id, agent_id);")?;
+    // how many requests each session made: the forecast behind the status line's tips asks for
+    // every session of the last month, on every refresh
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS requests_main ON requests(session_id, ts) WHERE sidechain = 0;")?;
+    // each window's readings, without going through the whole table (every minute, and every 5 s
+    // while the app is open)
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS meter_five ON meter(five_reset, five_pct);
+         CREATE INDEX IF NOT EXISTS meter_week ON meter(week_reset, week_pct);")?;
     // retried batches must never double count meter samples
     conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS meter_unique ON meter(ts_ms, machine, session_id);")?;
     Ok(())
@@ -337,6 +354,53 @@ pub const RECENT_JOINS: &str =
      ORDER BY at DESC";
 
 // ---- generic sync: agent exports rows, hub imports them ---------------------
+
+/// What a stored request costs at today's list prices. None for a day's requests folded into one
+/// row when the price depends on each request's size (their sum can't be priced again), or a row
+/// that doesn't say its model.
+#[allow(clippy::too_many_arguments)]
+fn price_row(req_id: &str, model: &str, input: i64, cache_read: i64, cw5m: i64, cw1h: i64, output: i64, fast: bool) -> Option<f64> {
+    if model.is_empty() || (req_id == "day" && crate::pricing::by_size(model)) {
+        return None;
+    }
+    let n = |x: i64| x.max(0) as u64;
+    Some(crate::pricing::cost_usd(model, n(input), n(cache_read), n(cw5m), n(cw1h), n(output), fast))
+}
+
+/// Price every stored request again from its tokens.
+fn reprice(conn: &Connection) -> Result<usize> {
+    let mut q = conn.prepare(
+        "SELECT rowid, ifnull(req_id, ''), ifnull(model, ''), ifnull(input, 0), ifnull(cache_read, 0), ifnull(cw5m, 0),
+                ifnull(cw1h, 0), ifnull(output, 0), ifnull(fast, 0), ifnull(cost, 0.0) FROM requests")?;
+    let mut rows = q.query([])?;
+    let mut changed = Vec::new();
+    while let Some(r) = rows.next()? {
+        let Some(new) = price_row(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)? != 0) else { continue };
+        let old: f64 = r.get(9)?;
+        if (new - old).abs() > 1e-9 * old.abs().max(1.0) {
+            changed.push((r.get::<_, i64>(0)?, new));
+        }
+    }
+    let mut up = conn.prepare("UPDATE requests SET cost = ?2 WHERE rowid = ?1")?;
+    for (id, cost) in &changed {
+        up.execute(rusqlite::params![id, cost])?;
+    }
+    Ok(changed.len())
+}
+
+fn clean_targets(conn: &Connection) -> Result<()> {
+    let found: Vec<(String, String)> = conn
+        .prepare("SELECT DISTINCT tool, target FROM tool_calls WHERE tool IN ('Bash', 'Monitor', 'WebFetch') AND target IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (tool, old) in found {
+        let new = crate::transcript::clean_target(&tool, &old);
+        if new.as_deref() != Some(old.as_str()) {
+            conn.execute("UPDATE tool_calls SET target = ?3 WHERE tool = ?1 AND target = ?2", rusqlite::params![tool, old, new])?;
+        }
+    }
+    Ok(())
+}
 
 /// Tables an agent ships to the hub, in order.
 pub const SHIP_TABLES: &[&str] =
@@ -510,6 +574,22 @@ pub fn import_rows(conn: &Connection, table: &str, rows: &[serde_json::Value], m
         if cols.is_empty() {
             continue;
         }
+        // worked out here, not taken from the machine: it may run a version with older prices, or
+        // one that still sent arguments of commands
+        let at = |name: &str| cols.iter().position(|c| *c == name);
+        let text = |name: &str| obj.get(name).and_then(serde_json::Value::as_str).unwrap_or("");
+        if table == "requests" {
+            let int = |name: &str| obj.get(name).and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if let (Some(i), Some(cost)) = (at("cost"), price_row(text("req_id"), text("model"), int("input"), int("cache_read"),
+                                                                 int("cw5m"), int("cw1h"), int("output"), int("fast") != 0)) {
+                vals[i] = rusqlite::types::Value::Real(cost);
+            }
+        } else if table == "tool_calls" {
+            if let Some(i) = at("target").filter(|_| obj.get("target").is_some_and(serde_json::Value::is_string)) {
+                vals[i] = crate::transcript::clean_target(text("tool"), text("target"))
+                    .map_or(rusqlite::types::Value::Null, |t| capped(rusqlite::types::Value::Text(t)));
+            }
+        }
         let ph: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
         let sql = format!("{verb} INTO {table} ({}) VALUES ({})", cols.join(", "), ph.join(", "));
         match conn.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(vals)) {
@@ -541,8 +621,10 @@ pub fn set_ship_watermark(conn: &Connection, table: &str, rowid: i64) -> Result<
 
 /// (offset, current turn origin, current turn id) where the last read stopped.
 pub fn file_state(conn: &Connection, path: &str) -> Result<(u64, Option<String>, Option<String>)> {
+    // asked for every transcript, every minute
     let row = conn
-        .query_row("SELECT offset, turn_origin, turn_id FROM files WHERE path = ?1", [path], |r| {
+        .prepare_cached("SELECT offset, turn_origin, turn_id FROM files WHERE path = ?1")?
+        .query_row([path], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
         })
         .optional()?;
@@ -794,5 +876,34 @@ mod tests {
         // and a prompt row from an older machine isn't kept
         import_rows(&hub, "session_meta", &[json!({"session_id": "s", "kind": "prompt", "value": "secret"}), json!({"session_id": "s", "kind": "title", "value": "t"})], "box").unwrap();
         assert_eq!(hub.query_row("SELECT group_concat(kind) FROM session_meta", [], |r| r.get::<_, String>(0)).unwrap(), "title");
+    }
+
+    #[test]
+    fn stored_costs_and_commands_are_put_right_once() {
+        let c = mem();
+        let row = |id: &str, model: &str, input: i64, cost: f64| {
+            c.execute("INSERT INTO requests(req_id, msg_id, machine, session_id, ts, model, input, cost) VALUES (?1, ?1, 'm', 's', '2026-12-01T00:00:00Z', ?2, ?3, ?4)",
+                      rusqlite::params![id, model, input, cost]).unwrap();
+        };
+        row("a", "claude-opus-5-6", 1_000_000, 0.01);
+        row("day", "claude-haiku-5-5", 1_000_000, 0.02);
+        c.execute("INSERT INTO tool_calls(tool_use_id, session_id, tool, target) VALUES ('t', 's', 'Bash', 'mysql -psecret')", []).unwrap();
+        c.execute_batch("PRAGMA user_version = 16;").unwrap();
+        migrate(&c).unwrap();
+        let cost = |id: &str| c.query_row("SELECT cost FROM requests WHERE req_id = ?1", [id], |r| r.get::<_, f64>(0)).unwrap();
+        assert_eq!(cost("a"), crate::pricing::cost_usd("claude-opus-5-6", 1_000_000, 0, 0, 0, 0, false));
+        assert_eq!(cost("day"), 0.02, "a folded day of a model priced by size stays");
+        let t: Option<String> = c.query_row("SELECT target FROM tool_calls", [], |r| r.get(0)).unwrap();
+        assert!(!t.unwrap_or_default().contains("secret"));
+    }
+
+    #[test]
+    fn what_an_older_machine_sends_is_priced_and_cleaned_here() {
+        let hub = mem();
+        import_rows(&hub, "requests", &[json!({"req_id": "r", "msg_id": "m", "session_id": "s", "model": "claude-opus-5-6", "input": 1_000_000, "cost": 99.0})], "box").unwrap();
+        assert_eq!(hub.query_row("SELECT cost FROM requests", [], |r| r.get::<_, f64>(0)).unwrap(), crate::pricing::cost_usd("claude-opus-5-6", 1_000_000, 0, 0, 0, 0, false));
+        import_rows(&hub, "tool_calls", &[json!({"tool_use_id": "t", "session_id": "s", "tool": "WebFetch", "target": "me:secret@example.com"})], "box").unwrap();
+        let t: Option<String> = hub.query_row("SELECT target FROM tool_calls", [], |r| r.get(0)).unwrap();
+        assert!(!t.unwrap_or_default().contains("secret"));
     }
 }

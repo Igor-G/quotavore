@@ -336,6 +336,12 @@ pub fn undo_change(a: &Applied, force: bool, log: &mut Vec<String>) -> Result<bo
             log.push(format!("{} was changed since; left alone. Force to restore anyway", a.file));
             return Ok(false);
         }
+        // forced over someone's edits: they're kept in a backup next to it
+        if cur.is_some() && cur.as_deref() != a.after.as_str() {
+            if let Some(b) = backup(&file)? {
+                log.push(format!("your edited version is kept in {b}"));
+            }
+        }
         match a.before.as_ref().and_then(Value::as_str) {
             Some(old) => {
                 crate::config::write_atomic(&file, old.as_bytes(), None)?;
@@ -458,12 +464,7 @@ pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> 
             }
         }
     }
-    let mut applied = Vec::new();
-    for c in &f.changes {
-        if let Some(a) = apply_change(c, dry_run, log)? {
-            applied.push(a);
-        }
-    }
+    let applied = apply_all(&f.changes, dry_run, log)?;
     if routing && crate::prefs::Prefs::load().choice("route.by_task") == "off" {
         if !dry_run {
             crate::prefs::set("route.by_task", Some(Value::String("on".into())))?;
@@ -478,6 +479,28 @@ pub fn record(f: &Finding, auto: bool, dry_run: bool, log: &mut Vec<String>) -> 
         return Ok(None);
     }
     journal(f, auto, applied).map(Some)
+}
+
+/// Make every change, or none: when one fails, what's written already goes back (it would stay in
+/// place with nothing to undo it by).
+fn apply_all(changes: &[Change], dry_run: bool, log: &mut Vec<String>) -> Result<Vec<Applied>> {
+    let mut applied: Vec<Applied> = Vec::new();
+    for c in changes {
+        match apply_change(c, dry_run, log) {
+            Ok(a) => applied.extend(a),
+            Err(e) => {
+                if !dry_run {
+                    for a in applied.iter().rev() {
+                        if let Err(u) = undo_change(a, false, log) {
+                            log.push(format!("couldn't restore {}: {u:#}", a.file));
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(applied)
 }
 
 /// Start measuring a recommendation you act on yourself (a habit: there is nothing to
@@ -905,4 +928,41 @@ mod tests {
         assert!(project_dir_ok(&real.display().to_string()).is_ok());
     }
 
+    #[test]
+    fn restoring_over_an_edited_file_keeps_the_edits_in_a_backup() {
+        let dir = std::env::temp_dir().join(format!("quotavore-test-forced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let log = &mut Vec::new();
+        let c = Change { target: Target::File(dir.join(".claude/agents/r.md").display().to_string()), path: vec![], op: Op::Write { content: "ours".into(), expect: None } };
+        if let Ok(Some(a)) = apply_change(&c, false, log) {
+            std::fs::write(&a.file, "edited").unwrap();
+            assert!(!undo_change(&a, false, log).unwrap());
+            assert!(undo_change(&a, true, log).unwrap());
+            let folder = Path::new(&a.file).parent().unwrap();
+            let kept = std::fs::read_dir(folder).unwrap().flatten().find(|e| e.file_name().to_string_lossy().contains("quotavore-backup")).expect("a backup");
+            assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), "edited");
+        } else {
+            panic!("a file change wasn't applied: {log:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fix_that_fails_half_way_puts_back_what_it_wrote() {
+        let dir = std::env::temp_dir().join(format!("quotavore-test-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (good, bad) = (dir.join("good"), dir.join("bad"));
+        for d in [&good, &bad] {
+            std::fs::create_dir_all(d.join(".claude")).unwrap();
+        }
+        std::fs::write(good.join(".claude/settings.local.json"), r#"{"model":"opus"}"#).unwrap();
+        std::fs::write(bad.join(".claude/settings.local.json"), "{ not json").unwrap();
+        let set = |d: &Path| Change { target: Target::Project(d.display().to_string()), path: vec!["env".into(), "K".into()], op: Op::Set(json!("1")) };
+        assert!(apply_all(&[set(&good), set(&bad)], false, &mut Vec::new()).is_err());
+        let now: Value = serde_json::from_slice(&std::fs::read(good.join(".claude/settings.local.json")).unwrap()).unwrap();
+        assert_eq!(now, json!({"model": "opus"}));
+        assert_eq!(std::fs::read_to_string(bad.join(".claude/settings.local.json")).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

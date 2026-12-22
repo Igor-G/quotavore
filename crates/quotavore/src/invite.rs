@@ -61,13 +61,22 @@ pub fn answer(conn: &Connection, owner: &Owner, inv: &HubInvite, local: &str) ->
         let reply = crate::hub::register(conn, None, &o.hello, None, "invite", local)?;
         let mid = reply.get("machine_id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let shown = reply.get("name").and_then(Value::as_str).unwrap_or("?").to_owned();
-        // counted before anything can fail, so a half-done join still counts toward the day's 5
+        // noted before anything can fail
         log(conn, Some(&shown), "joined", Some(&mid));
-        if let Some(key) = reply.get("key").and_then(Value::as_str).and_then(key_from_hex) {
-            owner.register(&mid, &key)?;
-            conn.execute("UPDATE machines SET relay_box = ?1 WHERE machine_id = ?2", params![owner.box_id, mid])?;
+        let tell = || -> Result<()> {
+            if let Some(key) = reply.get("key").and_then(Value::as_str).and_then(key_from_hex) {
+                owner.register(&mid, &key)?;
+                conn.execute("UPDATE machines SET relay_box = ?1 WHERE machine_id = ?2", params![owner.box_id, mid])?;
+            }
+            owner.enroll_reply(&id, &o.answer(&reply, t))
+        };
+        if let Err(e) = tell() {
+            // the machine never heard: forget this try, so the same request is answered next time
+            // rather than taken for a copy
+            take_back(conn, &mid, &o.machine_pub)?;
+            let _ = owner.revoke(&mid);
+            return Err(e);
         }
-        owner.enroll_reply(&id, &o.answer(&reply, t))?;
         eprintln!("quotavore relay: '{}' joined with the invite", printable_line(&shown));
         quotavore_core::guard::notify("Quotavore: a machine joined", &format!("'{shown}' joined with your invite. Not yours? quotavore hub forget {shown}"));
         joined += 1;
@@ -75,6 +84,15 @@ pub fn answer(conn: &Connection, owner: &Owner, inv: &HubInvite, local: &str) ->
     let _ = conn.execute("DELETE FROM enroll_seen WHERE at < ?1", [now() - 86_400]);
     let _ = conn.execute("DELETE FROM enroll_log WHERE at < ?1", [now() - 90 * 86_400]);
     Ok(joined)
+}
+
+/// Forget a join whose answer couldn't be sent. (Each answer that does go out counts toward the
+/// day's joins, and only this machine's own trouble reaching the relay ends up here.)
+fn take_back(conn: &Connection, mid: &str, machine_pub: &str) -> Result<()> {
+    conn.execute("DELETE FROM machines WHERE machine_id = ?1", [mid])?;
+    conn.execute("DELETE FROM enroll_seen WHERE machine_pub = ?1", [machine_pub])?;
+    conn.execute("DELETE FROM enroll_log WHERE machine_id = ?1", [mid])?;
+    Ok(())
 }
 
 fn log(conn: &Connection, name: Option<&str>, outcome: &str, mid: Option<&str>) {
@@ -358,6 +376,21 @@ pub fn hook_notice() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_join_that_couldnt_be_answered_can_be_tried_again() {
+        let c = quotavore_core::rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(quotavore_core::db::SCHEMA).unwrap();
+        quotavore_core::db::migrate(&c).unwrap();
+        for (m, k) in [("m1", "k1"), ("m2", "k2")] {
+            c.execute("INSERT INTO enroll_seen(machine_pub, at) VALUES (?1, 1)", [k]).unwrap();
+            super::log(&c, Some("box"), "joined", Some(m));
+        }
+        super::take_back(&c, "m1", "k1").unwrap();
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(n("SELECT group_concat(machine_pub) FROM enroll_seen"), "k2");
+        assert_eq!(n("SELECT group_concat(machine_id) FROM enroll_log"), "m2", "nor does it count toward the day's joins");
+    }
+
     #[test]
     fn a_main_machine_that_doesnt_answer_is_asked_hourly_after_three_tries() {
         let ten = std::time::Duration::from_secs(600);

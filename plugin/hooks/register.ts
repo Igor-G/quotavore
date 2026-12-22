@@ -156,11 +156,20 @@ async function choose($: EngineInterface, description: string, tokens: number): 
   return mode
 }
 
+/** Do two tasks share most of the shorter one's words (of 4 letters or more)? */
+export function alike(a: string, b: string): boolean {
+  const words = (t: string) => new Set(t.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [])
+  const [x, y] = [words(a), words(b)].sort((p, q) => p.size - q.size)
+  if (!x || !y || x.size === 0) return false
+  return [...x].filter(w => y.has(w)).length / x.size >= 0.5
+}
+
 // The briefing for a subagent Claude starts in place of a fork it was refused.
-function takeBriefing(description: string, now: number): Promise<string> | undefined {
+function takeBriefing(description: string, prompt: string, now: number): Promise<string> | undefined {
   pending = pending.filter(p => now - p.at < 300_000)
   const i = pending.findIndex(p => p.description === description)
-  const j = i >= 0 ? i : pending.findIndex(p => now - p.at < 120_000)
+  // described another way: only one whose task reads much the same, not whatever starts next
+  const j = i >= 0 ? i : pending.findIndex(p => now - p.at < 120_000 && alike(p.prompt, prompt))
   if (j < 0) return undefined
   const [p] = pending.splice(j, 1)
   return p?.brief
@@ -189,7 +198,7 @@ export const register: Register = on => {
     }
     if (mode !== 'summary' && mode !== 'fresh') return next(e)
     const brief = mode === 'summary' ? briefing($, e.prompt) : Promise.resolve('')
-    pending.push({ description: e.description, at: await $.clock.now(), brief })
+    pending.push({ description: e.description, prompt: e.prompt, at: await $.clock.now(), brief })
     return { deny: mode === 'summary' ? REFUSE_SUMMARY : REFUSE_FRESH }
   }).catch(($, e, next) => next(e)) // never in the way: on any failure the call goes ahead as Claude made it
 
@@ -197,7 +206,7 @@ export const register: Register = on => {
   on('agent.spawn', async ($, e, next) => {
     if (e.fork || e.resume || e.isTeammate || e.workflow) return next(e)
     let prompt = e.prompt
-    const brief = await takeBriefing(e.description, await $.clock.now())
+    const brief = await takeBriefing(e.description, e.prompt, await $.clock.now())
     if (brief) prompt = `${brief}\n\n---\n\n${e.prompt}`
     const call = {
       op: 'spawn',

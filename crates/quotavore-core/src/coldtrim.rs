@@ -265,15 +265,10 @@ fn to_clipboard(text: &str) -> bool {
 
 /// Load new lines of coldtrim.jsonl into `hook_events`.
 pub fn ingest_log(conn: &Connection) -> anyhow::Result<usize> {
-    let p = crate::paths::quotavore_home().join("coldtrim.jsonl");
-    let Ok(bytes) = std::fs::read(&p) else { return Ok(0) };
-    let key = p.display().to_string();
-    let offset: i64 = conn.query_row("SELECT offset FROM files WHERE path = ?1", [&key], |r| r.get(0)).unwrap_or(0);
-    let start = if (offset as usize) <= bytes.len() { offset as usize } else { 0 };
-    let chunk = &bytes[start..];
-    let Some(end) = chunk.iter().rposition(|b| *b == b'\n') else { return Ok(0) };
+    let log = crate::paths::quotavore_home().join("coldtrim.jsonl");
+    let Some((key, chunk, next)) = crate::filter::new_lines(conn, &log) else { return Ok(0) };
     let mut n = 0;
-    for line in chunk[..end].split(|b| *b == b'\n') {
+    for line in chunk.split(|b| *b == b'\n') {
         let Ok(e) = serde_json::from_slice::<Event>(line) else { continue };
         n += conn.execute(
             "INSERT OR IGNORE INTO hook_events (ts, session_id, kind, action, value) VALUES (?1, ?2, 'coldtrim', ?3, ?4)",
@@ -282,7 +277,7 @@ pub fn ingest_log(conn: &Connection) -> anyhow::Result<usize> {
     }
     conn.execute(
         "INSERT INTO files (path, offset, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, updated_at = excluded.updated_at",
-        rusqlite::params![key, (start + end + 1) as i64, crate::actions::now_iso()],
+        rusqlite::params![key, next, crate::actions::now_iso()],
     )?;
     Ok(n)
 }

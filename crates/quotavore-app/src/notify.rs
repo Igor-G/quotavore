@@ -1,7 +1,8 @@
 //! System notifications posted from the app bundle, so macOS shows them as Quotavore (its
 //! name, its icon, its own switch in System Settings › Notifications) and a click opens
 //! the app. The agent runs `quotavore-app --notify <title> <body>`: this posts and exits
-//! without starting the UI. If that fails, the agent falls back to osascript.
+//! without starting the UI. If that fails, the agent falls back to osascript, unless the person
+//! turned Quotavore's notifications off.
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -12,9 +13,23 @@ mod mac {
     use objc2::runtime::Bool;
     use objc2_foundation::{NSError, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
+        UNAuthorizationOptions, UNAuthorizationStatus, UNNotificationSettings, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
         UNUserNotificationCenter,
     };
+
+    /// Said when the person turned Quotavore's notifications off: nothing else may show them then.
+    pub const OFF: &str = "notifications are off for Quotavore in System Settings › Notifications";
+
+    /// Turned off in System Settings (rather than never asked, or not possible for this build).
+    fn denied() -> bool {
+        let (tx, rx) = mpsc::channel();
+        let done = RcBlock::new(move |s: std::ptr::NonNull<UNNotificationSettings>| {
+            // SAFETY: the framework passes a valid settings object for the block's lifetime
+            let _ = tx.send(unsafe { s.as_ref() }.authorizationStatus() == UNAuthorizationStatus::Denied);
+        });
+        UNUserNotificationCenter::currentNotificationCenter().getNotificationSettingsWithCompletionHandler(&done);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    }
 
     fn describe(err: *mut NSError, fallback: &str) -> String {
         // SAFETY: the framework passes either null or a valid NSError for the block's lifetime
@@ -28,7 +43,7 @@ mod mac {
             let _ = tx.send(if granted.as_bool() {
                 Ok(())
             } else {
-                Err(describe(err, "notifications are off for Quotavore in System Settings › Notifications"))
+                Err(describe(err, OFF))
             });
         });
         UNUserNotificationCenter::currentNotificationCenter()
@@ -37,7 +52,7 @@ mod mac {
     }
 
     pub fn post(title: &str, body: &str) -> Result<(), String> {
-        authorize(Duration::from_secs(30))?;
+        authorize(Duration::from_secs(30)).map_err(|e| if denied() { OFF.to_owned() } else { e })?;
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
         content.setBody(&NSString::from_str(body));
@@ -54,7 +69,10 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{authorize, post};
+pub use mac::{authorize, post, OFF};
+
+#[cfg(not(target_os = "macos"))]
+pub const OFF: &str = "";
 
 #[cfg(not(target_os = "macos"))]
 pub fn post(_title: &str, _body: &str) -> Result<(), String> {
@@ -74,7 +92,7 @@ pub fn from_args() -> Option<i32> {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("quotavore-app: {e}");
-            1
+            if e == OFF { quotavore_core::guard::NOTIFY_OFF } else { 1 }
         }
     })
 }

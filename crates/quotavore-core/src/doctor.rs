@@ -296,6 +296,10 @@ fn member_checks(hub: &Value, checks: &mut Vec<Check>) {
 pub fn run() -> Report {
     let cfg = config::load();
     let mut checks = Vec::new();
+    if let Err(e) = config::read_json(&crate::paths::config_path()) {
+        checks.push(check(Level::Fail, format!("Quotavore's settings can't be read, so the defaults are used and nothing is saved: {e:#}"))
+            .fix("correct the file by hand, then: quotavore agent restart"));
+    }
     let addresses = net::addresses();
     checks.push(if agent_running() {
         check(Level::Ok, "agent is running")

@@ -868,6 +868,10 @@ fn fold_requests(conn: &Connection, before: &str, upto: i64) -> Result<usize> {
 pub fn tidy_db(conn: &Connection, now: i64, ships: bool, detail_days: i64, settled: i64) -> Result<Tidied> {
     let mut t = Tidied::default();
     let mark = |tbl: &str| if ships { crate::db::ship_watermark(conn, tbl).unwrap_or(0) } else { i64::MAX };
+    // the newest row of a table always stays: SQLite numbers the next row from it, and a table
+    // emptied while a machine was idle would start again at 1, below what this machine has marked
+    // as sent, so its new rows would never go out
+    let below_last = |tbl: &str, upto: i64| upto.min(conn.query_row(&format!("SELECT ifnull(MAX(rowid), 0) - 1 FROM {tbl}"), [], |r| r.get(0)).unwrap_or(0));
     let upto = mark("meter");
     t.raw_cleared = conn.execute(
         "UPDATE meter SET raw_rate_limits = NULL, raw_prompt_cache = NULL
@@ -889,9 +893,9 @@ pub fn tidy_db(conn: &Connection, now: i64, ships: bool, detail_days: i64, settl
         let before = chrono::DateTime::from_timestamp(now - detail_days * DAY, 0)
             .unwrap_or_default()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        t.requests_folded = fold_requests(conn, &before, mark("requests").min(settled))?;
+        t.requests_folded = fold_requests(conn, &before, below_last("requests", mark("requests").min(settled)))?;
         for tbl in ["tool_outputs", "filter_events", "tool_calls"] {
-            t.tool_rows_dropped += conn.execute(&format!("DELETE FROM {tbl} WHERE ts < ?1 AND rowid <= ?2"), rusqlite::params![before, mark(tbl)])?;
+            t.tool_rows_dropped += conn.execute(&format!("DELETE FROM {tbl} WHERE ts < ?1 AND rowid <= ?2"), rusqlite::params![before, below_last(tbl, mark(tbl))])?;
         }
     }
     // rows made smaller leave part-filled pages rather than free ones: compact after a big
@@ -1349,6 +1353,7 @@ mod tests {
         assert_eq!((n, turn), (30, None));
         // a late row for a folded day folds in; running again changes nothing else
         req("a9", &at(100, 9), "s1", "opus");
+        req("f", &at(7, 2), "s1", "opus"); // (the newest row of all always stays as it is)
         tidy_db(&c, NOW, false, 90, i64::MAX).unwrap();
         assert_eq!(c.query_row("SELECT input FROM requests WHERE req_id = 'day' AND model = 'opus' AND session_id = 's1'", [], |r| r.get::<_, i64>(0)).unwrap(), 40);
         assert_eq!(tidy_db(&c, NOW, false, 90, i64::MAX).unwrap().requests_folded, 0);
@@ -1402,10 +1407,39 @@ mod tests {
         for id in ["a", "b"] {
             crate::db::upsert_request(&c, &r(id, 100), "mac", "", None).unwrap();
         }
+        crate::db::upsert_request(&c, &r("x", 2), "mac", "", None).unwrap();
         assert_eq!(tidy_db(&c, now, false, 90, i64::MAX).unwrap().requests_folded, 1);
         crate::db::upsert_request(&c, &r("a", 100), "mac", "", None).unwrap();
-        crate::db::upsert_request(&c, &r("x", 2), "mac", "", None).unwrap();
         let (n, input): (i64, i64) = c.query_row("SELECT COUNT(*), SUM(input) FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((n, input), (2, 30), "the folded day still counts 20; today's request is added");
+    }
+
+    #[test]
+    fn row_numbers_a_machine_marked_as_sent_are_never_used_again() {
+        // everything old and sent: the newest row stays, so the next one is numbered above it
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let old = chrono::DateTime::from_timestamp(NOW - 100 * DAY, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let add = |i: i64| {
+            c.execute("INSERT INTO requests (req_id, msg_id, session_id, ts, model, input, cost) VALUES (?1, 'm', 's', ?2, 'opus', 1, 1)", rusqlite::params![format!("r{i}"), old]).unwrap();
+            c.execute("INSERT INTO tool_calls (tool_use_id, session_id, req_id, ts, tool) VALUES (?1, 's', ?1, ?2, 'Read')", rusqlite::params![format!("r{i}"), old]).unwrap();
+            c.execute("INSERT INTO tool_outputs (tool_use_id, session_id, ts, bytes) VALUES (?1, 's', ?2, 9)", rusqlite::params![format!("r{i}"), old]).unwrap();
+        };
+        (0..5).for_each(add);
+        for t in ["requests", "tool_calls", "tool_outputs"] {
+            crate::db::set_ship_watermark(&c, t, 5).unwrap();
+        }
+        tidy_db(&c, NOW, true, 90, i64::MAX).unwrap();
+        add(9);
+        for t in ["requests", "tool_calls", "tool_outputs"] {
+            let top: i64 = c.query_row(&format!("SELECT MAX(rowid) FROM {t}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(top, 6, "{t}");
+        }
+        // and compacting the database keeps the numbers (SQLite gives a table without an index new ones)
+        for t in crate::db::SHIP_TABLES {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM pragma_index_list(?1)", [t], |r| r.get(0)).unwrap();
+            assert!(n > 0, "{t} has no index: VACUUM would number its rows again");
+        }
     }
 }

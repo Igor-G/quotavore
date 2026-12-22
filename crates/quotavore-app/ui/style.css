@@ -106,8 +106,8 @@ header .back, header .page-title { display: none; }
 .bar .fill.warn { background: var(--warning); }
 .bar .fill.crit { background: var(--critical); }
 .bar .proj { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: var(--text-3); }
-.meter .line { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 17px; }
-.meter .sub { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter .line { font-size: 12px; font-weight: 600; color: var(--text); min-height: 17px; }
+.meter .sub { font-size: 12px; color: var(--text-3); }
 .status { font-weight: 600; }
 .status.good { color: var(--good-ink); }
 .status.warn { color: var(--warning-ink); }
@@ -162,10 +162,12 @@ h3 .aside { margin-left: auto; font-weight: 500; color: var(--text-3); }
 .item .right { text-align: right; font-variant-numeric: tabular-nums; }
 .item .right small { display: block; color: var(--text-2); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); grid-row: span 2; }
-.dot.busy { background: var(--good); animation: pulse 1.6s ease-out infinite; }
+.dot.busy { background: var(--good); position: relative; }
+/* a ring that only scales and fades: the graphics layer does it, nothing is painted again */
+.dot.busy::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: rgba(10,172,35,.5); animation: pulse 1.6s ease-out infinite; will-change: transform, opacity; pointer-events: none; }
 .dot.active { background: var(--accent); }
 .dot.warn { background: var(--warning); }
-@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10,172,35,.5); } 100% { box-shadow: 0 0 0 6px rgba(10,172,35,0); } }
+@keyframes pulse { 0% { transform: scale(1); opacity: 1; } 100% { transform: scale(2.5); opacity: 0; } }
 details.more > summary { list-style: none; cursor: pointer; color: var(--text-2); padding: 2px 4px 10px; font-size: 12px; font-weight: 500; }
 details.more > summary::-webkit-details-marker { display: none; }
 details.more > summary::after { content: " ›"; color: var(--text-3); }
@@ -198,6 +200,7 @@ details.more[open] > summary::after { content: " ⌄"; }
 
 /* rows that open in place: sessions, suggestions, applied changes */
 .use { padding: 9px 10px; border-radius: var(--r-row); cursor: pointer; }
+.use > [role="button"] { border-radius: 8px; }
 .use:hover { background: var(--hover); }
 .use.open { background: var(--hover); }
 .use .head { display: flex; gap: 8px; align-items: baseline; }
@@ -205,6 +208,7 @@ details.more[open] > summary::after { content: " ⌄"; }
 .use .head .pts { font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
 .use .head .state { font-size: 12px; flex: none; }
 .use > .meta { color: var(--text-2); font-size: 12px; margin-top: 1px; }
+.use.plain { cursor: default; }
 .use.focus { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
 .stack { display: flex; gap: 2px; height: 8px; margin-top: 6px; }
 .stack i { display: block; height: 100%; min-width: 3px; }
@@ -248,7 +252,7 @@ details.more[open] > summary::after { content: " ⌄"; }
   font-weight: 650; font-size: 14px; background: hsl(var(--h) 70% 55% / 0.18); color: hsl(var(--h) 65% var(--av-l)); }
 .av .dot { position: absolute; right: -3px; bottom: -3px; width: 10px; height: 10px; box-shadow: 0 0 0 2px var(--bg); }
 .av .dot:not(.busy):not(.active) { background: var(--text-3); }
-.av .dot.busy { animation: none; }
+.av .dot.busy::after { content: none; }
 html.vibrant .av .dot { box-shadow: none; }
 .kind { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; line-height: 16px; font-weight: 600;
   vertical-align: 1px; background: var(--fill); color: var(--text-2); }
@@ -257,13 +261,18 @@ html.vibrant .av .dot { box-shadow: none; }
   border-radius: 999px; font-size: 10.5px; line-height: 16px; font-weight: 650; vertical-align: 1px; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; background: hsl(var(--h) 70% 55% / 0.18); color: hsl(var(--h) 65% var(--av-l)); }
 .mtag svg { width: 11px; height: 11px; flex: none; }
+.mtag span { overflow: hidden; text-overflow: ellipsis; }
 .mtag.me { background: var(--fill); color: var(--text-2); }
-.use .head .mtag { margin: 0 6px 0 4px; flex: none; align-self: center; }
+.use .head .mtag { margin: 0 6px 0 4px; flex: none; align-self: center; max-width: 110px; }
 .item .title.rename { display: flex; gap: 6px; align-items: center; overflow: visible; }
 .item .title.rename input { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--text); background: var(--fill); border: 0;
   border-radius: 10px; padding: 5px 10px; outline: none; user-select: text; }
 .item .title.rename input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
 .item .title .link { font-weight: 500; font-size: 12px; margin-left: 4px; }
+/* a name with a button after it: the name gives way, the button stays */
+.item .title.named { display: flex; align-items: baseline; }
+.item .title.named > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.item .title.named .link { flex: none; }
 /* a recommendation's machines, largest first */
 .rec ul.where { list-style: none; padding: 0; margin: 2px 0 8px; display: grid; gap: 4px; }
 .rec ul.where li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
@@ -272,7 +281,7 @@ html.vibrant .av .dot { box-shadow: none; }
 .kind.k-headless, .kind.k-scheduled, .kind.k-background { background: var(--kind-bg); color: var(--kind-ink); }
 
 /* ---- controls ----------------------------------------------------------------- */
-.btn { border: 0; background: var(--fill); padding: 5px 13px; border-radius: 999px; font-weight: 550; font-size: 12px; }
+.btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; border: 0; background: var(--fill); padding: 5px 13px; border-radius: 999px; font-weight: 550; font-size: 12px; }
 .btn:hover { background: var(--fill-2); }
 .btn.primary { background: var(--accent); color: var(--accent-ink); }
 .btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
@@ -293,7 +302,7 @@ html.vibrant .av .dot { box-shadow: none; }
   border-radius: 50%; border: 2px solid rgba(0,0,0,.12); border-top-color: rgba(0,0,0,.55); animation: switch-spin .7s linear infinite; }
 .switch.pending[aria-checked="true"]::before { left: 19px; border-top-color: var(--good); }
 @keyframes switch-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .switch.pending::before { animation-duration: 2s; } }
+@media (prefers-reduced-motion: reduce) { .switch.pending::before { animation-duration: 2s; } .dot.busy::after { animation: none; content: none; } }
 .nav-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px; border: 0; border-radius: var(--r-row); background: transparent; text-align: left; }
 .nav-row:hover { background: var(--hover); }
 .nav-row .txt { flex: 1; }
@@ -314,7 +323,7 @@ html.vibrant .av .dot { box-shadow: none; }
 .link:hover { color: var(--text); background: var(--fill); }
 .link.quiet { color: var(--text-3); }
 
-#toast { position: fixed; left: 50%; bottom: 20px; transform: translate(-50%, 12px); opacity: 0; pointer-events: none; max-width: 340px; padding: 9px 14px; border-radius: 999px; background: #1d1d1f; color: #fff; font-size: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.25); transition: opacity .2s, transform .2s; }
+#toast { position: fixed; left: 50%; bottom: 20px; transform: translate(-50%, 12px); opacity: 0; pointer-events: none; width: max-content; max-width: calc(100vw - 40px); overflow-wrap: anywhere; padding: 9px 14px; border-radius: 18px; background: #1d1d1f; color: #fff; font-size: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.25); transition: opacity .2s, transform .2s; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ---- Machines and Advanced ------------------------------------------------------ */

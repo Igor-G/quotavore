@@ -1,5 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import { alike } from './register'
 
 const out = (exitCode: number, stdout = '') => ({
   value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
@@ -65,4 +66,11 @@ test('a -p run is never asked', async ($, on) => {
   await clock.advance(2000)
   expect(m.asked).toEqual([])
   expect(m.ran.some(a => a.includes('--ask'))).toBe(false)
+})
+
+test('a briefing goes only to a subagent doing the same task', () => {
+  const fork = 'Review the billing exporter for retry bugs and write a report'
+  expect(alike(fork, 'You are a fresh subagent. Review the billing exporter code for bugs in the retry path, then report.')).toBe(true)
+  expect(alike(fork, 'Find where the sidebar colours are defined')).toBe(false)
+  expect(alike('', fork)).toBe(false)
 })

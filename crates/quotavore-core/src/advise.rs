@@ -1443,7 +1443,7 @@ fn attached_context(conn: &Connection, ctx: &Context, w: &Window, out: &mut Vec<
 /// Effort levels by model: what Claude Code uses when nothing is pinned.
 fn default_effort(model: &str) -> &'static str {
     let m = model.strip_prefix("claude-").unwrap_or(model);
-    if ["opus-5-5", "sonnet-5-5", "haiku-5-5", "fable-5-2"].iter().any(|p| m.starts_with(p)) {
+    if ["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6", "haiku-5-5", "fable-5-2"].iter().any(|p| m.starts_with(p)) {
         "medium"
     } else if m.starts_with("opus-4-7") {
         "xhigh"

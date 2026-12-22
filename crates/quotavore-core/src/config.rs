@@ -25,7 +25,10 @@ pub fn load() -> Value {
         .unwrap_or(Value::Object(Default::default()))
 }
 
+/// Write config.json. Refused while the file there can't be read as settings (a slip while editing
+/// it by hand): `load` sees it as empty, and saving that would lose the pairing and its keys.
 pub fn save(cfg: &Value) -> Result<()> {
+    read_json(&paths::config_path())?;
     let home = paths::quotavore_home();
     fs::create_dir_all(&home)?;
     private(&home, 0o700);
@@ -129,7 +132,8 @@ pub fn backup(p: &Path) -> Result<Option<String>> {
     // a second backup within the same second gets a number
     for i in 1..100 {
         let suffix = if i == 1 { String::new() } else { format!("-{i}") };
-        let b = p.with_extension(format!("json.quotavore-backup-{stamp}{suffix}"));
+        let ext = p.extension().map_or("json".into(), |e| e.to_string_lossy());
+        let b = p.with_extension(format!("{ext}.quotavore-backup-{stamp}{suffix}"));
         match write_atomic_new(&b, &bytes) {
             Ok(()) => return Ok(Some(b.display().to_string())),
             Err(_) if fs::symlink_metadata(&b).is_ok() => continue,

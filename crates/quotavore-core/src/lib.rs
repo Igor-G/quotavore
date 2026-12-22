@@ -14,6 +14,7 @@ pub mod config;
 pub mod dash;
 pub mod filter;
 pub mod guard;
+pub mod keep;
 pub mod doctor;
 pub mod connect;
 pub mod enroll;

@@ -36,6 +36,11 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+/// SHA-256 as `sha256sum` prints it.
+pub fn sha256_hex(b: &[u8]) -> String {
+    hex(&Sha256::digest(b))
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

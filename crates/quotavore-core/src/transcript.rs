@@ -297,31 +297,115 @@ fn as_str(v: &Option<Value>) -> Option<String> {
 }
 
 /// Program (and subcommand) of a shell command: "cd x && cargo build --release" -> "cargo build".
+/// Never an argument: they can hold passwords (`echo … | docker login`), so the second word is kept
+/// only for programs whose second word is a subcommand.
 pub fn shell_head(cmd: &str) -> Option<String> {
-    for seg in cmd.split(['&', ';', '|', '\n', '(', ')', '`']) {
-        let mut words = seg.split_whitespace().filter(|w| !(w.contains('=') && !w.starts_with('-') && !w.starts_with('/')));
+    for seg in segments(cmd) {
+        let mut words = seg.iter().map(String::as_str).filter(|w| !(w.contains('=') && !w.starts_with('-') && !w.starts_with('/')));
         let Some(first) = words.next() else { continue };
         let prog = first.rsplit('/').next().unwrap_or(first).trim_matches(|c| c == '"' || c == '\'');
-        if prog.is_empty() || matches!(prog, "cd" | "export" | "set" | "time" | "sudo" | "env" | "nohup" | "then" | "do" | "if" | "{" | "}") {
+        if !plain_program(prog) || matches!(prog, "cd" | "export" | "set" | "time" | "sudo" | "env" | "nohup" | "then" | "do" | "if") {
             continue;
         }
         let mut head: String = prog.chars().take(32).collect();
-        if let Some(sub) = words.next() {
-            let simple = sub.len() <= 24 && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') && !sub.starts_with('-');
-            if simple && sub.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-                head.push(' ');
-                head.push_str(sub);
-            }
+        if let Some(sub) = words.next().filter(|s| SUBCOMMANDS.contains(&prog) && plain_subcommand(s)) {
+            head.push(' ');
+            head.push_str(sub);
         }
         return Some(head);
     }
     None
 }
 
+/// Programs whose second word says what they do ("git commit"), rather than being an argument.
+const SUBCOMMANDS: &[&str] = &[
+    "git", "gh", "glab", "hg", "jj", "svn", "cargo", "rustup", "npm", "npx", "pnpm", "yarn", "bun", "bunx", "deno", "node-gyp", "nx", "turbo",
+    "docker", "docker-compose", "podman", "kubectl", "helm", "terraform", "pulumi", "aws", "gcloud", "az", "go", "brew", "apt", "apt-get", "dnf",
+    "yum", "pacman", "pip", "pip3", "pipx", "uv", "uvx", "poetry", "conda", "make", "just", "gradle", "gradlew", "mvn", "mvnw", "dotnet", "swift", "xcrun",
+    "systemctl", "launchctl", "tmux", "wrangler", "vercel", "netlify", "fly", "flyctl", "heroku", "supabase", "firebase", "rails", "bundle",
+    "gem", "composer", "mix", "flutter", "dart", "claude", "quotavore", "forge", "hardhat", "anchor", "prisma", "openssl", "nix", "zig",
+    "stack", "cabal",
+];
+
+fn plain_program(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || "._+-$~".contains(c))
+}
+
+fn plain_subcommand(w: &str) -> bool {
+    w.len() <= 24 && w.starts_with(|c: char| c.is_ascii_alphabetic()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
+}
+
+/// The words of each command in a shell line, split where a new command starts. What's in quotes
+/// stays in its word (`PASS="two words" psql` is an assignment, then psql), comments go.
+fn segments(cmd: &str) -> Vec<Vec<String>> {
+    let (mut out, mut seg, mut word) = (Vec::new(), Vec::new(), String::new());
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\\') => word.push(c),
+            (_, '\\') => match chars.next() {
+                Some('\n') | None => {}
+                Some(n) => word.extend([c, n]),
+            },
+            (Some(q), _) => {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, '"' | '\'') => {
+                word.push(c);
+                quote = Some(c);
+            }
+            (None, '#') if word.is_empty() => {
+                chars.by_ref().find(|c| *c == '\n');
+                out.push(std::mem::take(&mut seg));
+            }
+            (None, '&' | ';' | '|' | '\n' | '(' | ')' | '`') => {
+                if !word.is_empty() {
+                    seg.push(std::mem::take(&mut word));
+                }
+                out.push(std::mem::take(&mut seg));
+            }
+            (None, c) if c.is_whitespace() => {
+                if !word.is_empty() {
+                    seg.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        seg.push(word);
+    }
+    out.push(seg);
+    out
+}
+
+/// The host of a URL, without a user name or password in front of it.
 fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
     (!host.is_empty()).then(|| host.chars().take(64).collect())
+}
+
+/// A stored tool target as it's kept now: versions before 0.10.17 kept the second word of any shell
+/// command, and a user name and password in a fetched URL.
+pub fn clean_target(tool: &str, target: &str) -> Option<String> {
+    match tool {
+        "Bash" | "Monitor" => {
+            let mut words = target.split_whitespace();
+            let prog = words.next().filter(|p| plain_program(p))?;
+            match words.next().filter(|s| SUBCOMMANDS.contains(&prog) && plain_subcommand(s)) {
+                Some(sub) => Some(format!("{prog} {sub}")),
+                None => Some(prog.to_owned()),
+            }
+        }
+        "WebFetch" => host_of(target),
+        _ => Some(target.to_owned()),
+    }
 }
 
 fn target_of(name: &str, input: Option<&Value>) -> Option<String> {
@@ -610,6 +694,19 @@ mod tests {
         assert_eq!(shell_head("git commit -m 'secret message'").as_deref(), Some("git commit"));
         assert_eq!(shell_head("curl -s https://x.y/?token=abc").as_deref(), Some("curl"));
         assert_eq!(shell_head("   ").as_deref(), None);
+        // arguments are never kept, wherever they are
+        assert_eq!(shell_head("echo hunter2 | docker login -u me --password-stdin").as_deref(), Some("echo"));
+        assert_eq!(shell_head(r#"PGPASSWORD="correct horse battery" psql -h db"#).as_deref(), Some("psql"));
+        assert_eq!(shell_head("PASS='a b' ./deploy.sh prod").as_deref(), Some("deploy.sh"));
+        assert_eq!(shell_head("TOKEN=$(echo abc123def) curl x").as_deref(), Some("echo"));
+        assert_eq!(shell_head("vault login s3cr3t").as_deref(), Some("vault"));
+        assert_eq!(shell_head("# don't look; secret\ncargo test").as_deref(), Some("cargo test"));
+        assert_eq!(shell_head(r"X=a\ b psql").as_deref(), Some("psql"));
+        assert_eq!(host_of("https://alice:s3cret@example.com/x").as_deref(), Some("example.com"));
+        assert_eq!(clean_target("Bash", "echo hunter2").as_deref(), Some("echo"));
+        assert_eq!(clean_target("Bash", "git commit").as_deref(), Some("git commit"));
+        assert_eq!(clean_target("WebFetch", "a:b@example.com").as_deref(), Some("example.com"));
+        assert_eq!(clean_target("Read", "/a b/c d").as_deref(), Some("/a b/c d"));
         assert_eq!(host_of("https://docs.x.com/a?b=c").as_deref(), Some("docs.x.com"));
         let row = r#"{"type":"assistant","requestId":"r","sessionId":"s","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/a/b.rs"}},{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"ls -la"}}],"usage":{"input_tokens":1}}}"#;
         let Line::Request(r) = classify(row.as_bytes()) else { panic!() };

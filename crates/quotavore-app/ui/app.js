@@ -85,6 +85,30 @@ const store = {
   set(k, v) { try { v == null ? localStorage.removeItem("quotavore." + k) : localStorage.setItem("quotavore." + k, v); } catch (e) { /* private mode */ } },
 };
 
+// The 5 s refresh writes a part of the page only when it changed, and puts the keyboard focus (and
+// what was being typed) back where it was.
+function focusKey(el) {
+  const a = document.activeElement;
+  if (!a || a === el || !el.contains(a)) return null;
+  const by = (x) => { const d = [...x.attributes].find((t) => t.name.startsWith("data-")); return d ? `[${d.name}="${CSS.escape(d.value)}"]` : null; };
+  let sel = a.id ? "#" + CSS.escape(a.id) : by(a);
+  if (!sel) { const p = a.parentElement && by(a.parentElement); if (!p) return null; sel = `${p} > ${a.tagName.toLowerCase()}${a.getAttribute("role") ? "[role]" : ""}`; }
+  const typed = a.tagName === "INPUT";
+  return { sel, i: Math.max(0, [...el.querySelectorAll(sel)].indexOf(a)), value: typed ? a.value : null, at: typed && a.type !== "number" ? [a.selectionStart, a.selectionEnd] : null };
+}
+function put(el, html, before) {
+  if (el._html === html) return;
+  const k = focusKey(el);
+  el.innerHTML = html;
+  el._html = html;
+  if (before) before();
+  const all = k ? el.querySelectorAll(k.sel) : [], to = all[k && k.i] || all[0];
+  if (!to) return;
+  if (k.value != null && to.value !== k.value) to.value = k.value;
+  to.focus({ preventScroll: true });
+  if (k.at) to.setSelectionRange(k.at[0], k.at[1]);
+}
+
 // ---- meters -----------------------------------------------------------------------
 // Each limit says one thing in words: when it runs out, or where it lands, and when it resets.
 // The finer numbers (what 1% is worth, the share from outside Claude Code) live in Usage.
@@ -92,7 +116,7 @@ function renderMeters(s) {
   const names = { "5h": "5-hour limit", week: "Weekly limit" };
   const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
   const stale = s.meter_age_s != null && s.meter_age_s > 1800 ? ` · reading from ${ago(s.meter_age_s)}` : "";
-  $("#meters").innerHTML = ["5h", "week"].map((k) => {
+  put($("#meters"), ["5h", "week"].map((k) => {
     const m = by[k];
     if (!m && k === "5h" && s.no_five) {
       return `<div class="meter"><span class="name">${names[k]}</span><span class="pct">–</span>
@@ -104,26 +128,30 @@ function renderMeters(s) {
     }
     const p = m.projected_pct != null ? Math.min(m.projected_pct, 999) : null;
     // the bar's colour agrees with its words: where it is heading, not only where it is
+    const full = m.pct >= 100;
     const lvl = m.limit_at || m.pct >= 85 ? "crit" : m.pct >= 60 || (p != null && p >= 90) ? "warn" : "";
     let line = "";
-    if (m.limit_at) line = `<span class="status crit">Runs out ~${clock(m.limit_at)}</span>`;
+    if (full) line = `<span class="status crit">Limit reached</span>`;
+    else if (m.limit_at) line = `<span class="status crit">Runs out ~${clock(m.limit_at)}</span>`;
     else if (p != null && p >= 90) line = `<span class="status warn">On pace for ${Math.round(p)}%</span>`;
     else if (p != null) line = `On pace for ${Math.round(p)}%`;
     // the plan's limits changed inside this window (an upgrade): it counts from then
     const resets = `resets ${short(m.resets_at, s.now)}${m.changed_at ? ` · limits changed ${short(m.changed_at, s.now)}` : ""}`;
     const detail = [`resets in ${dur(m.resets_at - s.now)}`, m.usd_per_pct ? `1% ≈ ${money(m.usd_per_pct)} at list price` : "",
       m.untracked_pct >= 1 ? `≈${Math.round(m.untracked_pct)}% from outside Claude Code` : ""].filter(Boolean).join(" · ");
-    const proj = p != null && !m.limit_at ? `<div class="proj" style="left:calc(${Math.min(p, 100)}% - 1px)"></div>` : "";
+    const proj = p != null && !m.limit_at && !full ? `<div class="proj" style="left:calc(${Math.min(p, 100)}% - 1px)"></div>` : "";
     return `<div class="meter" title="${esc(detail)}">
       <span class="name">${names[k]}</span><span class="pct">${Math.round(m.pct)}<small>%</small></span>
       <div class="bar" role="meter" aria-valuenow="${m.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${names[k]}"><div class="fill ${lvl}" style="width:${Math.min(m.pct, 100)}%"></div>${proj}</div>
       <span class="line">${line}</span><span class="sub">${resets}${stale}</span></div>`;
-  }).join("");
+  }).join(""));
 }
 
 function renderBanner(s) {
   let b = "";
-  if (!s.agent_running) {
+  if (state.loadError) {
+    b = `<div class="banner"><div class="txt"><b>Couldn't refresh.</b> ${esc(state.loadError)}</div><button class="btn" data-refresh>Try again</button></div>`;
+  } else if (!s.agent_running) {
     b = `<div class="banner"><div class="txt"><b>Not collecting.</b> The background agent isn't running. It reads Claude Code's files and starts at login.</div>
       <button class="btn primary" data-setup="agent">Start</button></div>`;
   } else if (!s.statusline_installed && !(s.meter || []).length) {
@@ -152,7 +180,7 @@ function renderBanner(s) {
       : `<b>${bytes(D.can)} of Claude Code's data can go.</b> From sessions that ended.`}</div>
       <button class="btn" data-diskopen>Review</button><button class="icon-btn" data-diskclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
   }
-  $("#banner").innerHTML = b;
+  put($("#banner"), b);
 }
 
 // ---- updates ------------------------------------------------------------------------
@@ -214,7 +242,7 @@ const MACHINE_ICON = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y=
 function machineTag(s, name, show = s.machines.length > 1) {
   if (!name || !show) return "";
   const me = s.machines.some((m) => m.this && m.name === name);
-  return `<span class="mtag ${me ? "me" : ""}" style="--h:${hue("machine:" + name)}" title="On ${esc(me ? "this Mac" : name)}">${MACHINE_ICON}${esc(me ? "This Mac" : name)}</span>`;
+  return `<span class="mtag ${me ? "me" : ""}" style="--h:${hue("machine:" + name)}" title="On ${esc(me ? "this Mac" : name)}">${MACHINE_ICON}<span>${esc(me ? "This Mac" : name)}</span></span>`;
 }
 
 function kindBadge(i) {
@@ -270,6 +298,9 @@ function hue(name) {
 }
 const initial = (name) => (String(name || "?").match(/[\p{L}\p{N}]/u) || ["?"])[0];
 
+// The part of a row that opens it, for the keyboard and screen readers too.
+const opens = (open) => `role="button" tabindex="0" aria-expanded="${!!open}"`;
+
 // Two lines per session: its name and cost, then what it is doing. The rest opens in place.
 function liveItem(l, s) {
   const i = l.info || {};
@@ -296,7 +327,7 @@ function liveItem(l, s) {
     <div class="acts"><button class="btn" data-fork="${esc(l.session_id)}">✂ Trim and reopen</button></div>` : "";
   const spent = l.usd_5h > 0 ? `<div class="facts">${l.pts_5h != null ? pts(l.pts_5h) + "% of the 5-hour limit · " : ""}${money(l.usd_5h)} this window</div>` : "";
   return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
-    <div class="row"><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
+    <div class="row" ${opens(state.open.has(key))}><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
       <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${mtag}${badge}${esc(meta)}</div>${tipLine}</div>
       <div class="right">${right}</div></div>
     ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent + forkBlock, l.label)}</div>`;
@@ -377,7 +408,7 @@ function renderLimit(s) {
     <button class="icon-btn" data-period="${V.older ? V.older.end : ""}" ${V.older ? "" : "disabled"} aria-label="Earlier window" title="Earlier window">‹</button>
     <span class="when">${esc(when)}${pctTxt ? ` <span class="tot">· ${pctTxt}</span>` : ""}</span>
     <button class="icon-btn" data-period="${V.newer === "now" ? "now" : V.newer ? V.newer.end : ""}" ${V.newer ? "" : "disabled"} aria-label="Later window" title="Later window">›</button>
-    <span class="seg"><button data-win="5h" class="${w === "5h" ? "on" : ""}">5h</button><button data-win="week" class="${w === "week" ? "on" : ""}">Week</button></span></div>`;
+    <span class="seg"><button data-win="5h" aria-pressed="${w === "5h"}" class="${w === "5h" ? "on" : ""}">5h</button><button data-win="week" aria-pressed="${w === "week"}" class="${w === "week" ? "on" : ""}">Week</button></span></div>`;
   if (V.rows == null) return h + `<div class="list"><div class="empty">Loading…</div></div>`;
   const kinds = ORIGINS.filter(([k]) => rows.some((r) => r.origins[k] > 0));
   if (kinds.length > 1) h += `<div class="legend">${kinds.map(([, n, c]) => `<span style="--c:var(${c})">${n}</span>`).join("")}</div>`;
@@ -407,13 +438,20 @@ function renderLimit(s) {
     const i = r.info || {};
     const where = [money(r.usd) + " at list price", r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
     return `<div class="use ${open}" data-sid="${esc(r.session_id)}">
-      <div class="head"><span class="title">${esc(r.label)}</span>${machineTag(s, r.machine)}<span class="pts">${unit(r)}</span></div>
+      <div class="head" ${opens(open)}><span class="title">${esc(r.label)}</span>${machineTag(s, r.machine)}<span class="pts">${unit(r)}</span></div>
       <div class="stack" style="width:${Math.max(width, 2)}%">${segs}</div>
       ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<div class="facts">${esc(where)}</div>${parts.length > 1 ? `<table>${detail}</table>` : ""}`, r.label)}</div>`;
   }).join("");
+  // the list holds the biggest sessions: what the others spent, so it adds up
+  const rest = total != null ? total - rows.reduce((a, r) => a + r.usd, 0) : 0;
+  if (rows.length >= 12 && rest >= 0.01) {
+    const share = V.current && m && m.usd_per_pct ? pts(rest / m.usd_per_pct) + "%" : money(rest);
+    h += `<div class="use plain"><div class="head"><span class="title">All other sessions</span><span class="pts">${share}</span></div>
+      <div class="stack" style="width:${Math.max(Math.min((rest / max) * 100, 100), 2)}%"><i style="flex:1;background:var(--text-3)"></i></div></div>`;
+  }
   if (showOut) {
     h += `<div class="use out ${state.open.has("out") ? "open" : ""}" data-sid="out">
-      <div class="head"><span class="title">Outside Claude Code</span><span class="pts">≈${pts(out)}%</span></div>
+      <div class="head" ${opens(state.open.has("out"))}><span class="title">Outside Claude Code</span><span class="pts">≈${pts(out)}%</span></div>
       <div class="stack" style="width:${Math.max((outUsd / max) * 100, 2)}%"><i class="untracked"></i></div>
       <div class="detail">claude.ai chat, the desktop and mobile apps, and machines that aren't paired. Nothing on this Mac records that use,
         so it's estimated: the meter shows ${Math.round(m.pct)}%, and the sessions above explain ${pts(m.pct - out)}% of it at ${money(m.usd_per_pct)} per 1%.
@@ -504,7 +542,7 @@ function recRow(r) {
     acts = `<div class="acts">${hide}</div>`;
   }
   return `<div class="use rec ${state.open.has(key) ? "open" : ""}${state.focus === r.id ? " focus" : ""}" data-sid="${esc(key)}" id="fix-${esc(r.id)}">
-    <div class="head"><span class="title">${esc(plainTitle(r.title))}</span><span class="pts">${big}</span></div>
+    <div class="head" ${opens(state.open.has(key))}><span class="title">${esc(plainTitle(r.title))}</span><span class="pts">${big}</span></div>
     <div class="meta">${meta}${where ? ` · ${esc(where)}` : ""}</div>
     <div class="detail"><p class="note">${esc(basis)}</p>${acts}${whereList}
       <div class="label">What to do</div><p class="fix">${esc(home(r.fix))}</p>
@@ -513,7 +551,7 @@ function recRow(r) {
 
 function renderFixes(s) {
   const R = state.recs;
-  if (!R) return `<div class="empty">Looking for savings…</div>`;
+  if (!R) return `<div class="empty">${state.recsError ? `Couldn't work out the savings: ${esc(state.recsError)}` : "Looking for savings…"}</div>`;
   // everything you can apply is a fix, estimated or not; the rest explains where the spend goes
   const isFix = (r) => r.saving_usd_week != null || (r.changes && r.changes.length);
   const fixes = R.recs.filter(isFix);
@@ -580,7 +618,7 @@ function trackedRow(a) {
   const adetail = (ad.detail || "").split("; ").filter((x) => !(why && why.endsWith(x))).join("; ");
   const meta = `since ${esc(new Date(a.applied_at).toLocaleDateString([], { day: "numeric", month: "short" }))}${a.auto ? " · applied by itself" : ""}${esc(why)}`;
   return `<div class="use ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
-    <div class="head"><span class="title">${esc(plainTitle(a.title))}</span><span class="state status ${cls}">${esc(state_)}</span></div>
+    <div class="head" ${opens(state.open.has(key))}><span class="title">${esc(plainTitle(a.title))}</span><span class="state status ${cls}">${esc(state_)}</span></div>
     <div class="meta">${meta}</div>
     <div class="detail">${adetail ? `<p>${esc(adetail)}</p>` : ""}${spark(t.series || [])}${res}${g}
       <div class="acts"><button class="btn" data-undo="${esc(a.id)}">${habit ? "Stop tracking" : "Undo"}</button></div></div></div>`;
@@ -663,7 +701,7 @@ function renderStorage(s) {
   if (!R) return `<div class="list"><div class="empty">Measuring…</div></div>`;
   const C = state.storageConfirm;
   const cleanBtn = (key, n, label = "Clean", size = "") => !n ? "" : C === key
-    ? `<button class="btn primary" data-sclean="${esc(key)}">Move ${size ? size + " " : ""}to trash</button>`
+    ? `<button class="btn primary" data-sclean="${esc(key)}">Move ${size ? size + " " : ""}to trash</button> <button class="link" data-scancel>Cancel</button>`
     : `<button class="btn" data-sclean="${esc(key)}">${label}</button>`;
   const left = R.groups.filter((g) => g.kind !== "old-sessions");
   const old = R.groups.find((g) => g.kind === "old-sessions");
@@ -688,7 +726,7 @@ function renderStorage(s) {
   h += renderBigSessions(R, s);
   if (R.held) h += `<p class="note pad">${R.held} left alone: Quotavore hasn't finished reading ${R.held > 1 ? "them" : "it"} yet.</p>`;
   if (R.trash.length) {
-    h += `<h3>In the trash <span class="aside"><button class="link" data-sempty>Empty now</button></span></h3><div class="list">` +
+    h += `<h3>In the trash <span class="aside">${C === "empty" ? `<button class="btn primary" data-sempty>Delete for good</button> <button class="link" data-scancel>Cancel</button>` : `<button class="link" data-sempty>Empty now</button>`}</span></h3><div class="list">` +
       R.trash.map((t) => `<div class="item"><span class="dot"></span><span class="title">${t.items} item${t.items > 1 ? "s" : ""}, ${bytes(t.bytes)}</span>
         <span class="right" style="grid-row:span 2"><button class="btn" data-sundo="${esc(t.id)}">Undo</button></span>
         <span class="meta wrap">Cleaned ${ago(s.now - t.at)} · deleted for good on ${when(t.at + 7 * 86400, s.now)}</span></div>`).join("") + `</div>`;
@@ -716,7 +754,7 @@ function renderBigSessions(R, s, part) {
   const sessRow = (x) => {
     const key = "s:" + x.id;
     const btn = x.hold ? "" : C === key
-      ? `<button class="btn primary" data-ssess="${esc(x.id)}">Move to trash</button>`
+      ? `<button class="btn primary" data-ssess="${esc(x.id)}">Move to trash</button> <button class="link" data-scancel>Cancel</button>`
       : `<button class="btn" data-ssess="${esc(x.id)}">Clean</button>`;
     const when = x.running ? "running" : `used ${ago(s.now - x.used)}`;
     return `<div class="item"><span class="dot ${x.running ? "busy" : ""}"></span><span class="title">${esc(sessionName(x))}</span>
@@ -976,10 +1014,10 @@ function renderMachines(s) {
       ${state.renaming === m.name && !m.this
         ? `<span class="title rename"><input id="rename-input" value="${esc(state.renameTo)}" maxlength="40" spellcheck="false" autocomplete="off" aria-label="New name for ${esc(m.name)}">
            <button class="btn primary" data-renamesave>Save</button><button class="btn" data-renamecancel>Cancel</button></span>`
-        : `<span class="title">${esc(m.name)}${m.this ? " (this one)" : ""}${m.this ? "" : ` <button class="link" data-rename="${esc(m.name)}">Rename</button>`}</span>`}<span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : machineUpdateBtn(s, m)}</span>
+        : `<span class="title named" title="${esc(m.name)}"><span>${esc(m.name)}${m.this ? " (this one)" : ""}</span>${m.this ? "" : ` <button class="link" data-rename="${esc(m.name)}">Rename</button>`}</span>`}<span class="right" style="grid-row:span 2">${m.this && (newRelease(s) || pluginBehind(m)) ? updateBtn(s) : machineUpdateBtn(s, m)}</span>
       <span class="meta">${esc(OS[m.os] || m.os || "")}${m.this ? "" : " · last report " + (m.last_seen ? ago(s.now - m.last_seen) : "never")}${viaTag(m)}</span>
-      <span class="meta" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
-      ${m.storage ? `<span class="meta">${esc(storageOf(m))}</span>` : ""}
+      <span class="meta wrap" title="${esc(versionsTitle(m))}">${esc(versionsLine(m))}</span>
+      ${m.storage ? `<span class="meta wrap">${esc(storageOf(m))}</span>` : ""}
       ${behindLines(s, m)}</div>`).join("") + `</div>`;
   h += renderPair(s, d);
   h += renderJoin(s);
@@ -988,7 +1026,9 @@ function renderMachines(s) {
   return h;
 }
 
-function render() {
+// `quiet`: a refresh nobody asked for. It leaves the panel alone while something is being typed or
+// selected there; what a click asked for is always shown.
+function render(quiet = false) {
   const s = state.snap;
   if (!s) return;
   // Settings and its pages take the whole popover: no meters, warning or tabs behind them
@@ -1000,16 +1040,19 @@ function render() {
   const n = state.recs ? state.recs.recs.filter((r) => r.changes.length && !r.applied).length : 0;
   $("#fix-count").textContent = n ? String(n) : "";
   const panel = $("#panel");
-  const ae = document.activeElement;
-  if (ae && panel.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "SELECT")) { updated(); return; }
+  document.querySelectorAll(".tabs button").forEach((b) => { const on = b.dataset.tab === state.tab; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); });
+  const ae = document.activeElement, sel = window.getSelection();
+  const typing = ae && panel.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "SELECT");
+  if (quiet && (typing || (sel && !sel.isCollapsed && panel.contains(sel.anchorNode)))) { updated(); return; }
   const top = panel.scrollTop;
   // the 5 s refresh rebuilds the panel: keep whatever the user expanded
   const opened = new Set([...panel.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
-  panel.innerHTML = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, storage: renderStorage, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
-  panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
-  panel.scrollTop = top;
+  const html = { now: renderNow, limit: renderLimit, fixes: renderFixes, machines: renderMachines, storage: renderStorage, settings: renderSettingsHome, advanced: renderSettings }[state.tab](s);
+  put(panel, html, () => {
+    panel.querySelectorAll("details[data-k]").forEach((d) => { if (opened.has(d.dataset.k)) d.open = true; });
+    panel.scrollTop = top;
+  });
   markPending();
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
   updated();
 }
 
@@ -1021,13 +1064,22 @@ function updated() {
 }
 
 // ---- data -------------------------------------------------------------------------
+let loading = 0; // when the refresh under way started: the next one waits for it, a minute at most
 async function load(fresh = false) {
+  if (!fresh && Date.now() - loading < 60000) return;
+  const mine = (loading = Date.now());
+  try { await refresh(fresh); } finally { if (loading === mine) loading = 0; }
+}
+async function refresh(fresh) {
   try {
     state.snap = await invoke("snapshot");
     state.at = Date.now();
-    render();
+    state.loadError = null;
+    render(!fresh);
   } catch (e) {
-    $("#panel").innerHTML = `<div class="empty">Couldn't read the database: ${esc(e)}</div>`;
+    state.loadError = String(e);
+    if (!state.snap) { put($("#panel"), `<div class="empty">Couldn't read the database: ${esc(e)}</div>`); return; }
+    render(!fresh);
   }
   if (state.tab === "machines" && (fresh || Date.now() - state.doctorAt > 15000)) loadDoctor();
   if (state.tab === "machines" || state.tab === "settings") loadRelay();
@@ -1038,10 +1090,11 @@ async function load(fresh = false) {
   }
   try {
     state.recs = await invoke("recs", { fresh });
-    render();
+    state.recsError = null;
   } catch (e) {
-    state.recs = { days: 7, total_usd: 0, recs: [], applied: [], usd_per_pt: null };
+    state.recsError = String(e); // what was found before stays
   }
+  render(!fresh);
 }
 
 async function loadRelay() {
@@ -1051,19 +1104,20 @@ async function loadRelay() {
     const j = (state.relay.joins || []).find((x) => x.outcome === "joined");
     if (j && state.lastJoin != null && j.at > state.lastJoin) toast(`${j.name} joined by itself`);
     if (j) state.lastJoin = Math.max(state.lastJoin || 0, j.at); else if (state.lastJoin == null) state.lastJoin = 0;
-    render();
+    render(true);
   } catch (e) { /* the page shows "Checking…" */ }
 }
 
 async function loadDoctor() {
   state.doctorAt = Date.now();
-  try { state.doctor = await invoke("doctor"); render(); } catch (e) { toast(String(e)); }
+  try { state.doctor = await invoke("doctor"); render(true); } catch (e) { toast(String(e)); }
 }
 
 async function act(fn) {
   if (state.busy) return;
   state.busy = true;
   document.querySelectorAll("#panel button").forEach((b) => (b.disabled = true));
+  $("#panel")._html = null; // changed by hand: the next render writes it
   try {
     await fn();
   } catch (e) {
@@ -1109,6 +1163,7 @@ function markPending() {
   const b = P && document.querySelector(P.sel);
   if (!b) return;
   b.classList.add("pending");
+  $("#panel")._html = null;
   b.setAttribute("aria-checked", String(P.to));
   b.setAttribute("aria-busy", "true");
 }
@@ -1120,6 +1175,12 @@ document.addEventListener("click", async (e) => {
   markPending();
   try { await onClick(e); } finally { state.pendingSwitch = null; render(); }
 });
+
+// A first click asks, a second one does it: not the second half of a double-click (or a held key).
+function ask(e, field, key) {
+  if (state[field] !== key) { state[field] = key; state.askedAt = Date.now(); render(); return true; }
+  return e.detail > 1 || Date.now() - state.askedAt < 500;
+}
 
 async function onClick(e) {
   const t = e.target.closest("button, .use, [data-goperiod], [data-tab]");
@@ -1135,7 +1196,7 @@ async function onClick(e) {
     return;
   }
   if (d.sclean) {
-    if (state.storageConfirm !== d.sclean) { state.storageConfirm = d.sclean; render(); return; }
+    if (ask(e, "storageConfirm", d.sclean)) return;
     state.storageConfirm = null;
     const kinds = d.sclean === "leftovers" ? state.storage.groups.filter((g) => g.kind !== "old-sessions").map((g) => g.kind) : [d.sclean];
     return act(async () => {
@@ -1146,7 +1207,7 @@ async function onClick(e) {
   }
   if (d.ssess) {
     const key = "s:" + d.ssess;
-    if (state.storageConfirm !== key) { state.storageConfirm = key; render(); return; }
+    if (ask(e, "storageConfirm", key)) return;
     state.storageConfirm = null;
     return act(async () => {
       const c = await invoke("storage_clean_sessions", { ids: [d.ssess] });
@@ -1162,8 +1223,9 @@ async function onClick(e) {
       await loadStorage();
     });
   }
+  if ("scancel" in d) { state.storageConfirm = null; render(); return; }
   if ("sempty" in d) {
-    if (state.storageConfirm !== "empty") { state.storageConfirm = "empty"; toast("Click Empty now again to delete them for good"); return; }
+    if (ask(e, "storageConfirm", "empty")) return;
     state.storageConfirm = null;
     return act(async () => { const freed = await invoke("storage_empty"); toast(`Deleted for good: ${bytes(freed)} freed`); await loadStorage(); });
   }
@@ -1242,12 +1304,12 @@ async function onClick(e) {
   if ("openclaude" in d) { invoke("open_claude_ai"); return; }
   if ("inviteguide" in d) { invoke("open_invite_guide"); return; }
   if ("invitenew" in d) {
-    if (state.relayConfirm !== "invitenew") { state.relayConfirm = "invitenew"; render(); return; }
+    if (ask(e, "relayConfirm", "invitenew")) return;
     state.relayConfirm = null;
     return act(async () => { state.relay = await invoke("invite_new"); toast("New invite in Downloads: upload it on claude.ai, replacing the old one."); });
   }
   if ("leave" in d) {
-    if (state.relayConfirm !== "leave") { state.relayConfirm = "leave"; render(); return; }
+    if (ask(e, "relayConfirm", "leave")) return;
     state.relayConfirm = null;
     return act(async () => { state.relay = await invoke("leave_hub"); toast("This Mac keeps its usage to itself now."); });
   }
@@ -1350,7 +1412,7 @@ async function onClick(e) {
     return showPeriod(w, Number(d.period));
   }
   if (d.copy) { e.stopPropagation(); await navigator.clipboard.writeText(d.copy).catch(() => {}); toast("Copied"); return; }
-  if (d.confirm) { state.confirm = d.confirm; render(); return; }
+  if (d.confirm) { state.confirm = d.confirm; state.askedAt = Date.now(); render(); return; }
   if ("cancel" in d) { state.confirm = null; render(); return; }
   if (d.track) {
     return act(async () => { await invoke("track", { id: d.track }); toast("Tracking it. Results appear under Applied after a day."); });
@@ -1377,6 +1439,7 @@ async function onClick(e) {
     });
   }
   if (d.apply) {
+    if (e.detail > 1 || Date.now() - state.askedAt < 500) return;
     return act(async () => {
       const r = await invoke("apply", { id: d.apply });
       toast(r.action ? "Applied. It's listed under Applied, which shows when Claude Code starts using it." : "Already in place.");
@@ -1394,10 +1457,12 @@ async function onClick(e) {
       toast(on ? "Safe fixes will be applied automatically." : "Auto-apply off.");
     });
   }
-  if (t.classList.contains("use")) {
+  if (t.classList.contains("use") && d.sid) {
     const sid = d.sid;
     state.open.has(sid) ? state.open.delete(sid) : state.open.add(sid);
     t.classList.toggle("open");
+    const head = t.querySelector("[aria-expanded]");
+    if (head) head.setAttribute("aria-expanded", String(state.open.has(sid)));
     return;
   }
 }
@@ -1440,6 +1505,14 @@ document.addEventListener("keydown", (e) => {
     if (b) b.click();
     return;
   }
+  const go = e.key === "Enter" && { "join-code": "[data-joincode]", "pair-name": "[data-pairshort]", "pair-custom": "[data-paircode]" }[e.target.id];
+  if (go) { e.preventDefault(); const b = $(go); if (b && !b.disabled) b.click(); return; }
+  if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && e.target.matches(".tabs button")) {
+    const all = [...document.querySelectorAll(".tabs button")];
+    const to = all[(all.indexOf(e.target) + (e.key === "ArrowRight" ? 1 : all.length - 1)) % all.length];
+    e.preventDefault(); to.focus(); to.click();
+    return;
+  }
   if (e.key === "Escape") invoke("hide");
   else if ((e.key === "Enter" || e.key === " ") && e.target.matches("div[role=button]")) { e.preventDefault(); e.target.click(); }
 });
@@ -1452,3 +1525,5 @@ function poll(on) {
 T.event.listen("popover", (e) => { if (e.payload) load(false); poll(e.payload); });
 setInterval(updated, 1000);
 load(false);
+// the page is loaded to be shown: its first "popover" event can come before anything listens
+poll(true);

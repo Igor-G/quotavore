@@ -589,7 +589,7 @@ pub fn fork_lines(lines: &[Value], old: &str, new: &str, title: &str, drop: &Has
                     }
                     std::fs::create_dir_all(stash)?;
                     let keep = stash.join(format!("{}.json", o.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>()));
-                    std::fs::write(&keep, serde_json::to_vec(b.get("content").unwrap_or(&Value::Null))?)?;
+                    owner_only(&keep)?.write_all(&serde_json::to_vec(b.get("content").unwrap_or(&Value::Null))?)?;
                     let what = if o.target.is_empty() { o.tool.clone() } else { format!("{} {}", o.tool, one_line(&o.target, 120)) };
                     b["content"] = Value::String(format!(
                         "[Output removed by Quotavore to save context: {what}, ~{:.0} tokens. Re-run or re-read it if you need it. Full copy: {}]",
@@ -607,6 +607,33 @@ pub fn fork_lines(lines: &[Value], old: &str, new: &str, title: &str, drop: &Has
     }
     out.push(json!({"type": "custom-title", "customTitle": title, "sessionId": new}));
     Ok((out, n, tokens))
+}
+
+/// A new file only its owner can read, like Claude Code's own transcripts.
+fn owner_only(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(p)
+}
+
+/// Delete the outputs kept for trimmed copies (`trimmed/<session>/`) once the copy is gone, or
+/// hasn't been used for a month: Claude can still run or read the original again.
+pub fn prune_stash(dir: &Path, now: std::time::SystemTime) {
+    const DAY: u64 = 86_400;
+    let age = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).map_or(0, |d| d.as_secs());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        if !e.file_type().is_ok_and(|t| t.is_dir()) || !crate::transcript::valid_session_id(&name) {
+            continue;
+        }
+        let made = age(&e.path());
+        let unused = transcript(&name).map_or(made > DAY, |t| made.min(age(&t)) > 30 * DAY);
+        if unused {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// A trimmed copy of session `sid`, next to it, with its own title and file history.
@@ -629,7 +656,7 @@ pub fn fork(sid: &str, drop: &HashSet<String>) -> Result<Forked> {
     }
     let dst = path.with_file_name(format!("{new}.jsonl"));
     let tmp = path.with_file_name(format!(".{new}.jsonl.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = owner_only(&tmp)?;
     for l in &out {
         writeln!(f, "{}", serde_json::to_string(l)?)?;
     }
@@ -668,6 +695,19 @@ mod tests {
             result("r4", "a4", "t4", &big),
             user("u3", "r4", "and push"),
         ]
+    }
+
+    #[test]
+    fn outputs_of_copies_that_are_gone_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("quotavore-test-stash-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("0000-no-such-session")).unwrap();
+        std::fs::write(dir.join("a file"), "x").unwrap();
+        let now = std::time::SystemTime::now();
+        prune_stash(&dir, now);
+        assert!(dir.join("0000-no-such-session").exists(), "just made: its copy may still be on the way");
+        prune_stash(&dir, now + std::time::Duration::from_secs(2 * 86_400));
+        assert!(!dir.join("0000-no-such-session").exists() && dir.join("a file").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

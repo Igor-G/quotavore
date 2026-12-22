@@ -424,7 +424,8 @@ fn statusline() {
     let color = std::env::var_os("NO_COLOR").is_none();
     let mut out = meter::render(&shown, now.timestamp(), color, cur.no_five);
     if let Some(chain) = config().get("chain_command").and_then(Value::as_str) {
-        if let Some(theirs) = run_chained(chain, &input) {
+        // their first row goes next to ours, any others below it
+        if let Some(theirs) = run_chained(chain, &input, Duration::from_secs(3)) {
             out = format!("{out} │ {theirs}");
         }
     }
@@ -440,19 +441,33 @@ fn statusline() {
     println!("{out}");
 }
 
-/// Keep a pre-existing status line working: run it with the same stdin.
-fn run_chained(cmd: &str, input: &str) -> Option<String> {
+/// Keep a pre-existing status line working: run it with the same stdin, for at most `limit` (one
+/// that hangs would take ours with it).
+fn run_chained(cmd: &str, input: &str, limit: Duration) -> Option<String> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = if cfg!(windows) {
         Command::new("cmd").args(["/C", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
     } else {
         Command::new("sh").args(["-c", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
     };
-    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    let first = s.lines().next().unwrap_or("").trim().to_owned();
-    (!first.is_empty()).then_some(first)
+    let (mut stdin, mut stdout) = (child.stdin.take()?, child.stdout.take()?);
+    let input = input.to_owned();
+    // one that doesn't read what it's given still shows
+    std::thread::spawn(move || { let _ = stdin.write_all(input.as_bytes()); });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(limit);
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let s = String::from_utf8_lossy(&out.ok()?).trim().to_owned();
+    (!s.is_empty()).then_some(s)
 }
 
 fn agent(once: bool) -> Result<()> {
@@ -543,6 +558,7 @@ fn agent(once: bool) -> Result<()> {
         eprintln!("quotavore agent: also watching {}", r.display());
     }
 
+    const FLUSH: Duration = Duration::from_secs(2);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_auto = Instant::now() - Duration::from_secs(3000); // first check ~10 min after start
     let mut last_left_check = Instant::now();
@@ -551,7 +567,17 @@ fn agent(once: bool) -> Result<()> {
     let picking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let updating = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // idle: look around every second or two. Files changing right after a flush: let them
+        // gather until the next one instead of waking for each write.
+        let wait = match FLUSH.checked_sub(last_flush.elapsed()) {
+            Some(left) if !pending.is_empty() => {
+                std::thread::sleep(left);
+                Duration::ZERO
+            }
+            _ if !pending.is_empty() => Duration::ZERO,
+            _ => Duration::from_secs(if shipper.is_some() { 1 } else { 2 }),
+        };
+        match rx.recv_timeout(wait) {
             Ok(Ok(ev)) => pending.extend(ev.paths),
             Ok(Err(e)) => eprintln!("quotavore agent: watch error: {e}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -573,8 +599,8 @@ fn agent(once: bool) -> Result<()> {
                 }
             }
         }
-        // batch: at most one flush per second while a session is streaming
-        if !pending.is_empty() && last_flush.elapsed() >= Duration::from_secs(1) {
+        // batch: at most one flush every two seconds while a session is streaming
+        if !pending.is_empty() && last_flush.elapsed() >= FLUSH {
             let mut live_changed = false;
             for p in pending.drain() {
                 if p.starts_with(&spool) {
@@ -745,6 +771,7 @@ fn alerts(state: Option<&str>) -> Result<()> {
             let sent = guard::notify("Limit warnings work", "This is how Quotavore warns you before a plan limit runs out.").join();
             println!("{}", match sent {
                 Ok(guard::Sent::App) => "sent a sample notification. Nothing showed? Allow notifications for Quotavore in System Settings › Notifications.",
+                Ok(guard::Sent::Off) => "not sent: notifications are off for Quotavore in System Settings › Notifications.",
                 Ok(guard::Sent::Osascript) => "sent a sample notification through Script Editor (install the Quotavore app to have it show as Quotavore). \
                                               Nothing showed? Allow notifications for Script Editor in System Settings › Notifications.",
                 Ok(guard::Sent::NotifySend) => "sent a sample notification with notify-send.",
@@ -1250,5 +1277,17 @@ mod tests {
         let d: quotavore_core::smarttrim::DeadEnd = serde_json::from_value(serde_json::json!({"turns": "T2-T3", "why": format!("x{ESC}")})).unwrap();
         let row = dead_end_row(&d);
         assert!(plain(&row) && row.starts_with("  dead end T2-T3 (Haiku: \u{201c}x]0;owned"), "{row:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chained_status_line_shows_all_its_rows_and_cant_hang_ours() {
+        let long = "x".repeat(300_000); // more than a pipe holds
+        let t = Duration::from_secs(5);
+        assert_eq!(run_chained("printf 'a\\nb\\n'", &long, t).as_deref(), Some("a\nb"), "one that doesn't read its input");
+        assert_eq!(run_chained("wc -c | tr -d ' '", &long, t).as_deref(), Some("300000"));
+        let start = std::time::Instant::now();
+        assert_eq!(run_chained("sleep 20", "{}", Duration::from_millis(200)), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

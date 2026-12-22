@@ -52,9 +52,12 @@ starts there and answers the questions that come next:
 - No code, file contents or replies are stored. Of what you type, only your last prompt per session is
   kept, to name sessions in the app. It stays on the machine it was typed on;
   `quotavore config collect_prompts off` turns it off.
-- Besides numbers, Quotavore keeps session titles, project folders, the paths of files Claude read or
+- Besides numbers, Quotavore keeps session titles, project folders, git branch names, the paths of files Claude read or
   changed, the hosts it fetched, the program each shell command ran (not its arguments), and the
   names and short descriptions of skills and subagents. These go, sealed, to your main machine.
+- Two savings keep text, on the machine it came from only, in files only you can read: the full output
+  of a command whose output was trimmed (two days), and the outputs taken out of a session's trimmed
+  copy (until the copy is gone or unused for a month).
 - Each machine also tells the main machine how much disk Claude Code and Quotavore use there, and the
   sizes of its 15 biggest sessions (by session ID, which the main machine has already). Never which
   files, and the main machine can't clean anything there.
@@ -148,7 +151,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.16 quotavore
+cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.17 quotavore
 quotavore setup && quotavore agent install
 
 # menu bar app (macOS)

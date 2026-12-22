@@ -360,9 +360,17 @@ fn tracked_between(conn: &Connection, from: i64, to: i64) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// `learn`, at most every 10 minutes: it goes through three weeks of requests and readings. A
+/// change of the plan's limits is learned from at once.
+pub fn rate(conn: &Connection, now_s: i64) -> Option<Rate> {
+    static KEPT: crate::keep::Keep<Rate> = crate::keep::Keep::new();
+    let changed = crate::limits::last_change(conn).unwrap_or(0);
+    KEPT.get(conn, &changed.to_string(), now_s, 600, || learn(conn, now_s))
+}
+
 /// None until at least 3 windows of the last 3 weeks reached 5%. Only windows that opened after
 /// the plan's limits last changed count: what a point was worth before says nothing now.
-pub fn rate(conn: &Connection, now_s: i64) -> Option<Rate> {
+fn learn(conn: &Connection, now_s: i64) -> Option<Rate> {
     const FIVE: i64 = 5 * 3600;
     let changed = crate::limits::last_change(conn).unwrap_or(0);
     let mut q = conn

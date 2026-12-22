@@ -81,9 +81,15 @@ pub fn notify_new_week(conn: &Connection, now: i64) {
     if !crate::prefs::bool("guard.week_summary") {
         return;
     }
+    // only in the day after the reset, and once: looked at first, since working the summary out
+    // reads weeks of requests and this runs every minute
+    let Some(end) = calib::history(conn, "week", now, 1).first().map(calib::Window::end) else { return };
+    let id = format!("week-summary:{end}");
+    if now - end > 86_400 || crate::guard::was_sent(&id) {
+        return;
+    }
     let Some(w) = week(conn, 1, now) else { return };
-    // only in the day after the reset, and once
-    if now - w.end > 86_400 || !crate::guard::mark_sent(&format!("week-summary:{}", w.end)) {
+    if !crate::guard::mark_sent(&id) {
         return;
     }
     let title = match w.pct {

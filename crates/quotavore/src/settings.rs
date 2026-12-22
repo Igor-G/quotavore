@@ -29,11 +29,16 @@ pub fn setup(dry_run: bool) -> Result<()> {
         _ => Map::new(),
     };
     let mut chain_note = None;
-    if let Some(c) = &existing_cmd {
-        if !ours(c) {
+    match &existing_cmd {
+        // ours already: what it was put in front of stays as noted
+        Some(c) if ours(c) => {}
+        Some(c) => {
             cfg.insert("chain_command".into(), Value::String(c.clone()));
+            cfg.insert("chain_status_line".into(), existing.clone().unwrap_or_default());
             chain_note = Some(c.clone());
         }
+        // none now: one noted earlier was removed since, and doesn't come back
+        None => forget_chain(&mut cfg),
     }
     // refreshInterval: re-run every minute while idle too, so "cache expires in…" stays current
     // (without it the status line only updates on events)
@@ -59,6 +64,19 @@ pub fn setup(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// The status line that was there before ours: its command (`chain_command`, run after ours) and
+/// the whole setting (`chain_status_line`), to put back as it was.
+fn forget_chain(cfg: &mut Map<String, Value>) {
+    cfg.remove("chain_command");
+    cfg.remove("chain_status_line");
+}
+
+/// What to put back for `prev`, with the padding and other options it had.
+fn restored(cfg: &Value, prev: &str) -> Value {
+    cfg.get("chain_status_line").filter(|v| v.get("command").and_then(Value::as_str) == Some(prev)).cloned()
+        .unwrap_or_else(|| json!({ "type": "command", "command": prev }))
+}
+
 pub fn unsetup() -> Result<()> {
     let sp = paths::claude_settings();
     let mut settings = read_json(&sp)?;
@@ -73,7 +91,7 @@ pub fn unsetup() -> Result<()> {
     }
     match cfg.get("chain_command").and_then(Value::as_str) {
         Some(prev) => {
-            settings.insert("statusLine".into(), json!({ "type": "command", "command": prev }));
+            settings.insert("statusLine".into(), restored(&cfg, prev));
             println!("restored : your previous status line `{prev}`");
         }
         None => {
@@ -82,11 +100,25 @@ pub fn unsetup() -> Result<()> {
         }
     }
     write_json_atomic(&sp, &Value::Object(settings))?;
+    if let Value::Object(mut m) = cfg {
+        if m.contains_key("chain_command") {
+            forget_chain(&mut m);
+            crate::save_config(&Value::Object(m))?;
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn puts_the_previous_status_line_back_as_it_was() {
+        use serde_json::json;
+        let was = json!({ "type": "command", "command": "mine.sh", "padding": 2 });
+        assert_eq!(super::restored(&json!({ "chain_status_line": was }), "mine.sh"), was);
+        assert_eq!(super::restored(&json!({}), "mine.sh"), json!({ "type": "command", "command": "mine.sh" }));
+    }
+
     #[test]
     fn recognises_our_status_line_old_and_new() {
         assert!(super::ours("/Users/a/.cargo/bin/quotavore statusline"));

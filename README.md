@@ -48,7 +48,7 @@ starts there and answers the questions that come next:
 - Everything stays on your machines in a local SQLite database.
 - Quotavore reads Claude Code's local files and the status line feed. It never reads your credentials
   and never calls undocumented endpoints. From Claude Code's config it reads only your account's ID,
-  to tell whether an invite is yours.
+  to tell whether an invite is yours, and the notices about temporary offers (extra usage, a free limit reset).
 - No code, file contents or replies are stored. Of what you type, only your last prompt per session is
   kept, to name sessions in the app. It stays on the machine it was typed on;
   `quotavore config collect_prompts off` turns it off.
@@ -151,7 +151,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.17 quotavore
+cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.18 quotavore
 quotavore setup && quotavore agent install
 
 # menu bar app (macOS)
@@ -216,6 +216,7 @@ quotavore undo                 # revert the most recent fix
 quotavore subagents            # what subagents did and what they cost
 quotavore week                 # a short summary of last week
 quotavore alerts on            # warn before a plan limit runs out
+quotavore offers               # Anthropic's temporary offers, and how to use them
 quotavore clean                # what Claude Code keeps on disk, and what's left over
 ```
 

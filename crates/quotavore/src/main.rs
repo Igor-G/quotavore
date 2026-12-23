@@ -188,6 +188,15 @@ enum Cmd {
         #[arg(value_parser = ["on", "off", "test"])]
         state: Option<String>,
     },
+    /// Anthropic's temporary offers (more usage for a while, a free limit reset) and how to use them.
+    Offers {
+        /// You used the free reset: stop showing it.
+        #[arg(long)]
+        used: bool,
+        /// You didn't, after all.
+        #[arg(long, conflicts_with = "used")]
+        not_used: bool,
+    },
     /// Turn auto-apply of [auto] recommendations on or off (no argument: show).
     Auto {
         #[arg(value_parser = ["on", "off"])]
@@ -389,6 +398,10 @@ fn limit_changes(conn: &quotavore_core::rusqlite::Connection) {
             }
         }
         Err(e) => eprintln!("quotavore agent: limit changes: {e:#}"),
+    }
+    // the offers Claude Code shows (more usage for a while, a free reset)
+    if let Err(e) = quotavore_core::offers::refresh(conn, chrono::Utc::now().timestamp()) {
+        eprintln!("quotavore agent: offers: {e:#}");
     }
 }
 
@@ -764,6 +777,34 @@ fn reap_old_tunnels() {
     }
 }
 
+fn offers(used: bool, not_used: bool) -> Result<()> {
+    use quotavore_core::offers;
+    let conn = quotavore_core::db::open(&paths::db_path())?;
+    let now = chrono::Utc::now().timestamp();
+    offers::refresh(&conn, now)?;
+    if used || not_used {
+        match offers::mark_current(&conn, used, now)? {
+            true => println!("{}", if used { "marked as used" } else { "marked as not used" }),
+            false => println!("there is no free reset to use now"),
+        }
+        return Ok(());
+    }
+    let windows = quotavore_core::calib::windows(&conn, now);
+    let meters: Vec<(&str, f64, i64)> = windows.iter().map(|w| (w.name, w.pct, w.resets_at)).collect();
+    let hints = offers::hints(&conn, &meters, now);
+    if hints.is_empty() {
+        println!("no offers now, as far as Claude Code's notices say");
+    }
+    for h in hints {
+        let until = chrono::DateTime::from_timestamp(h.offer.until, 0).unwrap_or_default().with_timezone(&chrono::Local);
+        println!("{} (until {})\n  {}", h.title, until.format("%a %-d %b, %H:%M"), h.advice);
+        if h.offer.kind == "reset" {
+            println!("  Use it at https://claude.ai/settings/usage. Used it already? quotavore offers --used");
+        }
+    }
+    Ok(())
+}
+
 fn alerts(state: Option<&str>) -> Result<()> {
     use quotavore_core::guard;
     match state {
@@ -883,7 +924,7 @@ fn calibration() -> Result<()> {
         println!("with the status line installed (quotavore setup). Until then, points are upper bounds.");
         return Ok(());
     };
-    let c = quotavore_core::dash::Calibration::from(&r);
+    let c = quotavore_core::dash::Calibration::at(&r, quotavore_core::offers::times_at(&conn, chrono::Utc::now().timestamp()));
     println!("One point of the 5-hour meter ≈ ${:.2} at list price, all work mixed ({} windows).", c.five, c.windows);
     match c.week {
         Some(w) => println!("One point of the weekly meter ≈ ${w:.2}."),
@@ -1182,6 +1223,7 @@ fn main() {
         Cmd::Dash { recs, back, window } => dash(recs, back, &window),
         Cmd::Auto { state } => actions::auto(state.map(|s| s == "on")),
         Cmd::Alerts { state } => alerts(state.as_deref()),
+        Cmd::Offers { used, not_used } => offers(used, not_used),
         Cmd::Track { which, days } => actions::track(&which, days),
         Cmd::Trend { weeks } => actions::trend(weeks),
         Cmd::Trim { session, json, smart, fork, force } => trim(session.as_deref(), json, smart, fork, force),

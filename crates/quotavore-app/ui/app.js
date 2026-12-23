@@ -115,6 +115,8 @@ function put(el, html, before) {
 function renderMeters(s) {
   const names = { "5h": "5-hour limit", week: "Weekly limit" };
   const by = Object.fromEntries((s.meter || []).map((m) => [m.name, m]));
+  const boost = (s.offers || []).find((o) => o.kind === "boost");
+  const times = boost ? ` <small class="times" title="${esc(boost.title)}">${esc(boost.times)}x</small>` : "";
   const stale = s.meter_age_s != null && s.meter_age_s > 1800 ? ` · reading from ${ago(s.meter_age_s)}` : "";
   put($("#meters"), ["5h", "week"].map((k) => {
     const m = by[k];
@@ -141,10 +143,25 @@ function renderMeters(s) {
       m.untracked_pct >= 1 ? `≈${Math.round(m.untracked_pct)}% from outside Claude Code` : ""].filter(Boolean).join(" · ");
     const proj = p != null && !m.limit_at && !full ? `<div class="proj" style="left:calc(${Math.min(p, 100)}% - 1px)"></div>` : "";
     return `<div class="meter" title="${esc(detail)}">
-      <span class="name">${names[k]}</span><span class="pct">${Math.round(m.pct)}<small>%</small></span>
+      <span class="name">${names[k]}${times}</span><span class="pct">${Math.round(m.pct)}<small>%</small></span>
       <div class="bar" role="meter" aria-valuenow="${m.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${names[k]}"><div class="fill ${lvl}" style="width:${Math.min(m.pct, 100)}%"></div>${proj}</div>
       <span class="line">${line}</span><span class="sub">${resets}${stale}</span></div>`;
   }).join(""));
+}
+
+// Anthropic's temporary offers: what holds now and until when, a line each. What to do about it
+// opens with a click, and by itself when it's time to act.
+const offerOpen = (o) => (state.offers && o.id in state.offers ? state.offers[o.id] : o.urgent);
+function renderOffers(s) {
+  const closed = (store.get("offer.closed") || "").split(" ");
+  const icon = (d) => `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const rows = (s.offers || []).filter((o) => !closed.includes(o.id)).map((o) => {
+    const reset = o.kind === "reset", open = offerOpen(o), id = esc(o.id);
+    return `<div class="offer${o.urgent ? " now" : ""}"><button class="head" data-offerfold="${id}" aria-expanded="${open}"><b>${esc(o.title)}</b><span class="until">${reset ? "use by" : "until"} ${esc(when(o.until, s.now))}</span>${icon(open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4")}</button>
+      ${open ? `<div class="body">${esc(o.advice)}</div><div class="acts">${reset ? `<button class="btn" data-offeropen>Open Claude's usage page</button><button class="btn" data-offerused="${id}">I've used it</button>`
+        : `<button class="btn" data-offerclose="${id}">Hide</button>`}</div>` : ""}</div>`;
+  });
+  put($("#offers"), rows.length ? `<div class="offers">${rows.join("")}</div>` : "");
 }
 
 function renderBanner(s) {
@@ -1036,7 +1053,7 @@ function render(quiet = false) {
   const page = PAGES[state.tab];
   $("#shell").classList.toggle("sub", !!page);
   $("#page-title").textContent = page || "";
-  if (!page) { renderBanner(s); renderMeters(s); }
+  if (!page) { renderBanner(s); renderOffers(s); renderMeters(s); }
   const n = state.recs ? state.recs.recs.filter((r) => r.changes.length && !r.applied).length : 0;
   $("#fix-count").textContent = n ? String(n) : "";
   const panel = $("#panel");
@@ -1072,7 +1089,7 @@ async function load(fresh = false) {
 }
 async function refresh(fresh) {
   try {
-    state.snap = await invoke("snapshot");
+    state.snap = await invoke("snapshot", { fresh });
     state.at = Date.now();
     state.loadError = null;
     render(!fresh);
@@ -1088,12 +1105,20 @@ async function refresh(fresh) {
     const added = state.snap.machines.find((m) => !m.this && !P.known.includes(m.name));
     if (added) { P.joined = added.name; toast(added.name + " paired"); render(); }
   }
+  const recs = loadRecs(fresh);
+  if (fresh) await recs; // the advice takes a second: the numbers don't wait for it
+}
+
+let advising = false;
+async function loadRecs(fresh) {
+  if (advising && !fresh) return;
+  advising = true;
   try {
     state.recs = await invoke("recs", { fresh });
     state.recsError = null;
   } catch (e) {
     state.recsError = String(e); // what was found before stays
-  }
+  } finally { advising = false; }
   render(!fresh);
 }
 
@@ -1231,6 +1256,14 @@ async function onClick(e) {
   }
   if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
+  if (d.offerfold) {
+    const o = ((state.snap && state.snap.offers) || []).find((x) => x.id === d.offerfold);
+    if (o) { state.offers = { ...state.offers, [o.id]: !offerOpen(o) }; render(); }
+    return;
+  }
+  if ("offeropen" in d) { invoke("open_usage"); return; }
+  if (d.offerused) return act(async () => { await invoke("offer_used", { id: d.offerused }); await load(true); });
+  if (d.offerclose) { store.set("offer.closed", [...(store.get("offer.closed") || "").split(" "), d.offerclose].slice(-20).join(" ").trim()); render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
   if ("diskopen" in d) { state.back = state.tab; state.direct = true; state.tab = "storage"; state.storage = null; state.storageConfirm = null; $("#panel").scrollTop = 0; render(); loadStorage(); return; }
   if ("diskclose" in d) { const D = state.snap && diskNote(state.snap); store.set("disk.closed", D ? D.can : 0); render(); return; }
@@ -1522,8 +1555,19 @@ function poll(on) {
   clearInterval(timer);
   timer = on ? setInterval(() => load(false), 5000) : null;
 }
-T.event.listen("popover", (e) => { if (e.payload) load(false); poll(e.payload); });
-setInterval(updated, 1000);
+let told = false; // the app said whether this is on screen
+const listening = T.event.listen("popover", (e) => { told = true; if (e.payload) load(false); poll(e.payload); });
+setInterval(() => { if (timer) updated(); }, 1000);
+// what was shown last, at once; the current numbers follow
+(async () => {
+  try {
+    await listening; // from here on, being opened isn't missed
+    const l = await invoke("last");
+    // loaded ahead of a click: nothing to refresh until it's opened
+    if (l && l.showing === false && !told) poll(false);
+    if (l && l.snap && !state.snap) { state.snap = l.snap; state.at = l.at; state.recs = state.recs || l.recs; render(); }
+  } catch (e) { /* the refresh below shows what it finds */ }
+})();
 load(false);
 // the page is loaded to be shown: its first "popover" event can come before anything listens
 poll(true);

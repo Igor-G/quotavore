@@ -28,6 +28,13 @@ const H: f64 = 620.0;
 #[derive(Default)]
 struct State {
     recs: Mutex<Option<(Instant, Value)>>,
+    /// the last snapshot and when it was taken (ms): a popover that opens shows it at once, and
+    /// one asked for again within a second is this one
+    last: Mutex<Option<(i64, Value)>>,
+    /// the popover is on screen
+    showing: std::sync::atomic::AtomicBool,
+    /// held while a snapshot is worked out, so two asking together share one
+    taking: Mutex<()>,
     hidden_at: Mutex<Option<Instant>>,
     /// bumped on every show and hide: a pending close of the hidden popover checks it's still current
     shown: std::sync::atomic::AtomicU64,
@@ -44,22 +51,46 @@ impl State {
 }
 
 /// How long a hidden popover is kept before it's closed, which frees its web view (most of the
-/// app's memory). Opening it again within this is instant; after, it loads afresh.
-const KEEP_HIDDEN: Duration = Duration::from_secs(45);
+/// app's memory). Opening it again within this is instant; after, it loads afresh, from the moment
+/// the pointer reaches the icon.
+const KEEP_HIDDEN: Duration = Duration::from_secs(600);
+/// The same for one loaded because the pointer came by, and never opened.
+const KEEP_UNOPENED: Duration = Duration::from_secs(60);
 
 fn err(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
 }
 
 #[tauri::command]
-async fn snapshot() -> Result<Value, String> {
+async fn snapshot(fresh: bool, state: tauri::State<'_, State>) -> Result<Value, String> {
+    take_snapshot(&state, fresh)
+}
+
+/// `fresh`: something was just changed, so not even one from a moment ago will do.
+fn take_snapshot(state: &State, fresh: bool) -> Result<Value, String> {
+    let _taking = state.taking.lock().unwrap_or_else(|e| e.into_inner());
+    let now = chrono::Utc::now();
+    if let Some((_, v)) = state.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| !fresh && (0..1000).contains(&(now.timestamp_millis() - at))) {
+        return Ok(v.clone());
+    }
     let conn = db::open(&paths::db_path()).map_err(err)?;
-    let s = dash::snapshot(&conn, chrono::Utc::now().timestamp(), &config::machine_name()).map_err(err)?;
+    let s = dash::snapshot(&conn, now.timestamp(), &config::machine_name()).map_err(err)?;
     let mut v = serde_json::to_value(s).map_err(err)?;
     v["agent_running"] = json!(agent_running());
     v["statusline_installed"] = json!(statusline_installed());
     v["alerts_on"] = json!(alerts_on());
+    *state.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((chrono::Utc::now().timestamp_millis(), v.clone()));
     Ok(v)
+}
+
+/// What the popover showed last, with its time, and whether it's on screen: {at, snap, recs, showing}. Never waits for anything, so
+/// one that opens has something to show while the current numbers are worked out.
+#[tauri::command]
+fn last(state: tauri::State<'_, State>) -> Value {
+    let snap = state.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let recs = state.recs.lock().unwrap().as_ref().map(|(_, v)| v.clone());
+    json!({ "at": snap.as_ref().map(|(at, _)| at), "snap": snap.map(|(_, v)| v), "recs": recs,
+            "showing": state.showing.load(std::sync::atomic::Ordering::SeqCst) })
 }
 
 /// "Who used it" for a window that already reset.
@@ -77,7 +108,7 @@ fn statusline_installed() -> bool {
         .unwrap_or(false)
 }
 
-/// Recommendations take ~0.3 s, so they're cached for 5 minutes unless `fresh`.
+/// Recommendations take about a second, so they're cached for 5 minutes unless `fresh`.
 #[tauri::command]
 async fn recs(fresh: bool, state: tauri::State<'_, State>) -> Result<Value, String> {
     if !fresh {
@@ -195,6 +226,20 @@ fn shell_quote(x: &str) -> String {
 async fn hide_rec(id: String, hidden: bool, state: tauri::State<'_, State>) -> Result<(), String> {
     quotavore_core::prefs::toggle_in_list("advise.hidden", &id, hidden).map_err(err)?;
     *state.recs.lock().unwrap() = None;
+    Ok(())
+}
+
+/// The user used Anthropic's free limit reset: stop showing it.
+#[tauri::command]
+async fn offer_used(id: String) -> Result<bool, String> {
+    let conn = db::open(&paths::db_path()).map_err(err)?;
+    quotavore_core::offers::set_used(&conn, &id, Some(chrono::Utc::now().timestamp())).map_err(err)
+}
+
+/// Claude's own usage page, where a free limit reset is used.
+#[tauri::command]
+async fn open_usage() -> Result<(), String> {
+    open_thing("https://claude.ai/settings/usage");
     Ok(())
 }
 
@@ -525,11 +570,18 @@ fn hide_popover(app: &AppHandle) {
     let _ = win.hide();
     let state = app.state::<State>();
     *state.hidden_at.lock().unwrap() = Some(Instant::now());
+    state.showing.store(false, Ordering::SeqCst);
     let _ = app.emit("popover", false);
-    let ticket = state.shown.fetch_add(1, Ordering::SeqCst) + 1;
+    close_later(app, KEEP_HIDDEN);
+}
+
+/// Close the hidden popover after `keep`, unless it's opened or hidden again before.
+fn close_later(app: &AppHandle, keep: Duration) {
+    use std::sync::atomic::Ordering;
+    let ticket = app.state::<State>().shown.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(KEEP_HIDDEN);
+        std::thread::sleep(keep);
         // a pairing code is typed on another machine while this is out of sight
         let left = app.state::<State>().code_until.lock().unwrap().and_then(|t| t.checked_duration_since(Instant::now()));
         if let Some(left) = left {
@@ -629,11 +681,28 @@ fn toggle(app: &AppHandle, rect: Option<Rect>) {
     match win {
         Some(win) => show(app, &win, rect),
         None => {
+            snapshot_ahead(app);
             // closed while hidden: load a fresh one, shown once its page is ready (build_window)
             *state.open_at.lock().unwrap() = Some(rect);
             if build_window(app).is_err() {
                 state.open_at.lock().unwrap().take();
             }
+        }
+    }
+}
+
+/// Work the numbers out while the page loads, not after.
+fn snapshot_ahead(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || take_snapshot(&handle.state::<State>(), false));
+}
+
+/// The pointer is on the icon: a click likely follows, so have the popover loaded by then.
+fn get_ready(app: &AppHandle) {
+    if app.get_webview_window("main").is_none() {
+        snapshot_ahead(app);
+        if build_window(app).is_ok() {
+            close_later(app, KEEP_UNOPENED);
         }
     }
 }
@@ -657,6 +726,7 @@ fn show(app: &AppHandle, win: &WebviewWindow, rect: Option<Rect>) {
     }
     let _ = win.show();
     let _ = win.set_focus();
+    app.state::<State>().showing.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit("popover", true);
 }
 
@@ -714,7 +784,7 @@ fn main() {
     };
     tauri::Builder::default()
         .manage(State::default())
-        .invoke_handler(tauri::generate_handler![snapshot, window_usage, fork_session, set_alerts, recs, apply, track, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, rename_machine, update_machines, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
+        .invoke_handler(tauri::generate_handler![last, snapshot, window_usage, fork_session, set_alerts, recs, apply, track, offer_used, open_usage, prefs, set_pref, hide_rec, undo, set_auto, setup_step, update_now, check_updates, doctor, hub_set, pair_code, pair_short, join_code, relay_status, relay_set, invite_new, invite_file, open_claude_ai, open_invite_guide, leave_hub, rename_machine, update_machines, auto_join_again, storage, storage_clean, storage_clean_sessions, storage_undo, storage_empty, hide, quit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory); // menu bar only, no Dock icon
@@ -738,8 +808,10 @@ fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
-                        toggle(tray.app_handle(), Some(rect));
+                    match e {
+                        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } => toggle(tray.app_handle(), Some(rect)),
+                        TrayIconEvent::Enter { .. } => get_ready(tray.app_handle()),
+                        _ => {}
                     }
                 })
                 .build(app)?;
@@ -751,6 +823,8 @@ fn main() {
             // keep the menu bar reading current
             let handle = app.handle().clone();
             std::thread::spawn(move || {
+                // and have something to show at the first click
+                let _ = take_snapshot(&handle.state::<State>(), false);
                 let mut conn = None;
                 loop {
                     if conn.is_none() {

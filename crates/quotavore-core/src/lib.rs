@@ -23,6 +23,7 @@ pub mod ingest;
 pub mod limits;
 pub mod meter;
 pub mod net;
+pub mod offers;
 pub mod paths;
 pub mod prefs;
 pub mod pricing;

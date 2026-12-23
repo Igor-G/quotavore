@@ -201,7 +201,7 @@ pub fn tick(conn: &Connection, now: i64) -> Option<Alert> {
         None
     };
     // the 5h point's price rides along, so the status line can speak in plan % for free
-    let five = rate.map(|r| r.five);
+    let five = rate.map(|r| r.five * crate::offers::times_at(conn, now));
     let _ = std::fs::write(alert_path(), serde_json::to_vec(&serde_json::json!({ "at": now, "alert": alert, "five_usd_per_pct": five })).unwrap_or_default());
     if let Some(a) = &alert {
         if mark_sent(&a.id) {

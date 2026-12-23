@@ -154,6 +154,8 @@ pub struct Snapshot {
     pub top: BTreeMap<&'static str, Vec<SessionUse>>,
     /// the limit guard's most urgent warning, if any
     pub alert: Option<crate::guard::Alert>,
+    /// Anthropic's temporary offers that hold now, each with what to do about it
+    pub offers: Vec<crate::offers::Hint>,
     /// what a point costs, per kind of work (None until 3 windows reached 5%)
     pub calibration: Option<Calibration>,
     /// windows that already reset, newest first (open one with `window_usage`)
@@ -511,6 +513,8 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
     }
     let meters: Vec<Meter> = windows.iter().map(|w| meter(conn, w, rate.as_ref(), now)).collect();
     let alert = if crate::guard::alerts_on() { crate::guard::assess(conn, &meters, &open_fix_ids(), now) } else { None };
+    let readings: Vec<(&str, f64, i64)> = meters.iter().map(|m| (m.name, m.pct, m.resets_at)).collect();
+    let offers = crate::offers::hints(conn, &readings, now);
     let meter_age_s = conn
         .query_row("SELECT MAX(ts_ms) FROM meter", [], |r| r.get::<_, Option<i64>>(0))
         .optional()?
@@ -674,7 +678,8 @@ pub fn snapshot(conn: &Connection, now: i64, this_machine: &str) -> Result<Snaps
         live,
         top: top_by,
         alert,
-        calibration: rate.as_ref().map(Calibration::from),
+        offers,
+        calibration: rate.as_ref().map(|r| Calibration::at(r, crate::offers::times_at(conn, now))),
         history,
         no_five: crate::limits::no_five(conn),
         today_usd: spend_between(conn, midnight, now + 60),
@@ -708,18 +713,19 @@ pub struct CalSeg {
     pub share: f64,
 }
 
-impl From<&calib::Rate> for Calibration {
-    fn from(r: &calib::Rate) -> Self {
+impl Calibration {
+    /// `times`: how many times further usage goes now (an offer).
+    pub fn at(r: &calib::Rate, times: f64) -> Self {
         Calibration {
-            five: r.five,
-            week: r.week,
+            five: r.five * times,
+            week: r.week.map(|w| w * times),
             windows: r.windows,
             segs: r.segs.iter().map(|s| CalSeg {
                 label: s.label(),
                 family: s.family,
                 headless: s.headless,
-                usd_per_pct: s.usd_per_pct,
-                week_usd_per_pct: r.usd_per_pct("week", s.family, s.headless),
+                usd_per_pct: s.usd_per_pct * times,
+                week_usd_per_pct: r.usd_per_pct("week", s.family, s.headless).map(|w| w * times),
                 learned: s.learned,
                 stretches: s.stretches,
                 share: s.share,

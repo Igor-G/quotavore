@@ -120,6 +120,14 @@ header .back, header .page-title { display: none; }
 .banner > .txt { flex: 1; }
 .banner b { color: var(--text); font-weight: 600; }
 .banner code { user-select: text; }
+.offers { margin: 0 14px 10px; border-radius: 14px; background: var(--group); box-shadow: var(--group-shadow); color: var(--text-2); font-size: 12px; overflow: hidden; }
+.offer.now { background: color-mix(in srgb, var(--warning) 18%, transparent); }
+.offer .head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 14px; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
+.offer b { color: var(--text); font-weight: 600; white-space: nowrap; }
+.offer .until { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.offer .body { padding: 0 14px 8px; }
+.offer .acts { display: flex; gap: 6px; padding: 0 14px 10px; }
+.meter .times { padding: 1px 5px; border-radius: 6px; background: var(--group); color: var(--text-2); font-size: 10px; font-weight: 600; }
 .banner.guard { flex-direction: column; align-items: stretch; gap: 0; padding: 5px 5px 5px 12px; box-shadow: none; color: var(--text); }
 .banner.guard.crit { background: color-mix(in srgb, var(--critical) 14%, transparent); }
 .banner.guard.warn { background: color-mix(in srgb, var(--warning) 18%, transparent); }

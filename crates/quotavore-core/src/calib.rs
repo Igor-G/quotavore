@@ -188,7 +188,8 @@ pub fn history(conn: &Connection, name: &str, now_s: i64, limit: usize) -> Vec<W
     out
 }
 
-/// What a point costs at list price, learned from past windows.
+/// What a point costs at list price, learned from past windows. Without an offer: during a "2x"
+/// a point is worth that many times more (`offers::times_at`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rate {
     /// $ per 5h point, all work mixed (the median over past windows)
@@ -239,9 +240,9 @@ impl Rate {
     /// Meter points that tracked spend in [from, to) is worth, priced kind by kind;
     /// `session` narrows it to one session.
     pub fn points(&self, conn: &Connection, window: &str, from: i64, to: i64, session: Option<&str>) -> Option<f64> {
-        let sql = "SELECT model, entrypoint, SUM(cost) FROM requests WHERE ts >= ?1 AND ts < ?2
-                   AND (?3 IS NULL OR session_id = ?3) GROUP BY 1, 2";
-        let mut q = conn.prepare_cached(sql).ok()?;
+        let sql = format!("SELECT model, entrypoint, {} FROM requests WHERE ts >= ?1 AND ts < ?2
+                           AND (?3 IS NULL OR session_id = ?3) GROUP BY 1, 2", crate::offers::counted_cost(conn));
+        let mut q = conn.prepare_cached(&sql).ok()?;
         let rows = q.query_map(rusqlite::params![iso(from), iso(to), session], |r| {
             Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, f64>(2)?))
         }).ok()?;
@@ -313,7 +314,7 @@ fn segments(conn: &Connection, now_s: i64, shared: f64, changed: i64) -> Vec<Seg
         }
     }
     let mut ratios: std::collections::BTreeMap<(&'static str, bool), Vec<f64>> = Default::default();
-    if let Ok(mut q) = conn.prepare("SELECT model, entrypoint, SUM(cost) FROM requests WHERE ts >= ?1 AND ts < ?2 GROUP BY 1, 2") {
+    if let Ok(mut q) = conn.prepare(&format!("SELECT model, entrypoint, {} FROM requests WHERE ts >= ?1 AND ts < ?2 GROUP BY 1, 2", crate::offers::counted_cost(conn))) {
         for (from, to, pts) in stretches {
             let mut by: std::collections::BTreeMap<(&'static str, bool), f64> = Default::default();
             for (m, e, usd) in q.query_map([iso(from), iso(to)], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, f64>(2)?)))
@@ -365,7 +366,7 @@ fn tracked_between(conn: &Connection, from: i64, to: i64) -> f64 {
 pub fn rate(conn: &Connection, now_s: i64) -> Option<Rate> {
     static KEPT: crate::keep::Keep<Rate> = crate::keep::Keep::new();
     let changed = crate::limits::last_change(conn).unwrap_or(0);
-    KEPT.get(conn, &changed.to_string(), now_s, 600, || learn(conn, now_s))
+    KEPT.get(conn, &format!("{changed} {}", crate::offers::counted_cost(conn)), now_s, 600, || learn(conn, now_s))
 }
 
 /// None until at least 3 windows of the last 3 weeks reached 5%. Only windows that opened after
@@ -378,11 +379,13 @@ fn learn(conn: &Connection, now_s: i64) -> Option<Rate> {
                   GROUP BY five_reset")
         .ok()?;
     let wins: Vec<(i64, f64)> = q.query_map([now_s - 21 * 86400, changed], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    // during a "2x" offer a point takes twice the spend: learned as if there were none
+    let counted = format!("SELECT COALESCE({}, 0) FROM requests WHERE ts >= ?1 AND ts < ?2", crate::offers::counted_cost(conn));
     let ratios: Vec<f64> = wins
         .iter()
         .filter(|(_, pct)| *pct >= 5.0)
         .filter_map(|&(reset, pct)| {
-            let usd = tracked_between(conn, reset - FIVE, reset.min(now_s + 60));
+            let usd: f64 = conn.query_row(&counted, [iso(reset - FIVE), iso(reset.min(now_s + 60))], |r| r.get(0)).unwrap_or(0.0);
             (usd > 0.0).then(|| usd / pct)
         })
         .collect();

@@ -182,6 +182,16 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   status line's file takes from them a change it doesn't know, such as one from before this version). A
   window then counts from its latest change: its reading, its spend and pace, "who used it", and the
   price of a point, learned only from windows that opened after the change.
+- **Offers** (`offers.rs`): "2x usage until ...", "a limit reset to use by ...". Claude Code keeps the notices it
+  shows for these in `.claude.json`, with dates; the agent reads them when the file changed, at most every 10
+  minutes. Their names are internal and change, so a notice counts by its words and dates, and anything else is
+  skipped: a reworded offer is missed, not misread. Days without a year or time end at 11:59 pm in California.
+  `claude -p /usage` and the `get_usage` control request also work without tokens or credentials, but neither
+  says whether a reset is unused, and each starts a Claude Code process, so they aren't used. A reset stops
+  showing when the weekly meter falls to 3% or less inside its window, or when the user says it's used. During
+  a "2x" the same spend moves the meter less, so offers are kept after they end and spend inside one counts
+  divided by its factor when the price of a point is learned and used (`counted_cost`). The offer says "up to",
+  so the factor is the most it can be.
 - **Calibration is a lower bound.** Tracked spend ÷ meter % under-estimates what 1% is worth, because
   untracked use (other machines, claude.ai chat) also moves the meter. Per-session "points" are therefore an
   upper bound until other machines are tracked.
@@ -328,7 +338,7 @@ never need a webview toolkit.
 - **Popover.**
   - A frameless window with native popover vibrancy on macOS. It's placed under the tray icon,
     or above it when the taskbar is at the bottom, and hides when it loses focus.
-  - **Only alive while it's used** (0.10.5). The window isn't built at launch. Hidden for 45 s
+  - **Only alive while it's used** (0.10.5). The window isn't built at launch. Hidden for 10 minutes (45 s until 0.10.17)
     (`KEEP_HIDDEN`), it's destroyed, which ends its web content process, most of the app's
     memory; opening it again builds a fresh one, shown when its page has loaded
     (`on_page_load`). A ticket bumped on each show and hide stops a pending close if it was
@@ -1163,7 +1173,8 @@ chose joining by itself over that question; what's left to catch it:
 Why a secret in a skill, and not the Claude account itself: the relay can't check who you are on
 claude.ai without your Claude credentials, and Quotavore never handles those. So the account
 carries a secret instead, and the account's own login protects it. The account ID (from
-`.claude.json`, nothing else read) is only used to tell whether an invite is yours.
+`.claude.json`) is only used to tell whether an invite is yours. The only other thing read there is
+the notices about temporary offers (`offers.rs`).
 
 **Protocol** (`enroll.rs`; relay API in quotavore-relay's PLAN.md):
 
@@ -1299,6 +1310,9 @@ What a full review changed, beyond single bugs:
   make" for the status line. The agent reads changed files at most every 2 seconds and sleeps in between instead of
   waking for each write. The menu bar icon is drawn again only when its numbers change, and the busy dot is animated by
   scaling and fading, which paints nothing again.
+- **The popover opens with what it showed last** and refreshes behind it. Its page is kept 10 minutes after closing; after
+  that it's freed, and loaded again when the pointer reaches the icon, so a click finds it ready. The numbers are worked
+  out while the page loads, and never wait for the recommendations.
 - **A broken config.json** is never saved over: it holds the pairing and its keys.
 - **A fix is applied whole or not at all**; restoring over a file edited since keeps the edits in a backup.
 - **Notifications off** for Quotavore in System Settings means off: `--notify` exits 3 and osascript isn't tried.

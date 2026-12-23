@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS limit_changes (
     machine TEXT, session_id TEXT, before_pct REAL NOT NULL, pct REAL,
     PRIMARY KEY (kind, resets_at, at_ms)
 );
+-- Anthropic's temporary offers (more usage for a while, a free limit reset), read from Claude Code's
+-- notices (offers.rs) and kept after they end. Each machine reads its own.
+CREATE TABLE IF NOT EXISTS offers (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, from_s INTEGER NOT NULL, until_s INTEGER NOT NULL,
+    times REAL, full INTEGER NOT NULL DEFAULT 0, used_at INTEGER
+);
 -- how far limits.rs has read the meter table, and what it remembers (one row)
 CREATE TABLE IF NOT EXISTS limit_state (
     id INTEGER PRIMARY KEY CHECK (id = 1), rowid_seen INTEGER NOT NULL, clock_ms INTEGER NOT NULL, state TEXT NOT NULL

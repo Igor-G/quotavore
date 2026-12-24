@@ -67,7 +67,7 @@ pub const ALL: &[Pref] = &[
            def: n(20.0, 5.0, 200.0, "%") },
     // ---- limit guard
     Pref { key: "limit_alerts", section: "Limit guard", label: "Warn before a limit runs out",
-           help: "Notifications when a plan window will run out before it resets.", def: Def::Bool(true) },
+           help: "Notifications when a plan window will run out before it resets. Off, the weekly summary and offers aren't sent either.", def: Def::Bool(true) },
     Pref { key: "guard.near_pct", section: "Limit guard", label: "Warn when a window reaches",
            help: "Any window at or past this share warns.", def: n(90.0, 50.0, 99.0, "%") },
     Pref { key: "guard.pace_5h_pct", section: "Limit guard", label: "Pace warning from (5-hour)",
@@ -80,6 +80,8 @@ pub const ALL: &[Pref] = &[
            help: "The weekly window running out within this many hours warns urgently.", def: n(12.0, 1.0, 72.0, "hours") },
     Pref { key: "guard.week_summary", section: "Limit guard", label: "Weekly summary",
            help: "A notification with last week's summary when the weekly window resets.", def: Def::Bool(true) },
+    Pref { key: "guard.offers", section: "Limit guard", label: "Offers from Anthropic",
+           help: "A notification when there is extra usage or a free limit reset, when the reset is worth using, and before either ends.", def: Def::Bool(true) },
     // ---- cold cache
     Pref { key: "coldtrim.mode", section: "Cold cache", label: "When the cache has expired",
            help: "gate: stop the first message after the cache expired on a big conversation and suggest /compact (sending it again goes through); remind: only say what it costs; off. Needs the hook from the cold-cache recommendation.",

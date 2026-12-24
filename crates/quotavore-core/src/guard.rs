@@ -195,11 +195,8 @@ fn alert_path() -> std::path::PathBuf {
 /// the app can read it cheaply (`current`), and notify once per window and level.
 pub fn tick(conn: &Connection, now: i64) -> Option<Alert> {
     let rate = crate::calib::rate(conn, now);
-    let alert = if alerts_on() {
-        assess(conn, &crate::dash::meters(conn, rate.as_ref(), now), &crate::dash::open_fix_ids(), now)
-    } else {
-        None
-    };
+    let meters = if alerts_on() { crate::dash::meters(conn, rate.as_ref(), now) } else { Vec::new() };
+    let alert = if alerts_on() { assess(conn, &meters, &crate::dash::open_fix_ids(), now) } else { None };
     // the 5h point's price rides along, so the status line can speak in plan % for free
     let five = rate.map(|r| r.five * crate::offers::times_at(conn, now));
     let _ = std::fs::write(alert_path(), serde_json::to_vec(&serde_json::json!({ "at": now, "alert": alert, "five_usd_per_pct": five })).unwrap_or_default());
@@ -210,6 +207,13 @@ pub fn tick(conn: &Connection, now: i64) -> Option<Alert> {
     }
     if alerts_on() {
         crate::summary::notify_new_week(conn, now);
+        if crate::prefs::bool("guard.offers") {
+            let readings: Vec<(&str, f64, i64)> = meters.iter().map(|m| (m.name, m.pct, m.resets_at)).collect();
+            let hints = crate::offers::hints(conn, &readings, now);
+            if let Some(n) = crate::offers::due(conn, &hints, now, &chrono::Local).filter(|n| crate::offers::mark_told(conn, n)) {
+                notify(&n.title, &n.body);
+            }
+        }
     }
     alert
 }

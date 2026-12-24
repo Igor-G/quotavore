@@ -11,7 +11,7 @@
 //! inside its window says so (`limits`), or the user does.
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
@@ -262,7 +262,7 @@ fn reset_hint(o: Offer, meters: &[(&str, f64, i64)], now: i64) -> Hint {
     let remaining = o.until - now;
     let week_high = o.full && week.is_some_and(|w| w.1 >= 80.0 && w.2 - now > DAY);
     let stopped = five.is_some_and(|f| f.1 >= 95.0);
-    let (advice, urgent) = if remaining <= 12 * 3600 {
+    let (advice, urgent) = if remaining <= DAY {
         (format!("Only {} left: use it before then, even if you haven't reached a limit. {clears}", left(remaining)), true)
     } else if week_high {
         (format!("A good moment: {}% of your weekly limit is used. {clears}", week.map_or(0.0, |w| w.1.round())), true)
@@ -288,6 +288,117 @@ fn boost_hint(o: Offer, now: i64) -> Hint {
         "The same work uses less of your limits: a good time for big jobs.".into()
     };
     Hint { title: format!("Up to {n}x usage"), advice, urgent: false, offer: o }
+}
+
+// ---- telling the user -------------------------------------------------------------------
+
+/// Nothing is sent from 22:00 to 8:00, unless the offer would be over by the morning.
+const QUIET: (u32, u32) = (22, 8);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    /// what this tells, to remember once it is sent (`told`)
+    ids: Vec<String>,
+}
+
+/// The notification worth sending now, if any; the most pressing one first. Once each: when an
+/// offer appears, when a reset is worth using, in a reset's last day and as a last call, and
+/// before extra usage ends. A later one makes the earlier ones it overtook pointless.
+pub fn due<Tz: TimeZone>(conn: &Connection, hints: &[Hint], now: i64, tz: &Tz) -> Option<Notice>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let known = told(conn);
+    let mut out: Vec<(usize, Notice)> = Vec::new();
+    for h in hints {
+        let o = &h.offer;
+        let stages = stages(h, now, tz);
+        // the end is part of it: an offer that runs longer is told of again before its new end
+        let ids: Vec<String> = stages.iter().map(|s| if *s == "new" { format!("{}:new", o.id) } else { format!("{}:{s}:{}", o.id, o.until / DAY) }).collect();
+        let (Some(stage), Some(id)) = (stages.last(), ids.last()) else { continue };
+        if known.contains(id) || waits(o.until, now, tz) {
+            continue;
+        }
+        let end = tz.timestamp_opt(o.until, 0).single()?.format("%a %-d %b, %H:%M");
+        let title = match *stage {
+            "new" => format!("New offer: {}", lower_first(&h.title)),
+            "moment" => "Use your free limit reset?".to_owned(),
+            "last" => format!("Last call: {}", lower_first(&h.title)),
+            _ => format!("Ends soon: {}", lower_first(&h.title)),
+        };
+        let place = if o.kind == "reset" { " Use it in Claude under Settings › Usage." } else { "" };
+        let rank = ["last", "day", "moment", "ending", "new"].iter().position(|s| s == stage).unwrap_or(9);
+        out.push((rank, Notice { title, body: format!("Until {end}. {}{place}", h.advice), ids }));
+    }
+    out.sort_by_key(|(rank, _)| *rank);
+    out.into_iter().next().map(|(_, n)| n)
+}
+
+/// Remember that it was sent. False if it was before (so: send only on true).
+pub fn mark_told(conn: &Connection, n: &Notice) -> bool {
+    let mut fresh = false;
+    for id in &n.ids {
+        fresh |= conn.execute("INSERT OR IGNORE INTO offers_told (id) VALUES (?1)", [id]).unwrap_or(0) > 0;
+    }
+    fresh
+}
+
+fn told(conn: &Connection) -> std::collections::HashSet<String> {
+    conn.prepare_cached("SELECT id FROM offers_told")
+        .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+        .unwrap_or_default()
+}
+
+/// What could be said about an offer by now, the latest last.
+fn stages<Tz: TimeZone>(h: &Hint, now: i64, tz: &Tz) -> Vec<&'static str> {
+    let o = &h.offer;
+    let remaining = o.until - now;
+    let mut s = vec!["new"];
+    if o.kind == "reset" {
+        if h.urgent && remaining > DAY {
+            s.push("moment");
+        }
+        if remaining <= DAY {
+            s.push("day");
+        }
+        if now >= last_call(o.until, tz) {
+            s.push("last");
+        }
+    } else if remaining <= (2 * DAY).min((o.until - o.from) / 4) {
+        s.push("ending");
+    }
+    s
+}
+
+/// 3 hours before the end, or at 20:00 the evening before when that falls in the night.
+fn last_call<Tz: TimeZone>(until: i64, tz: &Tz) -> i64 {
+    let at = until - 3 * 3600;
+    let Some(t) = tz.timestamp_opt(at, 0).single() else { return at };
+    let day = match t.hour() {
+        h if h < QUIET.1 => t.date_naive().pred_opt(),
+        h if h >= QUIET.0 => Some(t.date_naive()),
+        _ => return at,
+    };
+    day.and_then(|d| tz.from_local_datetime(&d.and_hms_opt(20, 0, 0)?).earliest()).map_or(at, |t| t.timestamp())
+}
+
+/// It's night, and the morning is early enough.
+fn waits<Tz: TimeZone>(until: i64, now: i64, tz: &Tz) -> bool {
+    let Some(t) = tz.timestamp_opt(now, 0).single() else { return false };
+    let day = match t.hour() {
+        h if h < QUIET.1 => Some(t.date_naive()),
+        h if h >= QUIET.0 => t.date_naive().succ_opt(),
+        _ => return false,
+    };
+    day.and_then(|d| tz.from_local_datetime(&d.and_hms_opt(QUIET.1, 0, 0)?).earliest())
+        .is_some_and(|morning| until > morning.timestamp() + 3600)
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -383,5 +494,48 @@ mod tests {
         let sum: f64 = c.query_row(&format!("SELECT {} FROM requests", counted_cost(&c)), [], |r| r.get(0)).unwrap();
         assert_eq!(sum, 6.0);
         assert_eq!((times_at(&c, FROM - 1), times_at(&c, FROM)), (1.0, 2.0));
+    }
+
+    /// Every minute from `from` to `to`: when each notification is sent (local time) and its title.
+    fn sent(c: &Connection, meters: &[(&str, f64, i64)], from: i64, to: i64, tz: &chrono::FixedOffset) -> Vec<String> {
+        (from..to).step_by(60).filter_map(|t| {
+            let n = due(c, &hints(c, meters, t), t, tz)?;
+            assert!(mark_told(c, &n) && !mark_told(c, &n));
+            Some(format!("{} {}", tz.timestamp_opt(t, 0).unwrap().format("%d %H:%M"), n.title))
+        }).collect()
+    }
+
+    #[test]
+    fn offers_are_told_once_and_again_before_they_end() {
+        let tz = chrono::FixedOffset::east_opt(3600).unwrap();
+        let c = db();
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        // the reset ends on the 25th at 8:59, the 2x on the 4th at 1:00: nothing in the night
+        assert_eq!(sent(&c, &[], FROM, FROM + 20 * DAY, &tz), [
+            "21 20:00 New offer: free limit reset", "21 20:01 New offer: up to 2x usage",
+            "24 08:59 Ends soon: free limit reset", "24 20:00 Last call: free limit reset",
+            "02 08:00 Ends soon: up to 2x usage",
+        ]);
+
+        // found late: only what matters now; a full week makes the reset worth using
+        let c = db();
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        let week = [("week", 85.0, FROM + 6 * DAY)];
+        assert_eq!(sent(&c, &week, FROM + DAY, FROM + DAY + 7200, &tz), ["22 20:00 Use your free limit reset?", "22 20:01 New offer: up to 2x usage"]);
+
+        // the computer was asleep all evening: said at night, since it's over by the morning
+        let c = db();
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        let night = BY - 6 * 3600;
+        let n = due(&c, &hints(&c, &[], night), night, &tz).unwrap();
+        assert_eq!(n.title, "Last call: free limit reset");
+        assert!(n.body.starts_with("Until Fri 25 Dec, 08:59. Only 6 hours left"), "{}", n.body);
+        assert!(mark_told(&c, &n) && due(&c, &hints(&c, &[], night), night, &tz).is_none(), "the 2x waits for the morning");
+
+        // used: nothing more about it
+        let c = db();
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        mark_current(&c, true, FROM).unwrap();
+        assert_eq!(sent(&c, &[], FROM, BY, &tz), ["21 20:00 New offer: up to 2x usage"]);
     }
 }

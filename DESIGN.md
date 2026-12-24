@@ -192,6 +192,11 @@ Principle: **one machine = install and it works, zero config.** Multi-machine is
   a "2x" the same spend moves the meter less, so offers are kept after they end and spend inside one counts
   divided by its factor when the price of a point is learned and used (`counted_cost`). The offer says "up to",
   so the factor is the most it can be.
+  Notifications (`offers::due`, from the guard's minute, config `guard.offers`, off with `limit_alerts`): an offer
+  is new; a reset is worth using (weekly limit at 80%, more than a day to its own reset); a reset's last day; its
+  last call, 3 hours before the end or at 20:00 the evening before; extra usage has 2 days left (a quarter of a
+  short offer). Each once (`offers_told`, not guard.json, which forgets after 40), one a minute, only the latest that
+  applies, and none from 22:00 to 8:00 unless the offer would be over by 9:00.
 - **Calibration is a lower bound.** Tracked spend ÷ meter % under-estimates what 1% is worth, because
   untracked use (other machines, claude.ai chat) also moves the meter. Per-session "points" are therefore an
   upper bound until other machines are tracked.

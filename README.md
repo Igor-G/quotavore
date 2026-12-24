@@ -21,6 +21,8 @@ off` stops it).
   including headless (`claude -p`) and SDK runs. Other machines can send their usage to your main one.
 - **Who used the limit.** Which sessions ate the current window, and which ones ate the windows that
   already reset.
+- **Anthropic's offers, before they run out.** Extra usage for a while, a free limit reset: a notification
+  when one appears, when a reset is worth using, and before it ends.
 - **Recommendations you can apply and undo.** Rules that find what costs tokens without earning them
   (oversized outputs, big contexts, expired caches, expensive models doing simple work, unused skills
   and MCP servers) with an estimated weekly saving. Every change is previewed, backed up and reversible.
@@ -151,7 +153,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.18 quotavore
+cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.19 quotavore
 quotavore setup && quotavore agent install
 
 # menu bar app (macOS)
@@ -217,6 +219,7 @@ quotavore subagents            # what subagents did and what they cost
 quotavore week                 # a short summary of last week
 quotavore alerts on            # warn before a plan limit runs out
 quotavore offers               # Anthropic's temporary offers, and how to use them
+quotavore config guard.offers off  # no notifications about them
 quotavore clean                # what Claude Code keeps on disk, and what's left over
 ```
 

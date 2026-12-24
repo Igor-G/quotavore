@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS offers (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, from_s INTEGER NOT NULL, until_s INTEGER NOT NULL,
     times REAL, full INTEGER NOT NULL DEFAULT 0, used_at INTEGER
 );
+-- which notifications about them were sent on this machine
+CREATE TABLE IF NOT EXISTS offers_told (id TEXT PRIMARY KEY);
 -- how far limits.rs has read the meter table, and what it remembers (one row)
 CREATE TABLE IF NOT EXISTS limit_state (
     id INTEGER PRIMARY KEY CHECK (id = 1), rowid_seen INTEGER NOT NULL, clock_ms INTEGER NOT NULL, state TEXT NOT NULL

@@ -18,7 +18,7 @@ const ORIGINS = [
 ];
 
 // tab: now | limit | fixes, or a page under Settings: settings | machines | storage | advanced
-const state = { renaming: null, renameTo: "", tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
+const state = { errors: {}, usedOffer: null, starting: null, setupError: null, renaming: null, renameTo: "", tab: "now", alertOpen: false, focus: null, window: "5h", period: { "5h": null, week: null }, hist: {}, snap: null, recs: null, open: new Set(), confirm: null, busy: false, at: 0,
   doctor: null, doctorAt: 0, prefs: null, back: "now",
   relay: null, relayBusy: false, relayConfirm: null, lastJoin: null,
   pair: { name: "", host: "", custom: false, customHost: "", code: null, short: null, joinCode: "", joining: false, known: [], joined: null } };
@@ -118,6 +118,10 @@ function renderMeters(s) {
   const boost = (s.offers || []).find((o) => o.kind === "boost");
   const times = boost ? ` <small class="times" title="${esc(boost.title)}">${esc(boost.times)}x</small>` : "";
   const stale = s.meter_age_s != null && s.meter_age_s > 1800 ? ` · reading from ${ago(s.meter_age_s)}` : "";
+  // API billing (and Bedrock, Vertex) has no plan limits: Claude Code never reports any there
+  const none = s.claude_code === false ? ["Claude Code not found", "Install it and send a message"]
+    : s.statusline_installed && s.week_usd > 0 && !by.week && !by["5h"] ? ["No limits reported yet", "None come with API billing: see Usage for dollars"]
+    : ["No reading yet", "Send a message in Claude Code"];
   put($("#meters"), ["5h", "week"].map((k) => {
     const m = by[k];
     if (!m && k === "5h" && s.no_five) {
@@ -126,7 +130,7 @@ function renderMeters(s) {
     }
     if (!m) {
       return `<div class="meter"><span class="name">${names[k]}</span><span class="pct">–</span>
-        <div class="bar"></div><span class="line">No reading yet</span><span class="sub">Send a message in Claude Code</span></div>`;
+        <div class="bar"></div><span class="line">${none[0]}</span><span class="sub">${none[1]}</span></div>`;
     }
     const p = m.projected_pct != null ? Math.min(m.projected_pct, 999) : null;
     // the bar's colour agrees with its words: where it is heading, not only where it is
@@ -151,7 +155,8 @@ function renderMeters(s) {
 
 // Anthropic's temporary offers: what holds now and until when, a line each. What to do about it
 // opens with a click, and by itself when it's time to act.
-const offerOpen = (o) => (state.offers && o.id in state.offers ? state.offers[o.id] : o.urgent);
+// An opened warning folds them: with both open there's no room left for the page below.
+const offerOpen = (o) => (state.offers && o.id in state.offers ? state.offers[o.id] : o.urgent && !state.alertOpen);
 function renderOffers(s) {
   const closed = (store.get("offer.closed") || "").split(" ");
   const icon = (d) => `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -161,19 +166,27 @@ function renderOffers(s) {
       ${open ? `<div class="body">${esc(o.advice)}</div><div class="acts">${reset ? `<button class="btn" data-offeropen>Open Claude's usage page</button><button class="btn" data-offerused="${id}">I've used it</button>`
         : `<button class="btn" data-offerclose="${id}">Hide</button>`}</div>` : ""}</div>`;
   });
+  if (state.usedOffer) rows.unshift(`<div class="offer"><div class="head"><b>Marked as used</b><span class="until">${esc(state.usedOffer.title)}</span><button class="link" data-offerundo>Undo</button></div></div>`);
   put($("#offers"), rows.length ? `<div class="offers">${rows.join("")}</div>` : "");
 }
 
 function renderBanner(s) {
   let b = "";
-  if (state.loadError) {
+  const go = (step, label) => state.starting === step ? `<button class="btn primary" disabled>${label === "Start" ? "Starting…" : "Setting up…"}</button>` : `<button class="btn primary" data-setup="${step}">${label}</button>`;
+  const F = state.setupError;
+  if (F && (F.step === "agent" ? !s.agent_running : !s.statusline_installed)) {
+    const cmd = F.missing ? "curl -fsSL https://github.com/Igor-G/quotavore/releases/latest/download/install.sh | sh" : F.step === "agent" ? "quotavore agent install" : "quotavore setup";
+    b = `<div class="banner failed" role="alert"><div class="txt"><b>${F.missing ? "The quotavore command line isn't installed." : "That didn't work."}</b> ${F.missing ? "The app needs it. Install it in Terminal:" : `${esc(F.text.replace(/[.\s]*$/, "."))} In Terminal, this may say more:`}</div>
+      <div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}">Copy</button></div>
+      <div class="acts">${go(F.step, "Try again")}</div></div>`;
+  } else if (state.loadError) {
     b = `<div class="banner"><div class="txt"><b>Couldn't refresh.</b> ${esc(state.loadError)}</div><button class="btn" data-refresh>Try again</button></div>`;
   } else if (!s.agent_running) {
     b = `<div class="banner"><div class="txt"><b>Not collecting.</b> The background agent isn't running. It reads Claude Code's files and starts at login.</div>
-      <button class="btn primary" data-setup="agent">Start</button></div>`;
+      ${go("agent", "Start")}</div>`;
   } else if (!s.statusline_installed && !(s.meter || []).length) {
     b = `<div class="banner"><div class="txt"><b>No plan meter yet.</b> Quotavore reads your limits from Claude Code's status line. Your settings are backed up first.</div>
-      <button class="btn primary" data-setup="statusline">Set up</button></div>`;
+      ${go("statusline", "Set up")}</div>`;
   } else if (s.alert && store.get("alert.closed") !== s.alert.id) {
     // The meter already says when it runs out. The warning adds who is using it and what to
     // do, folded to one line until opened, and it can be closed.
@@ -193,7 +206,7 @@ function renderBanner(s) {
       ${updateBtn(s)}<button class="icon-btn" data-updateclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
   } else if (diskNote(s)) {
     const D = diskNote(s);
-    b = `<div class="banner"><div class="txt">${D.low ? `<b>Your disk is nearly full: ${bytes(D.free)} free.</b> ${bytes(D.can)} of Claude Code's data can go.`
+    b = `<div class="banner"><div class="txt">${D.low ? `<b>${bytes(D.free)} free on this disk.</b> ${bytes(D.can)} of Claude Code's data can go.`
       : `<b>${bytes(D.can)} of Claude Code's data can go.</b> From sessions that ended.`}</div>
       <button class="btn" data-diskopen>Review</button><button class="icon-btn" data-diskclose aria-label="Not now"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div>`;
   }
@@ -345,13 +358,14 @@ function liveItem(l, s) {
   const spent = l.usd_5h > 0 ? `<div class="facts">${l.pts_5h != null ? pts(l.pts_5h) + "% of the 5-hour limit · " : ""}${money(l.usd_5h)} this window</div>` : "";
   return `<div class="use sess ${state.open.has(key) ? "open" : ""}" data-sid="${esc(key)}">
     <div class="row" ${opens(state.open.has(key))}><span class="av" style="--h:${hue(l.label)}">${esc(initial(l.label))}<span class="dot ${esc(l.status)}"></span></span>
-      <div class="body"><div class="title">${esc(l.label)}</div><div class="meta">${mtag}${badge}${esc(meta)}</div>${tipLine}</div>
+      <div class="body"><div class="title" title="${esc(l.label)}">${esc(l.label)}</div><div class="meta">${mtag}${badge}${esc(meta)}</div>${tipLine}</div>
       <div class="right">${right}</div></div>
     ${sessionDetail(l.session_id, { ...i, tips }, l.project, elsewhere ? l.machine : "", s.now, spent + forkBlock, l.label)}</div>`;
 }
 
 function renderNow(s) {
-  const working = s.live.filter((l) => l.status === "busy" || (l.last_activity_s ?? 1e9) < 900);
+  // with the agent stopped, "busy" is only what it last saw
+  const working = s.live.filter((l) => (l.status === "busy" && s.agent_running) || (l.last_activity_s ?? 1e9) < 900);
   const rest = s.live.filter((l) => !working.includes(l));
   const idle = rest.filter((l) => (l.last_activity_s ?? 0) < 86400);
   const old = rest.filter((l) => !idle.includes(l));
@@ -455,7 +469,7 @@ function renderLimit(s) {
     const i = r.info || {};
     const where = [money(r.usd) + " at list price", r.model ? model(r.model) : "", r.live ? "open (" + r.live + ")" : "last used " + since(r.last_ts, s.now)].filter(Boolean).join(" · ");
     return `<div class="use ${open}" data-sid="${esc(r.session_id)}">
-      <div class="head" ${opens(open)}><span class="title">${esc(r.label)}</span>${machineTag(s, r.machine)}<span class="pts">${unit(r)}</span></div>
+      <div class="head" ${opens(open)}><span class="title" title="${esc(r.label)}">${esc(r.label)}</span>${machineTag(s, r.machine)}<span class="pts">${unit(r)}</span></div>
       <div class="stack" style="width:${Math.max(width, 2)}%">${segs}</div>
       ${sessionDetail(r.session_id, i, r.project, r.machine, s.now, `<div class="facts">${esc(where)}</div>${parts.length > 1 ? `<table>${detail}</table>` : ""}`, r.label)}</div>`;
   }).join("");
@@ -688,7 +702,7 @@ function bytes(b) {
 }
 // what could go: leftovers and big finished sessions (machines before 0.10.2 send leftovers only)
 const canGo = (S) => S.reclaimable ?? S.cleanable ?? 0;
-// nearly full: under 20 GB or a tenth of the disk free
+// little space left: under 20 GB or a tenth of the disk free
 const diskLow = (free, total) => free != null && !!total && (free < 20e9 || free / total < 0.1);
 function storageOf(m) {
   const S = m.storage;
@@ -698,10 +712,10 @@ function storageOf(m) {
 function storageLine(s) {
   const me = s.machines.find((m) => m.this);
   const S = me && me.storage;
-  return S ? `${bytes(S.claude)} of Claude Code data${canGo(S) ? ` · ${bytes(canGo(S))} can go` : " · nothing left over"}${diskLow(S.free, S.disk) ? ` · disk nearly full` : ""}` : "What Claude Code keeps on this Mac, and its leftovers";
+  return S ? `${bytes(S.claude)} of Claude Code data${canGo(S) ? ` · ${bytes(canGo(S))} can go` : " · nothing left over"}${diskLow(S.free, S.disk) ? ` · ${bytes(S.free)} free` : ""}` : "What Claude Code keeps on this Mac, and its leftovers";
 }
 // The main screen speaks up only when cleaning would be worth it: a gigabyte or more could go,
-// or the disk is nearly full and 100 MB could. Closed, it waits until twice as much could go.
+// or the disk has little space left and 100 MB could. Closed, it waits until twice as much could go.
 function diskNote(s) {
   const me = s.machines.find((m) => m.this);
   const S = me && me.storage;
@@ -715,7 +729,7 @@ function diskNote(s) {
 
 function renderStorage(s) {
   const R = state.storage;
-  if (!R) return `<div class="list"><div class="empty">Measuring…</div></div>`;
+  if (!R) return `<div class="list">${waiting("storage", "Measuring…")}</div>`;
   const C = state.storageConfirm;
   const cleanBtn = (key, n, label = "Clean", size = "") => !n ? "" : C === key
     ? `<button class="btn primary" data-sclean="${esc(key)}">Move ${size ? size + " " : ""}to trash</button> <button class="link" data-scancel>Cancel</button>`
@@ -729,7 +743,7 @@ function renderStorage(s) {
       <span class="meta wrap">${esc(g.help)} ${g.items.length ? `${g.items.length} unchanged for ${g.days}+ days.` : `None unchanged for ${g.days}+ days.`}</span></div>`;
   const low = diskLow(R.disk_free, R.disk_total);
   let h = `<div class="list">${R.disk_free != null ? `<div class="item"><span class="dot ${low ? "warn" : ""}"></span><span class="title">Free on this disk</span><span class="right">${bytes(R.disk_free)}</span>
-      <span class="meta wrap">of ${bytes(R.disk_total)}${low ? ". Nearly full: cleaning below helps, once the trash is emptied." : ""}</span></div>` : ""}
+      <span class="meta wrap">of ${bytes(R.disk_total)}${low ? ` (${Math.round(100 * R.disk_free / R.disk_total)}%). Cleaning below frees space once the trash is emptied.` : ""}</span></div>` : ""}
     <div class="item"><span class="dot"></span><span class="title">Claude Code's data</span><span class="right">${bytes(R.claude_bytes)}</span>
       <span class="meta">${esc(home(R.claude_dir))}</span></div>
     <div class="item"><span class="dot"></span><span class="title">Can go</span><span class="right">${bytes(R.reclaimable_bytes ?? R.cleanable_bytes)}</span>
@@ -795,8 +809,11 @@ function renderBigSessions(R, s, part) {
   return h;
 }
 
+// A page still waiting for its numbers, or why they didn't come.
+const waiting = (what, words) => state.errors[what]
+  ? `<div class="empty">${esc(state.errors[what])}<br><button class="btn" data-again="${what}">Try again</button></div>` : `<div class="empty">${words}</div>`;
 async function loadStorage() {
-  try { state.storage = await invoke("storage"); } catch (e) { toast(String(e)); }
+  try { state.storage = await invoke("storage"); state.errors.storage = null; } catch (e) { state.errors.storage = String(e); if (state.storage) toast(String(e)); }
   render();
 }
 
@@ -807,15 +824,15 @@ function renderUpdates(s, sw) {
   const where = behind ? ` · ${behind} other${behind > 1 ? "s" : ""} behind` : "";
   const failed = U.failed && U.failed.version === U.latest ? `<span class="meta warn">The last try didn't install: ${esc(U.failed.error)}</span>` : "";
   const line = newRelease(s) ? `<div class="item"><span class="dot"></span><span class="title">Quotavore ${esc(U.latest)} is out</span>
-        <span class="right" style="grid-row:span 2">${updateBtn(s)}</span><span class="meta">This Mac has ${esc(U.current)}${where}</span>${failed}</div>`
+        <span class="right" style="grid-row:span 2">${updateBtn(s)}</span><span class="meta wrap">This Mac has ${esc(U.current)}${where}</span>${failed}</div>`
     : `<div class="item"><span class="dot busy"></span><span class="title">Quotavore ${esc(U.current)}</span><span class="right" style="grid-row:span 2">${U.asks ? (state.checking ? `<button class="btn" disabled>Checking…</button>` : `<button class="btn" data-checkupdates>Check now</button>`) : ""}</span>
-        <span class="meta">${U.latest ? "Up to date" : U.check ? "Checks for new versions once a day" : "Not checking for new versions"}${U.checked_at ? ` · checked ${esc(when(U.checked_at, s.now))}` : ""}${where}</span></div>`;
+        <span class="meta wrap">${U.latest ? "Up to date" : U.check ? "Checks for new versions once a day" : "Not checking for new versions"}${U.checked_at ? ` · checked ${esc(when(U.checked_at, s.now))}` : ""}${where}</span></div>`;
   return `<div class="list">${line}${sw("Update automatically", "Every machine installs new releases by itself, checked like a manual update", U.auto, "data-autoupdate")}</div>`;
 }
 
 function renderSettings() {
   const P = state.prefs;
-  if (!P) return `<div class="empty">Loading settings…</div>`;
+  if (!P) return waiting("prefs", "Loading settings…");
   let h = `<p class="note pad">The same settings as <code>quotavore config</code> in a terminal.</p>`;
   let section = "";
   for (const p of P) {
@@ -836,7 +853,7 @@ function renderSettings() {
 }
 
 async function loadPrefs() {
-  try { state.prefs = await invoke("prefs"); } catch (e) { toast(String(e)); }
+  try { state.prefs = await invoke("prefs"); state.errors.prefs = null; } catch (e) { state.errors.prefs = String(e); if (state.prefs) toast(String(e)); }
   render();
 }
 
@@ -844,7 +861,7 @@ async function setPref(key, value) {
   try {
     state.prefs = await invoke("set_pref", { key, value });
     state.recs = await invoke("recs", { fresh: true });
-  } catch (e) { toast(String(e)); }
+  } catch (e) { toast(String(e)); $("#panel")._html = null; } // the box still holds what was refused
   render();
 }
 
@@ -919,7 +936,7 @@ function relayLiveLine(r, now) {
 
 function renderRelay(s) {
   const R = state.relay;
-  if (!R) return `<h3>Over the internet</h3><div class="list"><div class="empty">Checking…</div></div>`;
+  if (!R) return `<h3>Over the internet</h3><div class="list">${waiting("relay", "Checking…")}</div>`;
   const on = !!R.relay;
   let h = `<h3>Over the internet</h3><div class="list"><div class="toggle"><div class="txt">Connect my machines anywhere<small>${on
     ? relayLiveLine(R.relay, s.now)
@@ -1039,7 +1056,7 @@ function renderMachines(s) {
   h += renderPair(s, d);
   h += renderJoin(s);
   h += `<h3>Connection check <span class="aside"><button class="link" data-redoctor>Run again</button></span></h3>`;
-  h += d ? renderChecks(d) : `<div class="list"><div class="empty">Checking…</div></div>`;
+  h += d ? renderChecks(d) : `<div class="list">${waiting("doctor", "Checking…")}</div>`;
   return h;
 }
 
@@ -1095,7 +1112,7 @@ async function refresh(fresh) {
     render(!fresh);
   } catch (e) {
     state.loadError = String(e);
-    if (!state.snap) { put($("#panel"), `<div class="empty">Couldn't read the database: ${esc(e)}</div>`); return; }
+    if (!state.snap) { put($("#panel"), `<div class="empty">Couldn't read the database: ${esc(e)}<br><button class="btn" data-refresh>Try again</button></div>`); return; }
     render(!fresh);
   }
   if (state.tab === "machines" && (fresh || Date.now() - state.doctorAt > 15000)) loadDoctor();
@@ -1125,24 +1142,26 @@ async function loadRecs(fresh) {
 async function loadRelay() {
   try {
     state.relay = await invoke("relay_status");
+    state.errors.relay = null;
     // a machine that just joined by itself: say so
     const j = (state.relay.joins || []).find((x) => x.outcome === "joined");
     if (j && state.lastJoin != null && j.at > state.lastJoin) toast(`${j.name} joined by itself`);
     if (j) state.lastJoin = Math.max(state.lastJoin || 0, j.at); else if (state.lastJoin == null) state.lastJoin = 0;
     render(true);
-  } catch (e) { /* the page shows "Checking…" */ }
+  } catch (e) { state.errors.relay = String(e); render(true); }
 }
 
 async function loadDoctor() {
   state.doctorAt = Date.now();
-  try { state.doctor = await invoke("doctor"); render(true); } catch (e) { toast(String(e)); }
+  try { state.doctor = await invoke("doctor"); state.errors.doctor = null; } catch (e) { state.errors.doctor = String(e); if (state.doctor) toast(String(e)); }
+  render(true);
 }
 
 async function act(fn) {
   if (state.busy) return;
   state.busy = true;
-  document.querySelectorAll("#panel button").forEach((b) => (b.disabled = true));
-  $("#panel")._html = null; // changed by hand: the next render writes it
+  document.querySelectorAll("#panel button, #banner button, #offers button").forEach((b) => (b.disabled = true));
+  $("#panel")._html = $("#banner")._html = $("#offers")._html = null; // changed by hand: the next render writes it
   try {
     await fn();
   } catch (e) {
@@ -1163,7 +1182,8 @@ async function showPeriod(w, end) {
 }
 
 // From a session tip to its card in Fixes, opened and outlined.
-function goFix(id) {
+async function goFix(id) {
+  if (!state.recs) { state.tab = "fixes"; render(); await loadRecs(false); if (state.tab !== "fixes") return; }
   state.tab = "fixes"; state.confirm = null; state.focus = id; state.open.add("rec:" + id);
   render();
   const el = document.getElementById("fix-" + id);
@@ -1254,15 +1274,27 @@ async function onClick(e) {
     state.storageConfirm = null;
     return act(async () => { const freed = await invoke("storage_empty"); toast(`Deleted for good: ${bytes(freed)} freed`); await loadStorage(); });
   }
-  if ("alertfold" in d) { state.alertOpen = !state.alertOpen; render(); return; }
+  if ("alertfold" in d) { state.alertOpen = !state.alertOpen; if (state.alertOpen) state.offers = null; render(); return; }
   if ("alertclose" in d) { store.set("alert.closed", state.snap && state.snap.alert ? state.snap.alert.id : null); state.alertOpen = false; render(); return; }
   if (d.offerfold) {
     const o = ((state.snap && state.snap.offers) || []).find((x) => x.id === d.offerfold);
-    if (o) { state.offers = { ...state.offers, [o.id]: !offerOpen(o) }; render(); }
+    if (o) { const to = !offerOpen(o); if (to) state.alertOpen = false; state.offers = { ...state.offers, [o.id]: to }; render(); }
     return;
   }
   if ("offeropen" in d) { invoke("open_usage"); return; }
-  if (d.offerused) return act(async () => { await invoke("offer_used", { id: d.offerused }); await load(true); });
+  if (d.offerused) {
+    const o = ((state.snap && state.snap.offers) || []).find((x) => x.id === d.offerused);
+    return act(async () => {
+      await invoke("offer_used", { id: d.offerused, used: true });
+      const mine = (state.usedOffer = { id: d.offerused, title: o ? o.title : "" });
+      setTimeout(() => { if (state.usedOffer === mine) { state.usedOffer = null; render(true); } }, 15000);
+    });
+  }
+  if ("offerundo" in d) {
+    const u = state.usedOffer;
+    state.usedOffer = null;
+    return u && act(() => invoke("offer_used", { id: u.id, used: false }));
+  }
   if (d.offerclose) { store.set("offer.closed", [...(store.get("offer.closed") || "").split(" "), d.offerclose].slice(-20).join(" ").trim()); render(); return; }
   if ("quit" in d) { invoke("quit"); return; }
   if ("diskopen" in d) { state.back = state.tab; state.direct = true; state.tab = "storage"; state.storage = null; state.storageConfirm = null; $("#panel").scrollTop = 0; render(); loadStorage(); return; }
@@ -1411,12 +1443,19 @@ async function onClick(e) {
     await load(true);
     return;
   }
+  if (d.again) { state.errors[d.again] = null; render(); return { storage: loadStorage, prefs: loadPrefs, relay: loadRelay, doctor: loadDoctor }[d.again](); }
   if (d.win) { state.window = d.win; render(); return; }
   if (d.gofix) { goFix(d.gofix); return; }
   if (d.setup) {
     const step = d.setup;
+    if (state.busy) return;
+    state.starting = step;
+    render();
     return act(async () => {
-      await invoke("setup_step", { step });
+      try { await invoke("setup_step", { step }); }
+      catch (e) { state.setupError = { step, text: String(e), missing: /command line isn't installed/.test(e) }; return; }
+      finally { state.starting = null; }
+      state.setupError = null;
       toast(step === "agent" ? "The agent is running and starts at login." : "Set up. Claude Code sessions report your limits from their next reply.");
     });
   }
@@ -1527,6 +1566,7 @@ $("#back").addEventListener("click", () => {
   $("#panel").scrollTop = 0; render();
 });
 $("#settings").addEventListener("click", () => {
+  if (!state.snap) return; // nothing to draw a page from yet
   if (state.tab === "settings") { state.tab = state.back || "now"; render(); return; }
   if (!state.direct) state.back = state.tab;
   state.direct = false; state.tab = "settings"; $("#panel").scrollTop = 0; loadPrefs(); loadRelay();

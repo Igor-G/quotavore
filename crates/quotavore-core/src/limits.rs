@@ -97,8 +97,18 @@ fn refresh_some(conn: &Connection, local: &str, now_ms: i64) -> Result<usize> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![c.kind, c.resets_at, c.at_ms, m.machine, m.session_id, c.before, c.pct])?;
+            if let Some(pct) = c.pct {
+                crate::offers::fell(&tx, c.kind, c.at_ms.div_euclid(1000), pct)?;
+            }
         }
         for (kind, was, now) in [("5h", five, cur.five), ("week", week, cur.week)] {
+            // a new window opened well before the old one was over: a reset that moves the window
+            if let (Some(v), Some(w)) = (was, now) {
+                let at = m.ts_ms.div_euclid(1000).min(now_s);
+                if !v.gone && v.pct > w.pct && v.resets_at - at > 3600 && w.resets_at - v.resets_at > 3600 {
+                    crate::offers::fell(&tx, kind, at, w.pct)?;
+                }
+            }
             // a window that went away came back: it never went (a response lacked it)
             if let (Some(v), Some(w)) = (was, now) {
                 if v.gone && v.since_ms > 0 && !w.gone && w.since_ms == 0 && v.resets_at.abs_diff(w.resets_at) <= crate::meter::SAME_WINDOW_S as u64 {

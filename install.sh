@@ -51,7 +51,10 @@ fetch_checked() { # name
 # (each takes several seconds).
 attested() { # name
   case "$base" in https://*) ;; *) return 0 ;; esac
-  if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
+  if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1 && ! gh attestation verify --help > /dev/null 2>&1; then
+    attest_note=1
+    say "  (checked against SHA256SUMS; a newer GitHub CLI also checks the build attestation)"
+  elif command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
     # built from this release's own tag, so an older release's files can't pass for it (older
     # versions of the GitHub CLI can't check that)
     ref=""
@@ -246,8 +249,8 @@ main() {
   fi
   if [ "$setup_now" = 1 ]; then
     [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || say "  (Claude Code's folder doesn't exist yet; Quotavore starts tracking once you use Claude Code)"
-    "$bin" setup
-    "$bin" agent install
+    "$bin" setup || say "  the status line isn't set up; once that's sorted, run: $bin setup"
+    "$bin" agent install || say "  the agent isn't running yet; once that's sorted, run: $bin agent install"
   elif [ "$SETUP" = 1 ]; then
     say "Skipped. To set up later:  quotavore setup && quotavore agent install"
   fi
@@ -263,7 +266,14 @@ main() {
     *":$bin_dir:"*) ;;
     *)
       say "Add $bin_dir to your PATH to run \`quotavore\`, e.g.:"
-      say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.$(basename "${SHELL:-sh}")rc"
+      case "$(basename "${SHELL:-sh}")" in
+        fish) say "  fish_add_path $bin_dir" ;;
+        zsh) say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.zshrc" ;;
+        # a login shell (macOS's Terminal, ssh) reads .bash_profile and not .bashrc
+        bash) rc=.bashrc; [ "$os" = Darwin ] && rc=.bash_profile
+              say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/$rc" ;;
+        *) say "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.profile" ;;
+      esac
       ;;
   esac
   if [ -n "$app" ]; then

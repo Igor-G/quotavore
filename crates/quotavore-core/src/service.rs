@@ -183,7 +183,7 @@ pub fn install() -> Result<()> {
         std::fs::write(&p, launchd_plist(&exe, &log, &passthrough_env()))?;
         let dom = gui_domain()?;
         let _ = run("launchctl", &["bootout", &format!("{dom}/{LABEL}")]); // fine if not loaded
-        ok_or_explain(run("launchctl", &["bootstrap", &dom, &p.display().to_string()])?, "launchctl bootstrap")?;
+        load(&dom, &p)?;
         println!("installed: {} (launchd, starts at login, restarts on crash)", p.display());
     }
     #[cfg(target_os = "linux")]
@@ -191,7 +191,13 @@ pub fn install() -> Result<()> {
         let p = unit_path();
         std::fs::create_dir_all(p.parent().unwrap())?;
         std::fs::write(&p, systemd_unit(&exe, &passthrough_env()))?;
-        ok_or_explain(run("systemctl", &["--user", "daemon-reload"])?, "systemctl --user daemon-reload")?;
+        // containers and some servers have no systemd session for the user (or no systemd at all)
+        if !run("systemctl", &["--user", "daemon-reload"]).is_ok_and(|o| o.status.success()) {
+            println!("There's no systemd user session here, so the agent can't start by itself. Run it with:");
+            println!("  nohup \"{}\" agent >> \"{}\" 2>&1 &", exe.display(), log.display());
+            println!("On a server, `sudo loginctl enable-linger $USER`, a new login and `quotavore agent install` make it start at boot.");
+            return Ok(());
+        }
         ok_or_explain(run("systemctl", &["--user", "enable", "--now", UNIT])?, "systemctl --user enable")?;
         println!("installed: {} (systemd user service)", p.display());
         let user = std::env::var("USER").unwrap_or_default();
@@ -252,6 +258,22 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
+/// Load the job right after a bootout, which returns before the old one is gone: the first tries can fail.
+#[cfg(target_os = "macos")]
+fn load(dom: &str, plist: &Path) -> Result<()> {
+    let p = plist.display().to_string();
+    let mut last = None;
+    for _ in 0..10 {
+        let out = run("launchctl", &["bootstrap", dom, &p])?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = Some(out);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    ok_or_explain(last.expect("tried"), "launchctl bootstrap")
+}
+
 /// After the binary was replaced: start the agent on the new one. On macOS a plain restart isn't
 /// enough: a login item loaded at login carries a launch constraint for the binary it was loaded
 /// with, and launchd refuses a different one ("OS_REASON_CODESIGNING") until the job is loaded again.
@@ -261,19 +283,9 @@ pub fn reload() -> Result<()> {
         if !installed() {
             anyhow::bail!("the agent service is not installed: run `quotavore agent install`");
         }
-        let (dom, p) = (gui_domain()?, plist_path().display().to_string());
+        let dom = gui_domain()?;
         let _ = run("launchctl", &["bootout", &format!("{dom}/{LABEL}")]);
-        // bootout returns before the job is gone: a bootstrap right after can fail once or twice
-        let mut last = None;
-        for _ in 0..10 {
-            let out = run("launchctl", &["bootstrap", &dom, &p])?;
-            if out.status.success() {
-                return Ok(());
-            }
-            last = Some(out);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        ok_or_explain(last.expect("tried"), "launchctl bootstrap")
+        load(&dom, &plist_path())
     }
     #[cfg(not(target_os = "macos"))]
     restart()

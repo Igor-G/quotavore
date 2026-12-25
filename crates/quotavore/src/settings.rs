@@ -77,17 +77,51 @@ fn restored(cfg: &Value, prev: &str) -> Value {
         .unwrap_or_else(|| json!({ "type": "command", "command": prev }))
 }
 
+/// Take out the hooks applied fixes put in: with the binary gone, each would fail on every tool
+/// call or prompt. Everyone else's stay. How many went.
+fn remove_hooks(settings: &mut Map<String, Value>) -> usize {
+    use quotavore_core::{coldtrim, filter, taskmodel};
+    let mine = |h: &Value| h.get("command").and_then(Value::as_str).is_some_and(|c| filter::is_ours(c) || coldtrim::is_ours(c) || taskmodel::is_ours(c));
+    let Some(Value::Object(events)) = settings.get_mut("hooks") else { return 0 };
+    let mut n = 0;
+    events.retain(|_, groups| {
+        let Value::Array(groups) = groups else { return true };
+        let before = n;
+        groups.retain_mut(|g| {
+            let Some(Value::Array(hs)) = g.get_mut("hooks") else { return true };
+            let had = hs.len();
+            hs.retain(|h| !mine(h));
+            n += had - hs.len();
+            had == hs.len() || !hs.is_empty()
+        });
+        n == before || !groups.is_empty()
+    });
+    if n > 0 && events.is_empty() {
+        settings.remove("hooks");
+    }
+    n
+}
+
 pub fn unsetup() -> Result<()> {
     let sp = paths::claude_settings();
     let mut settings = read_json(&sp)?;
+    let hooks = remove_hooks(&mut settings);
     let cur = settings.get("statusLine").and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or("");
-    if !ours(cur) {
+    let line = ours(cur);
+    if !line && hooks == 0 {
         println!("statusLine is not quotavore's; nothing to undo.");
         return Ok(());
     }
     let cfg = crate::config();
     if let Some(b) = backup(&sp)? {
         println!("backup   : {b}");
+    }
+    if hooks > 0 {
+        println!("removed  : {hooks} hook{} that ran quotavore", if hooks == 1 { "" } else { "s" });
+    }
+    if !line {
+        println!("statusLine is not quotavore's: left as it is");
+        return write_json_atomic(&sp, &Value::Object(settings));
     }
     match cfg.get("chain_command").and_then(Value::as_str) {
         Some(prev) => {
@@ -111,6 +145,25 @@ pub fn unsetup() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn takes_out_our_hooks_and_no_one_elses() {
+        use serde_json::json;
+        let mine = |what: &str| json!({ "type": "command", "command": format!("\"/Users/a/.local/bin/quotavore\" {what}") });
+        let theirs = json!({ "type": "command", "command": "prettier --write" });
+        let v = json!({ "model": "opus", "hooks": {
+            "PostToolUse": [{ "matcher": "Bash", "hooks": [mine("filter")] }, { "matcher": "Write", "hooks": [theirs, mine("filter")] }],
+            "UserPromptSubmit": [{ "hooks": [mine("coldcache")] }],
+            "PreToolUse": [{ "matcher": "Agent", "hooks": [mine("taskmodel")] }],
+            "Stop": [] } });
+        let mut m = v.as_object().unwrap().clone();
+        assert_eq!(super::remove_hooks(&mut m), 4);
+        assert_eq!(serde_json::Value::Object(m.clone()), json!({ "model": "opus", "hooks": { "PostToolUse": [{ "matcher": "Write", "hooks": [theirs] }], "Stop": [] } }));
+        assert_eq!(super::remove_hooks(&mut m), 0);
+        // nothing but ours: no empty shell stays
+        let mut m = json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [mine("coldcache")] }] } }).as_object().unwrap().clone();
+        assert_eq!((super::remove_hooks(&mut m), m.len()), (1, 0));
+    }
+
     #[test]
     fn puts_the_previous_status_line_back_as_it_was() {
         use serde_json::json;

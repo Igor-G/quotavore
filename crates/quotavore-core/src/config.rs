@@ -109,7 +109,8 @@ const MAX_SETTINGS: u64 = 16 << 20;
 
 pub fn read_json(p: &Path) -> Result<Map<String, Value>> {
     match paths::read_regular(p, MAX_SETTINGS) {
-        Ok(b) if !b.is_empty() => match serde_json::from_slice::<Value>(&b)
+        // some Windows editors put a byte order mark in front
+        Ok(b) if !b.is_empty() => match serde_json::from_slice::<Value>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b))
             .with_context(|| format!("{} is not valid JSON; not touching it", p.display()))?
         {
             Value::Object(m) => Ok(m),

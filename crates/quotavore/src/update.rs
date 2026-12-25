@@ -178,8 +178,10 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
     let cfg = quotavore_core::config::load();
     let now = chrono::Utc::now().timestamp();
     // the main machine (or one on its own) asks GitHub; a paired machine knows what its main one told it
+    let mut asked = true;
     if cfg.get("hub").is_none() {
         if let Err(e) = update::check_now(now) {
+            asked = false;
             eprintln!("couldn't ask GitHub for the latest release ({e:#}); using what was known");
         }
     }
@@ -200,7 +202,7 @@ pub fn run(check: bool, yes: bool, no_restart: bool, to: Option<String>) -> Resu
         anyhow::ensure!(update::parse(t).is_some(), "--to takes a release version like 0.8.0");
     }
     let Some(target) = to.map(|t| t.trim_start_matches('v').to_owned()).or_else(update::available) else {
-        println!("Quotavore is up to date.");
+        println!("{}", if asked { "Quotavore is up to date." } else { "Couldn't tell whether there's a newer one: try again when you're online." });
         if plugin_behind.is_some() && !check {
             plugin_now(&plugin_target);
         }

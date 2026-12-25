@@ -11,6 +11,7 @@
 //!
 //! Only Quotavore's own settings travel (the registry in `prefs.rs`), checked against their type and
 //! range, and never `collect_prompts`: whether a machine keeps prompts is decided on that machine.
+//! A few that a paired machine has no business changing elsewhere go one way only (`FROM_MAIN`).
 //! Nothing here touches Claude Code's settings. Everything travels inside the batches, replies and
 //! receipts, sealed with each machine's own key.
 
@@ -21,6 +22,10 @@ use crate::prefs::{Def, ALL};
 
 /// Decided on each machine, never sent or taken.
 const LOCAL: &[&str] = &["collect_prompts"];
+/// Only the main machine decides these for the others: they change Claude Code's settings, send
+/// parts of conversations to a model, install software or drop history. Changed on a paired machine
+/// (one that joined with an invite, say) they hold there alone.
+const FROM_MAIN: &[&str] = &["auto_apply", "smarttrim.enabled", "smarttrim.max_per_day", "update.auto", "history.detail_days"];
 /// A change stamped further ahead than this (a clock that runs fast) counts as made now.
 const AHEAD_MS: i64 = 60_000;
 
@@ -136,7 +141,7 @@ pub fn merge(cfg: &mut Value, incoming: &Value, from_hub: bool, now_ms: i64, hoo
     for p in synced() {
         let Some([v, t]) = inc.get(p.key).and_then(Value::as_array).and_then(|a| <&[Value; 2]>::try_from(a.as_slice()).ok()) else { continue };
         let Some(t) = t.as_i64().filter(|t| *t >= 0) else { continue };
-        if !valid(p.def, v) {
+        if !valid(p.def, v) || (!from_hub && FROM_MAIN.contains(&p.key)) {
             continue;
         }
         let t = t.min(now_ms + AHEAD_MS);
@@ -298,6 +303,20 @@ mod tests {
         h["collect_prompts"] = json!(false);
         track(&mut h, 5, NO);
         assert!(all(&h).get("collect_prompts").is_none() && mine(&h).get("collect_prompts").is_none());
+    }
+
+    #[test]
+    fn a_paired_machine_cant_change_what_only_the_main_one_decides() {
+        let mut hub = fresh(json!({}));
+        let theirs = json!({"auto_apply": [true, 10], "smarttrim.enabled": [true, 10], "smarttrim.max_per_day": [500, 10],
+                            "update.auto": [true, 10], "history.detail_days": [30, 10], "tips.enabled": [false, 10]});
+        assert_eq!(merge(&mut hub, &theirs, false, 100, NO), vec!["tips.enabled"]);
+        assert!(FROM_MAIN.iter().all(|k| hub.get(*k).is_none() && crate::prefs::find(k).is_some()));
+        // the other way they travel as ever
+        hub["update.auto"] = json!(true);
+        track(&mut hub, 200, NO);
+        let mut m = fresh(json!({}));
+        assert!(merge(&mut m, &all(&hub), true, 300, NO).contains(&"update.auto".to_owned()));
     }
 
     #[test]

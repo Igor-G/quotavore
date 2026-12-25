@@ -118,6 +118,9 @@ header .back, header .page-title { display: none; }
 #banner:empty { display: none; }
 .banner { display: flex; align-items: center; gap: 10px; margin: 0 14px 10px; padding: 10px 10px 10px 14px; border-radius: 14px; background: var(--group); box-shadow: var(--group-shadow); color: var(--text-2); font-size: 12px; }
 .banner > .txt { flex: 1; }
+.banner.failed { flex-direction: column; align-items: stretch; gap: 6px; padding-right: 14px; }
+.banner.failed .cmd { margin: 0; }
+.empty .btn { margin-top: 8px; }
 .banner b { color: var(--text); font-weight: 600; }
 .banner code { user-select: text; }
 .offers { margin: 0 14px 10px; border-radius: 14px; background: var(--group); box-shadow: var(--group-shadow); color: var(--text-2); font-size: 12px; overflow: hidden; }

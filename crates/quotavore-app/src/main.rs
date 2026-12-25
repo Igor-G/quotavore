@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use quotavore_core::doctor::agent_running;
 use quotavore_core::{actions, calib, config, connect, dash, db, doctor, net, paths, wire};
@@ -79,6 +79,7 @@ fn take_snapshot(state: &State, fresh: bool) -> Result<Value, String> {
     v["agent_running"] = json!(agent_running());
     v["statusline_installed"] = json!(statusline_installed());
     v["alerts_on"] = json!(alerts_on());
+    v["claude_code"] = json!(paths::claude_dir().exists());
     *state.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((chrono::Utc::now().timestamp_millis(), v.clone()));
     Ok(v)
 }
@@ -231,9 +232,9 @@ async fn hide_rec(id: String, hidden: bool, state: tauri::State<'_, State>) -> R
 
 /// The user used Anthropic's free limit reset: stop showing it.
 #[tauri::command]
-async fn offer_used(id: String) -> Result<bool, String> {
+async fn offer_used(id: String, used: Option<bool>) -> Result<bool, String> {
     let conn = db::open(&paths::db_path()).map_err(err)?;
-    quotavore_core::offers::set_used(&conn, &id, Some(chrono::Utc::now().timestamp())).map_err(err)
+    quotavore_core::offers::set_used(&conn, &id, used.unwrap_or(true).then(|| chrono::Utc::now().timestamp())).map_err(err)
 }
 
 /// Claude's own usage page, where a free limit reset is used.
@@ -648,6 +649,40 @@ fn refresh_tray(app: &AppHandle, conn: &quotavore_core::rusqlite::Connection) {
     let _ = tray.set_tooltip(Some(if cfg!(target_os = "macos") { tip } else { format!("{title} · {tip}") }));
 }
 
+/// The screen the icon is on and where the popover goes there, both in points (x, y, width,
+/// height). Each screen of a Mac gives its positions, and the icon's, times its own scale, so the
+/// same numbers can mean a place on two screens: then it's the one with the pointer, or the one
+/// where the icon is as high as a menu bar.
+fn spot(screens: &[((f64, f64, f64, f64), f64)], icon: (f64, f64, f64, f64), pointer: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let on = |(x, y, w, h): (f64, f64, f64, f64), p: (f64, f64)| p.0 >= x && p.0 < x + w && p.1 >= y - 1.0 && p.1 < y + h;
+    let mut found: Vec<_> = screens.iter().filter_map(|&(area, scale)| {
+        let i = (icon.0 / scale, icon.1 / scale, icon.2 / scale, icon.3 / scale);
+        on(area, (i.0 + i.2 / 2.0, i.1 + i.3 / 2.0)).then_some((area, i))
+    }).collect();
+    found.sort_by_key(|(area, i)| (!pointer.is_some_and(|p| on(*area, p)), !(20.0..=50.0).contains(&i.3)));
+    let ((sx, _, sw, _), i) = *found.first()?;
+    let x = (i.0 + i.2 / 2.0 - W / 2.0).clamp(sx + 8.0, (sx + sw - W - 8.0).max(sx + 8.0));
+    Some((x, i.1 + i.3 + 6.0))
+}
+
+#[cfg(target_os = "macos")]
+fn place(win: &WebviewWindow, rect: &Rect) {
+    let screens: Vec<_> = win.available_monitors().unwrap_or_default().iter().map(|m| {
+        let (s, p, z) = (m.scale_factor(), m.position(), m.size());
+        ((p.x as f64 / s, p.y as f64 / s, z.width as f64 / s, z.height as f64 / s), s)
+    }).collect();
+    let (p, z) = (rect.position.to_physical::<f64>(1.0), rect.size.to_physical::<f64>(1.0));
+    // the pointer comes times the main screen's scale
+    let main = win.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+    let pointer = win.cursor_position().ok().map(|c| (c.x / main, c.y / main));
+    match spot(&screens, (p.x, p.y, z.width, z.height), pointer) {
+        // in points: a window that was last on a screen of another scale would misread pixels
+        Some((x, y)) => { let _ = win.set_position(tauri::LogicalPosition::new(x, y)); }
+        None => { let _ = win.center(); }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn place(win: &WebviewWindow, rect: &Rect) {
     let scale = win.scale_factor().unwrap_or(1.0);
     let pos = rect.position.to_physical::<f64>(scale);
@@ -655,7 +690,8 @@ fn place(win: &WebviewWindow, rect: &Rect) {
     let (w, h) = (W * scale, H * scale);
     let mut x = pos.x + size.width / 2.0 - w / 2.0;
     let mut y = pos.y + size.height + 6.0 * scale;
-    if let Ok(Some(m)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+    let on = win.monitor_from_point(pos.x + size.width / 2.0, pos.y + size.height / 2.0).ok().flatten();
+    if let Some(m) = on.or_else(|| win.primary_monitor().ok().flatten()) {
         let (mp, ms) = (m.position(), m.size());
         // taskbar at the bottom (Windows, some Linux): open upwards
         if pos.y > mp.y as f64 + ms.height as f64 / 2.0 {
@@ -663,7 +699,7 @@ fn place(win: &WebviewWindow, rect: &Rect) {
         }
         x = x.clamp(mp.x as f64 + 8.0 * scale, mp.x as f64 + ms.width as f64 - w - 8.0 * scale);
     }
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
 fn toggle(app: &AppHandle, rect: Option<Rect>) {
@@ -803,7 +839,7 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
-                    "open" => toggle(app, None),
+                    "open" => toggle(app, app.tray_by_id("main").and_then(|t| t.rect().ok().flatten())),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -851,4 +887,28 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_popover_opens_under_the_icon_that_was_clicked() {
+        // a Retina Mac, with an ordinary screen to its right and one above to the left
+        let mac = ((0.0, 0.0, 1512.0, 982.0), 2.0);
+        let right = ((1512.0, 0.0, 1920.0, 1080.0), 1.0);
+        let above = ((-1000.0, -1440.0, 2560.0, 1440.0), 1.0);
+        let all = [mac, right, above];
+        let icon = |(x, y): (f64, f64), h: f64, s: f64| (x * s, y * s, 80.0 * s, h * s);
+        assert_eq!(spot(&all, icon((1000.0, 0.0), 37.0, 2.0), Some((1040.0, 10.0))), Some((1040.0 - W / 2.0, 43.0)));
+        // these pixels are also a place on the Mac's own screen
+        for pointer in [Some((2540.0, 10.0)), None] {
+            assert_eq!(spot(&all, icon((2500.0, 0.0), 24.0, 1.0), pointer), Some((2540.0 - W / 2.0, 30.0)));
+        }
+        assert_eq!(spot(&all, icon((500.0, -1440.0), 24.0, 1.0), None), Some((540.0 - W / 2.0, -1410.0)));
+        // kept on its screen at the edge
+        assert_eq!(spot(&all, icon((3340.0, 0.0), 24.0, 1.0), None), Some((3432.0 - W - 8.0, 30.0)));
+        assert_eq!(spot(&[], icon((0.0, 0.0), 24.0, 1.0), None), None);
+    }
 }

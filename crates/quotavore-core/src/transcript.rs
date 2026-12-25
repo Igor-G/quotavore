@@ -613,7 +613,9 @@ fn classify_line(line: &[u8]) -> Line {
     let output = u.output_tokens.unwrap_or(0);
 
     let req = Request {
-        req_id: row.request_id.or(row.uuid).unwrap_or_default(),
+        // a response comes as one row per block, each with its own uuid: without a request id (some
+        // gateways send none) the message's id is what they share
+        req_id: row.request_id.or_else(|| msg.id.clone().filter(|m| !m.is_empty())).or(row.uuid).unwrap_or_default(),
         msg_id: msg.id.unwrap_or_default(),
         session_id: row.session_id.unwrap_or_default(),
         agent_id: row.agent_id,

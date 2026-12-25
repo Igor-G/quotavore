@@ -7,12 +7,12 @@
   "plugins": [
     {
       "name": "quotavore",
-      "version": "0.10.19",
+      "version": "0.10.20",
       "source": {
         "source": "git-subdir",
         "url": "https://github.com/Igor-G/quotavore.git",
         "path": "plugin",
-        "ref": "v0.10.19"
+        "ref": "v0.10.20"
       },
       "description": "Install Quotavore (where your Claude tokens go), pair this machine with your main one, run each subagent on the model its task needs, and start fresh subagents instead of forking big conversations."
     }

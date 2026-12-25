@@ -39,6 +39,11 @@ pub fn week(conn: &Connection, back: usize, now: i64) -> Option<Week> {
     let u = dash::window_usage(conn, "week", w.end(), now).ok()?;
     let mut lines = Vec::new();
     lines.push(match u.pct {
+        Some(p) if w.end() != w.resets_at || w.changed_at().is_some() => {
+            let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().with_timezone(&chrono::Local).format("%a %-d %b, %H:%M").to_string();
+            format!("{}% of your weekly limit from {} to {}, as the limits restarted inside this week ({} at list price).",
+                    p.round(), day(w.start()), day(w.end()), money(u.tracked_usd))
+        }
         Some(p) => format!("{}% of your weekly limit ({} at list price).", p.round(), money(u.tracked_usd)),
         None => format!("{} at list price (no limit reading for that week).", money(u.tracked_usd)),
     });
@@ -83,7 +88,12 @@ pub fn notify_new_week(conn: &Connection, now: i64) {
     }
     // only in the day after the reset, and once: looked at first, since working the summary out
     // reads weeks of requests and this runs every minute
-    let Some(end) = calib::history(conn, "week", now, 1).first().map(calib::Window::end) else { return };
+    let Some(last) = calib::history(conn, "week", now, 1).into_iter().next() else { return };
+    // a reset (or a new plan) in the middle of a week starts it again: no week is over yet
+    if last.end() != last.resets_at {
+        return;
+    }
+    let end = last.end();
     let id = format!("week-summary:{end}");
     if now - end > 86_400 || crate::guard::was_sent(&id) {
         return;
@@ -93,6 +103,8 @@ pub fn notify_new_week(conn: &Connection, now: i64) {
         return;
     }
     let title = match w.pct {
+        // the part since the limits changed inside it
+        Some(p) if last.changed_at().is_some() => format!("Since your limits restarted: {}% used", p.round()),
         Some(p) => format!("Last week: {}% of your limit", p.round()),
         None => "Last week in Claude Code".to_owned(),
     };

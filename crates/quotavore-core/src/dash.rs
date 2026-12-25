@@ -189,6 +189,51 @@ fn short_project(p: &str) -> String {
 mod tests {
     use super::short_project;
 
+    /// The meter `m` says for a week that resets in 3 days, with these readings (hours ago, %)
+    /// and requests (hours ago, $).
+    fn week(readings: &[(i64, f64)], spent: &[(i64, f64)], change: Option<(i64, f64)>) -> super::Meter {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::SCHEMA).unwrap();
+        crate::db::migrate(&c).unwrap();
+        let now = 1_797_500_000;
+        let reset = now + 3 * 86_400;
+        for (h, pct) in readings {
+            c.execute("INSERT INTO meter (ts_ms, machine, session_id, week_pct, week_reset) VALUES (?1, 'elsewhere', 's', ?2, ?3)",
+                      rusqlite::params![(now - h * 3600) * 1000, pct, reset]).unwrap();
+        }
+        for (i, (h, usd)) in spent.iter().enumerate() {
+            c.execute("INSERT INTO requests (req_id, msg_id, session_id, ts, cost) VALUES (?1, ?1, 's', ?2, ?3)",
+                      rusqlite::params![i.to_string(), crate::calib::iso(now - h * 3600), usd]).unwrap();
+        }
+        if let Some((h, pct)) = change {
+            c.execute("INSERT INTO limit_changes (kind, resets_at, at_ms, before_pct, pct) VALUES ('week', ?1, ?2, 90, ?3)",
+                      rusqlite::params![reset, (now - h * 3600) * 1000, pct]).unwrap();
+        }
+        let w = crate::calib::windows(&c, now).into_iter().find(|w| w.name == "week").unwrap();
+        super::meter(&c, &w, None, now)
+    }
+
+    #[test]
+    fn a_little_work_after_a_week_of_chat_is_no_rush() {
+        // 70% of the week went on claude.ai; the meter hasn't moved since yesterday but for a point
+        let m = week(&[(30, 69.0), (1, 70.0)], &[(1, 0.05)], None);
+        assert_eq!(m.limit_at, None);
+        assert!(m.projected_pct.is_some_and(|p| p < 100.0), "{:?}", m.projected_pct);
+        // nothing read before today: the week's own average is all there is to go by
+        let m = week(&[(1, 70.0)], &[(1, 0.05)], None);
+        assert!(m.limit_at.is_none_or(|t| t > 1_797_500_000 + 40 * 3600), "{:?}", m.limit_at);
+        // a real rush is still said
+        let m = week(&[(30, 40.0), (12, 60.0), (1, 80.0)], &[(80, 40.0), (12, 20.0), (1, 20.0)], None);
+        assert!(m.limit_at.is_some_and(|t| t < 1_797_500_000 + 20 * 3600), "{:?}", m.limit_at);
+    }
+
+    #[test]
+    fn what_a_window_read_when_the_limits_changed_is_not_its_pace() {
+        // the plan changed 6 hours ago and the week started again at 30%
+        let m = week(&[(30, 90.0), (6, 30.0), (1, 31.0)], &[(30, 50.0), (1, 0.5)], Some((6, 31.0)));
+        assert_eq!((m.pct, m.limit_at), (31.0, None));
+    }
+
     #[test]
     fn labels_skip_generic_folders() {
         assert_eq!(short_project("/Users/x/.claude/skills/weekly-report/data/runs/2026-11-28"), "weekly-report");
@@ -347,9 +392,10 @@ fn label_for(i: &Info, reg_name: Option<&str>, project: Option<&str>, sid: &str)
 }
 
 fn meter(conn: &Connection, w: &calib::Window, rate: Option<&calib::Rate>, now: i64) -> Meter {
-    // Pace: the share of this window's tracked spend that happened recently, scaled to
-    // meter points, extrapolated to the reset. Both sides are "tracked", so the
-    // untracked-use bias cancels out of the ratio.
+    // Pace: the share of this window's tracked spend that happened recently, scaled to meter
+    // points, extrapolated to the reset. That takes use Quotavore can't see (claude.ai chat) to
+    // be spread like the tracked kind; when it isn't, a little work after a week of chat looks
+    // like a rush. So it never goes faster than the meter itself moved.
     let recent = if w.len_s <= 5 * 3600 { 1800 } else { 86400 };
     let lookback = recent.min(now - w.start()).max(1);
     let recent_usd = spend_between(conn, now - lookback, now + 60);
@@ -358,12 +404,13 @@ fn meter(conn: &Connection, w: &calib::Window, rate: Option<&calib::Rate>, now: 
     // shorter than its length when the plan's limits changed inside it
     let len = w.resets_at - w.start();
     if w.tracked_usd > 0.0 && w.pct > 0.0 && elapsed >= 900 {
-        let recent_rate = w.pct * (recent_usd / w.tracked_usd) / lookback as f64; // pts per second
+        let (base, moved) = calib::moved(conn, w, now, lookback);
+        let recent_rate = (w.pct * (recent_usd / w.tracked_usd) / lookback as f64).min(moved); // pts per second
         let left = (w.resets_at - now).max(0) as f64;
         // Early on, a burst of 30 minutes said "on pace for 69%" at 7%. Wait for a fifth
         // of the window, and average the recent rate with the window's own so far.
         if elapsed * 5 >= len {
-            let rate = (recent_rate + w.pct / elapsed as f64) / 2.0;
+            let rate = (recent_rate + (w.pct - base).max(0.0) / elapsed as f64) / 2.0;
             projected = Some(w.pct + rate * left);
         }
         // a burst that would hit the limit is worth saying at once, past a few points

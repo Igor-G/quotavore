@@ -143,7 +143,8 @@ $f = 'quotavore-x86_64-pc-windows-msvc.zip'
 
 Then unzip it, put `quotavore.exe` on your PATH, and run `quotavore setup` and `quotavore agent install`.
 
-**Manual download (macOS):** `Quotavore-macos.dmg` is on the releases page too. The app isn't
+**Manual download (macOS):** `Quotavore-macos.dmg` is on the releases page too. It holds the menu bar
+app only, which needs the command line the install script brings. The app isn't
 notarized by Apple yet, so the first time you open a downloaded copy, macOS asks you to allow it in
 System Settings › Privacy & Security. The install script doesn't run into this.
 
@@ -153,7 +154,7 @@ You need a recent stable [Rust](https://rustup.rs) toolchain. Use stable, not ni
 dependency (curve25519-dalek 4.1.3) can pick a backend with a known miscomputation (RUSTSEC-2026-0620).
 
 ```sh
-cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.19 quotavore
+cargo install --locked --git https://github.com/Igor-G/quotavore --tag v0.10.20 quotavore
 quotavore setup && quotavore agent install
 
 # menu bar app (macOS)
@@ -198,13 +199,18 @@ Quotavore 0.8 on.
 ### Uninstall
 
 ```sh
+quotavore undo               # optional: fixes you applied, the latest first; repeat for more
+quotavore leave              # only if this machine sends to another one
+quotavore relay disable      # only if you turned the relay on: it deletes the mailbox
 quotavore agent uninstall    # stop the agent and remove it from login items
-quotavore unsetup            # restore your previous status line
-rm ~/.local/bin/quotavore; rm -rf /Applications/Quotavore.app   # or ~/Applications
+quotavore unsetup            # restore your previous status line and take out Quotavore's hooks
+rm ~/.local/bin/quotavore
 ```
 
-Your data stays in `~/Library/Application Support/quotavore` (macOS) or `~/.local/share/quotavore`
-(Linux) until you delete it. Fixes you applied can be undone first with `quotavore undo`.
+Then quit the menu bar app (right-click its icon) and delete `Quotavore.app` from `/Applications` or
+`~/Applications`, and remove the plugin in Claude Code with `/plugin`. Your data stays in
+`~/Library/Application Support/quotavore` (macOS) or `~/.local/share/quotavore` (Linux) until you
+delete it, and what you cleaned in `~/.claude/.quotavore-trash`.
 
 ## Use
 
@@ -251,8 +257,7 @@ ended (and 10 minutes have passed), it can. The app shows other machines' bigges
 cleaning only happens on the machine itself.
 
 What you clean waits 7 days in `~/.claude/.quotavore-trash`, then it's deleted; until then
-`--undo` puts it back. Quotavore never touches a running session, anything changed in the last week,
-a transcript it hasn't finished reading, or your skills, memory, settings, plugins, agents, commands
+`--undo` puts it back. Quotavore never touches a running session, a transcript it hasn't finished reading, or your skills, memory, settings, plugins, agents, commands
 and history. Your usage stays in Quotavore after a session is cleaned. Claude Code deletes old
 transcripts itself after `cleanupPeriodDays` (30 by default); Quotavore shows that setting but doesn't
 change it.
@@ -290,6 +295,9 @@ next batch, and every other machine with its next reply from the main one: withi
 network, and through the relay when that machine next has something to send, or within the hour. If two
 machines change the same setting, the later change wins. Only Quotavore's own settings travel, never
 Claude Code's, and never `collect_prompts`: whether a machine keeps prompts is decided on that machine.
+Five go one way only, from the main machine to the others: `auto_apply`, `smarttrim.enabled`,
+`smarttrim.max_per_day`, `update.auto` and `history.detail_days`. Changed on another machine, they hold
+there alone.
 
 ### Machines on other networks: the relay
 
@@ -303,7 +311,7 @@ shows on the main machine within a minute or two, everything else every 10 minut
 on a busy day, to stay within the relay's daily allowance), and the main machine collects whenever it's awake. Nothing needs to be reachable: no ports, no tunnel.
 
 - **What the relay sees:** sealed batches, a mailbox id that says nothing about you, each machine's random id, sizes and
-  times. Batches are encrypted with each machine's own key before they leave it, and the relay
+  times, and, like any server, the address each request comes from. Batches are encrypted with each machine's own key before they leave it, and the relay
   holds only hashes of the keys that let a machine send or the main machine collect. It can't
   read your usage, and it can't add to it.
 - **What it keeps:** a batch until the main machine collects it, at most 7 days. Each machine may
@@ -348,8 +356,9 @@ the upload is the one step Quotavore can't do.
   on your account (an organisation's admin) could point a machine at theirs. If you see a join you
   didn't expect, `quotavore leave` on that machine stops it and keeps it from joining again.
 - **What the invite can do:** let a machine ask to join, nothing more. Requests and answers are
-  sealed to the two machines; the relay can't read them, and a machine that joined can only send,
-  never read. Keep the skill to yourself all the same: anyone with it could add a machine (at most
+  sealed to the two machines; the relay can't read them. A machine that joined sends its usage and
+  never sees yours or another machine's. It does share settings with the main machine, except the
+  ones only the main machine decides (above). Keep the skill to yourself all the same: anyone with it could add a machine (at most
   5 a day, and you get a notification).
 - `quotavore hub invite` shows who joined lately; `--new` replaces the invite, `--off` ends it.
   `quotavore hub forget <name>` removes a machine, `quotavore hub rename <name> <new-name>` renames

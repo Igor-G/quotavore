@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -168,6 +168,7 @@ fn keep(conn: &Connection, offers: &[Offer]) -> Result<()> {
         // told of by another notice before, with another start: the same offer
         let known = stored(conn, &o.kind).into_iter().map(|(k, _)| k).find(|k| k.same(o));
         let id = known.map_or_else(|| o.id.clone(), |k| k.id);
+        let fresh = !stored(conn, &o.kind).iter().any(|(k, _)| k.id == id);
         // only a change is written: the end can move ("we may end it early")
         conn.execute(
             "INSERT INTO offers (id, kind, from_s, until_s, times, full) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -175,6 +176,14 @@ fn keep(conn: &Connection, offers: &[Offer]) -> Result<()> {
              WHERE until_s != excluded.until_s OR times IS NOT excluded.times OR full != excluded.full",
             params![id, o.kind, o.from, o.until, o.times, o.full],
         )?;
+        // told of only now, and used already
+        if fresh && o.kind == "reset" {
+            conn.execute(
+                "UPDATE offers SET used_at = (SELECT MIN(at_ms) / 1000 FROM limit_changes WHERE kind = ?2 AND at_ms >= ?3 AND at_ms <= ?4 AND pct <= ?5)
+                 WHERE id = ?1",
+                params![id, if o.full { "week" } else { "5h" }, o.from * 1000, (o.until + 3600) * 1000, USED_PCT],
+            )?;
+        }
     }
     Ok(())
 }
@@ -203,15 +212,19 @@ pub fn mark_current(conn: &Connection, used: bool, now: i64) -> Result<bool> {
     }
 }
 
-/// The weekly meter fell to almost nothing inside its window while the reset could be used.
-fn seen_used(conn: &Connection, o: &Offer) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM limit_changes WHERE kind = ?1 AND at_ms >= ?2 AND at_ms <= ?3 AND pct <= 3 LIMIT 1",
-        params![if o.full { "week" } else { "5h" }, o.from * 1000, (o.until + 3600) * 1000],
-        |_| Ok(()),
-    )
-    .optional()
-    .is_ok_and(|r| r.is_some())
+/// A window that falls to this or less was reset.
+const USED_PCT: f64 = 3.0;
+
+/// The meter of `kind` ("5h" or "week") fell to `pct` inside its window at `at`: a reset that could
+/// be used then was. Noted for good, as the meter climbs again; the user can still take it back.
+pub fn fell(conn: &Connection, kind: &str, at: i64, pct: f64) -> Result<()> {
+    if pct <= USED_PCT {
+        conn.execute(
+            "UPDATE offers SET used_at = ?1 WHERE kind = 'reset' AND full = ?2 AND used_at IS NULL AND from_s <= ?1 AND until_s + 3600 >= ?1",
+            params![at, kind == "week"],
+        )?;
+    }
+    Ok(())
 }
 
 // ---- what a point is worth meanwhile ----------------------------------------------------
@@ -240,7 +253,7 @@ pub fn times_at(conn: &Connection, t: i64) -> f64 {
 pub fn hints(conn: &Connection, meters: &[(&str, f64, i64)], now: i64) -> Vec<Hint> {
     let mut out: Vec<Hint> = stored(conn, "reset")
         .into_iter()
-        .filter(|(o, used)| (o.from..o.until).contains(&now) && used.is_none() && !seen_used(conn, o))
+        .filter(|(o, used)| (o.from..o.until).contains(&now) && used.is_none())
         .map(|(o, _)| reset_hint(o, meters, now))
         .collect();
     out.extend(stored(conn, "boost").into_iter().filter(|(o, _)| (o.from..o.until).contains(&now)).map(|(o, _)| boost_hint(o, now)));
@@ -477,9 +490,49 @@ mod tests {
         let later = Offer { id: "reset:1".into(), kind: "reset".into(), from: FROM + 900, until: BY, times: None, full: true };
         keep(&c, &[later]).unwrap();
         assert_eq!(kinds(&[], now).len(), 2);
-        // the meter says so
-        c.execute("INSERT INTO limit_changes (kind, resets_at, at_ms, before_pct, pct) VALUES ('week', ?1, ?2, 60, 0)", [now + DAY, now * 1000]).unwrap();
-        assert_eq!(kinds(&[], now).len(), 1);
+    }
+
+    /// The meter shows it was used, and climbing again doesn't bring it back.
+    #[test]
+    fn a_reset_seen_on_the_meter_stays_used() {
+        let left = |c: &Connection, now: i64| hints(c, &[], now).iter().any(|h| h.offer.kind == "reset");
+        let read = |c: &Connection, t: i64, pct: f64, reset: i64, cost: f64| {
+            c.execute("INSERT INTO meter (ts_ms, machine, session_id, week_pct, week_reset, session_cost) VALUES (?1, 'laptop', 's', ?2, ?3, ?4)",
+                      params![t * 1000, pct, reset, cost]).unwrap();
+            crate::limits::refresh(c).unwrap();
+        };
+        let t = FROM + DAY;
+        let week = t + 3 * DAY;
+        // the same week starting again, or a new one opening before the old one was over
+        for after in [week, t + 1200 + 7 * DAY] {
+            let c = db();
+            keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+            read(&c, t, 60.0, week, 1.0);
+            read(&c, t + 600, 61.0, week, 2.0);
+            assert!(left(&c, t + 600));
+            read(&c, t + 1200, 1.0, after, 3.0);
+            assert!(!left(&c, t + 1200), "resets at {after}");
+            read(&c, t + 9000, 12.0, after, 9.0);
+            keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+            assert!(!left(&c, t + 9000), "it climbed again: still used");
+            // the user knows better
+            assert!(mark_current(&c, false, t + 9000).unwrap());
+            read(&c, t + 9600, 13.0, after, 10.0);
+            assert!(left(&c, t + 9600));
+        }
+        // used before the notice was read
+        let c = db();
+        read(&c, t, 60.0, week, 1.0);
+        read(&c, t + 600, 61.0, week, 2.0);
+        read(&c, t + 1200, 0.0, week, 3.0);
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        assert!(!left(&c, t + 1200));
+        // a week that ended by itself is no reset
+        let c = db();
+        keep(&c, &parse(&settings(FROM), FROM)).unwrap();
+        read(&c, t, 60.0, t + 600, 1.0);
+        read(&c, t + 1200, 1.0, t + 600 + 7 * DAY, 2.0);
+        assert!(left(&c, t + 1200));
     }
 
     #[test]

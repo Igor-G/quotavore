@@ -454,16 +454,20 @@ fn statusline() {
     println!("{out}");
 }
 
+/// Set for the status line ours was put in front of.
+const CHAINED: &str = "QUOTAVORE_CHAINED";
+
 /// Keep a pre-existing status line working: run it with the same stdin, for at most `limit` (one
 /// that hangs would take ours with it).
 fn run_chained(cmd: &str, input: &str, limit: Duration) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = if cfg!(windows) {
-        Command::new("cmd").args(["/C", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
-    } else {
-        Command::new("sh").args(["-c", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?
-    };
+    // a script that runs ours in turn would go round for ever: one started from here chains nothing
+    if std::env::var_os(CHAINED).is_some() {
+        return None;
+    }
+    let (sh, c) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let mut child = Command::new(sh).args([c, cmd]).env(CHAINED, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
     let (mut stdin, mut stdout) = (child.stdin.take()?, child.stdout.take()?);
     let input = input.to_owned();
     // one that doesn't read what it's given still shows
@@ -555,7 +559,14 @@ fn agent(once: bool) -> Result<()> {
     let spool = paths::spool_dir();
     let live = paths::live_sessions_dir();
     std::fs::create_dir_all(&spool)?;
-    watcher.watch(&projects, RecursiveMode::Recursive)?;
+    // not there until Claude Code first runs: the sweep starts watching it then
+    let mut watching = projects.exists() && match watcher.watch(&projects, RecursiveMode::Recursive) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("quotavore agent: can't watch {} yet: {e}", projects.display());
+            false
+        }
+    };
     // folders from containers and ClaudeBox; ones that appear later are picked up by the sweep
     for r in &roots[1..] {
         if let Err(e) = watcher.watch(r, RecursiveMode::Recursive) {
@@ -662,6 +673,9 @@ fn agent(once: bool) -> Result<()> {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
+            }
+            if !watching && projects.exists() {
+                watching = watcher.watch(&projects, RecursiveMode::Recursive).is_ok();
             }
             last_sweep = Instant::now();
         }

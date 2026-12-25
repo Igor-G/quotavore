@@ -111,6 +111,27 @@ pub fn windows(conn: &Connection, now_s: i64) -> Vec<Window> {
     out
 }
 
+/// How the meter itself moved: what the window read when it opened (0, or where the plan's new
+/// limits put it), and points per second since a reading at least `lookback` ago. With no such
+/// reading, since it opened.
+pub fn moved(conn: &Connection, w: &Window, now_s: i64, lookback: i64) -> (f64, f64) {
+    let (pct, reset) = if w.name == "5h" { ("five_pct", "five_reset") } else { ("week_pct", "week_reset") };
+    let slack = crate::meter::SAME_WINDOW_S;
+    // readings above the window's own are from before its limits changed
+    let one = |order: &str, until: i64| -> Option<(f64, i64)> {
+        conn.prepare_cached(&format!(
+            "SELECT {pct}, ts_ms / 1000 FROM meter WHERE {reset} BETWEEN ?1 AND ?2 AND {pct} <= ?3
+             AND ts_ms >= ?4 AND ts_ms <= ?5 ORDER BY {order} LIMIT 1"))
+            .and_then(|mut q| q.query_row(rusqlite::params![w.resets_at - slack, w.resets_at + slack, w.pct, w.start() * 1000, until * 1000],
+                                          |r| Ok((r.get(0)?, r.get(1)?))))
+            .ok()
+    };
+    let base = w.changed_at().and_then(|_| one("ts_ms", now_s)).map_or(0.0, |r| r.0);
+    // idle sessions repeat old numbers: the highest reading by then is the account's
+    let (was, at) = one(&format!("{pct} DESC, ts_ms DESC"), now_s - lookback).unwrap_or((base, w.start()));
+    (base, (w.pct - was).max(0.0) / (now_s - at).max(lookback).max(1) as f64)
+}
+
 /// Windows that have already reset, newest first. 5h windows come from meter readings
 /// only (a window opens with the first message after a reset, so it can't be guessed);
 /// weekly resets keep a fixed schedule, so weeks before the first reading are inferred

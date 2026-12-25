@@ -294,6 +294,18 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.execute_batch("DELETE FROM daily WHERE day >= date('now', '-30 days'); PRAGMA user_version = 17;")?;
         tx.commit()?;
     }
+    if v < 18 {
+        // responses without a request id were kept once per block, under each row's own uuid: one
+        // row per message (the last, whose output count is complete). And prices of models from
+        // other clouds, and of ones older or newer than the table.
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute("UPDATE OR REPLACE requests SET req_id = msg_id WHERE msg_id <> '' AND req_id <> msg_id AND req_id LIKE '________-____-____-____-____________'", [])?;
+        if reprice(&tx)? + n > 0 {
+            tx.execute_batch("DELETE FROM daily WHERE day >= date('now', '-30 days');")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 18;")?;
+        tx.commit()?;
+    }
     // an instruction file's line count, from the text the transcript carries (advise used to
     // open the file by the path in the row, which may come from a container or another
     // machine). Added outside the version ladder: older rows just have none.
@@ -903,6 +915,21 @@ mod tests {
         assert_eq!(cost("day"), 0.02, "a folded day of a model priced by size stays");
         let t: Option<String> = c.query_row("SELECT target FROM tool_calls", [], |r| r.get(0)).unwrap();
         assert!(!t.unwrap_or_default().contains("secret"));
+    }
+
+    #[test]
+    fn a_response_kept_once_per_block_becomes_one() {
+        let c = mem();
+        for (i, (req, msg)) in [("0a1b2c3d-0000-4000-8000-000000000001", "msg_1"), ("0a1b2c3d-0000-4000-8000-000000000002", "msg_1"),
+                                ("req_2", "msg_2"), ("0a1b2c3d-0000-4000-8000-000000000003", "")].into_iter().enumerate() {
+            c.execute("INSERT INTO requests(req_id, msg_id, machine, session_id, ts, model, output) VALUES (?1, ?2, 'm', 's', '2026-12-01T00:00:00Z', 'claude-opus-5-6', ?3)",
+                      rusqlite::params![req, msg, i as i64 + 1]).unwrap();
+        }
+        c.execute_batch("PRAGMA user_version = 17;").unwrap();
+        migrate(&c).unwrap();
+        let rows: Vec<(String, i64)> = c.prepare("SELECT req_id, output FROM requests ORDER BY rowid").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, [("msg_1".into(), 2), ("req_2".into(), 3), ("0a1b2c3d-0000-4000-8000-000000000003".into(), 4)]);
     }
 
     #[test]

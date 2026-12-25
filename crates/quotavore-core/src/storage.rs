@@ -249,21 +249,51 @@ fn looks_like_session(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-/// The folder a project's sessions ran in, from the first transcript line that says.
-fn project_cwd(transcripts: &[PathBuf]) -> Option<String> {
-    for t in transcripts.iter().take(3) {
-        let Ok(f) = paths::open_no_link(t) else { continue };
-        let mut buf = Vec::new();
-        let _ = f.take(256 * 1024).read_to_end(&mut buf);
-        for line in buf.split(|&b| b == b'\n') {
-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                if let Some(c) = v.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) {
-                    return Some(c.to_owned());
-                }
-            }
+/// Claude Code's name for the folder in `projects/` that keeps `cwd`'s sessions.
+fn project_name(cwd: &str) -> String {
+    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// The folders one transcript says it ran in, as far as deciding needs: the first, and the one its
+/// project is named after (a session can move to another folder). Err: it's too long to tell.
+fn cwds_of(t: &Path, project: &str) -> std::result::Result<Vec<String>, ()> {
+    const LOOK: u64 = 256 * 1024;
+    let mut buf = Vec::new();
+    paths::open_no_link(t).map_err(|_| ())?.take(LOOK).read_to_end(&mut buf).map_err(|_| ())?;
+    let mut out: Vec<String> = Vec::new();
+    for line in buf.split(|&b| b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
+        let Some(c) = v.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) else { continue };
+        let named = project_name(c) == project;
+        if (out.is_empty() || named) && !out.iter().any(|x| x == c) {
+            out.push(c.to_owned());
+        }
+        if named {
+            break;
         }
     }
-    None
+    if out.is_empty() && buf.len() as u64 == LOOK { Err(()) } else { Ok(out) }
+}
+
+/// The folder a project's sessions ran in: the one it's named after if a transcript says, else the
+/// first one found.
+fn project_cwd(transcripts: &[PathBuf], project: &str) -> Option<String> {
+    let mut first = None;
+    for t in transcripts.iter().take(3) {
+        for c in cwds_of(t, project).unwrap_or_default() {
+            if project_name(&c) == project {
+                return Some(c);
+            }
+            first.get_or_insert(c);
+        }
+    }
+    first
+}
+
+/// No transcript of the project ran in a folder that `missing` doesn't say is gone. One that can't
+/// be read, or is too long to tell, means no.
+fn all_gone(transcripts: &[PathBuf], project: &str, missing: &dyn Fn(&str) -> bool) -> bool {
+    transcripts.iter().all(|t| cwds_of(t, project).is_ok_and(|c| c.iter().all(|c| missing(c))))
 }
 
 /// Every transcript under `p` (a session's subagents too), with its length.
@@ -323,8 +353,9 @@ pub fn scan_with(s: &Scan) -> Report {
                 rest.push((e, bytes, newest));
             }
         }
-        let jsonls: Vec<PathBuf> = by.values().filter_map(|x| x.jsonl.clone()).collect();
-        let cwd = project_cwd(&jsonls);
+        let mut jsonls: Vec<PathBuf> = by.values().filter_map(|x| x.jsonl.clone()).collect();
+        jsonls.sort();
+        let cwd = project_cwd(&jsonls, name(&proj));
         let folder = cwd.as_deref().map(|c| Path::new(c).file_name().and_then(|n| n.to_str()).unwrap_or(c).to_owned());
         for (sid, x) in &by {
             sessions.insert(sid.clone(), (x.newest, folder.clone()));
@@ -354,13 +385,16 @@ pub fn scan_with(s: &Scan) -> Report {
             });
         }
         let live_here = by.keys().any(|k| s.live.contains(k));
-        let gone = cwd.as_deref().is_some_and(|c| {
+        let missing = |c: &str| {
             let p = Path::new(c);
             p.is_absolute()
                 && !p.exists()
                 && (p.starts_with(s.home) || s.temps.iter().any(|t| p.starts_with(t)))
                 && s.home.exists()
-        });
+        };
+        // every transcript has to agree: one session started in a temporary folder says nothing
+        // about a project that is still there
+        let gone = cwd.as_deref().is_some_and(missing) && all_gone(&jsonls, name(&proj), &missing);
         if gone && !live_here {
             let newest = by.values().map(|x| x.newest).chain(rest.iter().map(|r| r.2)).max().unwrap_or(0);
             if age(newest) >= min(Kind::Gone) {
@@ -1189,6 +1223,41 @@ mod tests {
         let mut s = scan_of(&t, &dir, &[S3], &yes);
         s.days = Some(2);
         assert_eq!(scan_with(&s).groups.iter().find(|g| g.kind == "old-sessions").unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn a_project_still_there_stays_whatever_one_of_its_sessions_says() {
+        let t = tmp("mixed");
+        let dir = t.root.join(".claude");
+        let work = t.root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let gone = t.root.join("tmp/x");
+        let yes = |_: &Path, _: u64| true;
+        let nothing = |dir: &Path| {
+            let r = scan_with(&scan_of(&t, dir, &[], &yes));
+            assert!(group(&r, Kind::Gone).items.is_empty(), "{:?}", group(&r, Kind::Gone).items);
+        };
+        // one session ran in a folder that is gone, the others in the project
+        session(&dir, "-work", &gone, S1, 10);
+        session(&dir, "-work", &work, S2, 10);
+        session(&dir, "-work", &work, S3, 10);
+        for _ in 0..8 {
+            nothing(&dir);
+        }
+        // the only session started elsewhere and moved into the folder the project is named after
+        let dir = t.root.join("two");
+        let named = project_name(&work.display().to_string());
+        session(&dir, &named, &gone, S1, 10);
+        let p = dir.join("projects").join(&named).join(format!("{S1}.jsonl"));
+        let text = fs::read_to_string(&p).unwrap() + &json!({ "cwd": work }).to_string() + "\n";
+        put(&p, &text, 10);
+        nothing(&dir);
+        // one too long to tell
+        let dir = t.root.join("three");
+        session(&dir, "-tmp-x", &gone, S1, 10);
+        session(&dir, "-tmp-x", &gone, S2, 10);
+        put(&dir.join("projects/-tmp-x").join(format!("{S2}.jsonl")), &"x".repeat(300 * 1024), 10);
+        nothing(&dir);
     }
 
     #[test]
